@@ -1,4 +1,3 @@
-// FILE: src/core/types.h
 #pragma once
 
 #include <cstddef>
@@ -64,13 +63,10 @@ struct MatchSpec {
 
     bool MatchesPort(std::uint16_t p) const {
         if (ports.empty()) return true;
-        for (std::size_t i = 0; i < ports.size(); ++i) { if (ports[i].Contains(p)) return true; }
+        for (const PortRange& r : ports) { if (r.Contains(p)) return true; }
         return false;
     }
     bool HasNet() const { return netKind != NetKind::Any; }
-    bool NeedsHostName() const {
-        return netKind == NetKind::Hostname || netKind == NetKind::DomainSuffix;
-    }
     bool HasProcess() const { return !procPattern.empty() || !signature.empty(); }
 };
 
@@ -110,15 +106,12 @@ struct Flow {
 
 struct FlowVerdict {
     FilterAction filter = FilterAction::Ask;
-    PrivacyAction privacy = PrivacyAction::Record;
-    NotifyAction notify = NotifyAction::None;
     std::uint64_t filterRuleId = SSN_INVALID_ID;
     std::uint64_t privacyRuleId = SSN_INVALID_ID;
     std::uint64_t notifyRuleId = SSN_INVALID_ID;
     bool needsAsk = false;
     bool degraded = false;
 
-    bool HasFilterRule() const { return filterRuleId != SSN_INVALID_ID; }
     bool IsFinal() const { return !needsAsk && filter != FilterAction::Ask; }
 };
 
@@ -181,5 +174,7 @@ inline const char* ToString(BackendState v) {
     const int i = static_cast<int>(v);
     return (i >= 0 && i < 7) ? k[i] : "?";
 }
+
+inline bool IsTerminal(BackendState s) { return s == BackendState::Ok; }
 
 }  // namespace ssn

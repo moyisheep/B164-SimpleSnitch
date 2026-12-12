@@ -6,6 +6,7 @@
 
 #include "core/types.h"
 #include "core/ring.h"
+#include "core/rules.h"
 #include "imgui.h"
 #include "imgui_impl_opengl3.h"
 #include "imgui_impl_sdl3.h"
@@ -94,5 +95,6 @@ static int run_app() {
     return 0;
 }
 int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) { return run_app(); }
+
 
 
