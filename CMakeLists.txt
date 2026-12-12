@@ -17,7 +17,13 @@ set(WD_DIR "${CMAKE_CURRENT_SOURCE_DIR}/third_party/windivert")
 file(GLOB_RECURSE SNITCH_SRC CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/src/*.cpp")
 add_executable(SimpleSnitch WIN32 ${SNITCH_SRC})
 
-target_include_directories(SimpleSnitch PRIVATE src "${WD_DIR}/include")
+target_include_directories(SimpleSnitch PRIVATE
+  src
+  src/core
+  src/platform
+  src/ui
+  "${WD_DIR}/include"
+)
 target_link_libraries(SimpleSnitch PRIVATE
   SDL3::SDL3
   imgui::imgui
@@ -31,7 +37,8 @@ target_link_libraries(SimpleSnitch PRIVATE
   shell32
   user32
 )
-target_compile_options(SimpleSnitch PRIVATE /utf-8 /W4 /permissive- /wd4244 /wd4267)
+target_compile_options(SimpleSnitch PRIVATE /utf-8 /W4 /permissive- /wd4244 /wd4267
+  "/FI${CMAKE_CURRENT_SOURCE_DIR}/src/platform/win_prelude.h")
 
 add_custom_command(TARGET SimpleSnitch POST_BUILD
   COMMAND ${CMAKE_COMMAND} -E copy_if_different "${WD_DIR}/lib/WinDivert.dll" "$<TARGET_FILE_DIR:SimpleSnitch>"

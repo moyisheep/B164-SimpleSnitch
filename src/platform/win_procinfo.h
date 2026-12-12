@@ -1,0 +1,80 @@
+#pragma once
+
+#include <cstddef>
+#include <cstdint>
+#include <string>
+
+#include "types.h"
+
+namespace ssn {
+
+constexpr std::uint64_t SSN_PID_TTL_MS = 30000ull;
+constexpr std::uint64_t SSN_PROC_TTL_MS = 300000ull;
+constexpr std::size_t SSN_PID_SLOTS = 1024;   // 必须是 2 的幂
+constexpr std::size_t SSN_PROC_SLOTS = 64;
+
+struct ProcInfo {
+    std::uint32_t pid = 0;
+    std::string path;      // UTF-8 镜像全路径
+    std::string signature; // 证书主题显示名，空=未签名或取不到
+    std::string ownerSid;  // S-1-5-21-...
+    bool ok = false;       // path 可用
+};
+
+std::uint64_t FlowTupleKey(std::uint8_t proto, Ipv4 laddr, std::uint16_t lport,
+                           Ipv4 raddr, std::uint16_t rport);
+std::uint64_t HashPathLower(const std::string& path);
+
+// 四元组 -> PID 的 TTL 表，同时充当"该连接是否首次出现"的判据：
+// 未命中即新流（TCP SYN / UDP 首包），命中即已决策过的后续包。
+// 类本身无锁；WinBackend 用 heldMu_ 串行化捕获线程与 UI 线程的读写。
+class PidCache {
+public:
+    PidCache();
+    bool Get(std::uint64_t key, std::uint64_t nowMs, std::uint32_t* pid);
+    void Put(std::uint64_t key, std::uint32_t pid, std::uint64_t ttlMs);
+    void Clear();
+    std::uint64_t Hits() const { return hits_; }
+    std::uint64_t Lookups() const { return lookups_; }
+
+private:
+    struct Ent {
+        std::uint64_t key;
+        std::uint32_t pid;
+        std::uint64_t expire;
+    };
+    static constexpr std::size_t kProbe = 4;
+
+    Ent ents_[SSN_PID_SLOTS];
+    std::uint64_t hits_;
+    std::uint64_t lookups_;
+};
+
+// PID -> 路径/签名/SID 的 TTL 表。QueryFullProcessImageNameW 与证书查询都很贵，
+// 每个新连接都做一次会把捕获线程拖垮。
+class ProcInfoCache {
+public:
+    ProcInfoCache();
+    bool Get(std::uint32_t pid, std::uint64_t nowMs, ProcInfo* out);
+    void Put(std::uint32_t pid, const ProcInfo& info, std::uint64_t ttlMs);
+    void Clear();
+
+private:
+    struct Ent {
+        std::uint32_t pid;
+        std::uint64_t expire;
+        ProcInfo info;
+    };
+
+    Ent ents_[SSN_PROC_SLOTS];
+};
+
+// 出站四元组反查拥有进程。WinDivert 与 iphlpapi 对字节序的解释不统一，
+// 内部对两种序都尝试；laddr 为 0.0.0.0 绑定时放宽匹配。
+bool QueryOwnerPid(std::uint8_t proto, Ipv4 laddr, std::uint16_t lport,
+                   Ipv4 raddr, std::uint16_t rport, std::uint32_t* pid);
+
+// 取镜像路径、发布者显示名、SID。失败只留空字段，不抛异常。
+bool QueryProcInfo(std::uint32_t pid, ProcInfo* out);
+
+}  // namespace ssn
