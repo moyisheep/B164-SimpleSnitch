@@ -1,0 +1,296 @@
+#include "store.h"
+
+#include <cstdio>
+#include <filesystem>
+#include <system_error>
+
+#include <nlohmann/json.hpp>
+
+#include "log.h"
+
+namespace ssn {
+namespace {
+
+using nlohmann::json;
+
+// 反向匹配 types.h 的 ToString 表；count 必须等于该枚举的真实成员数，
+// 因为部分 ToString 用 %/%& 取模，越界下标会回绕成合法字符串。
+template <typename T>
+T ParseEnum(const std::string& s, T dflt, int count) {
+    for (int i = 0; i < count; ++i) { const T v = static_cast<T>(i); if (s == ToString(v)) return v; }
+    return dflt;
+}
+
+template <typename T>
+T JGet(const json& j, const char* key, const T& dflt) {
+    if (!j.is_object() || !j.contains(key)) return dflt;
+    const json& v = j.at(key);
+    if (v.is_null()) return dflt;
+    try { return v.get<T>(); } catch (...) { return dflt; }
+}
+
+std::string JStr(const json& j, const char* key) { return JGet<std::string>(j, key, std::string()); }
+
+json RuleToJson(const Rule& r) {
+    const MatchSpec& s = r.spec;
+    json j;
+    j["id"] = r.id; j["name"] = r.name; j["groupId"] = r.groupId; j["enabled"] = r.enabled;
+    j["priority"] = r.priorityHint; j["profileTag"] = s.profileTag;
+    j["filter"] = ToString(r.filter); j["privacy"] = ToString(r.privacy);
+    j["notify"] = ToString(r.notify); j["source"] = ToString(r.source);
+    j["direction"] = ToString(s.direction); j["proto"] = ToString(s.proto);
+    j["proc"] = s.procPattern; j["signature"] = s.signature;
+    j["useSignature"] = s.useSignature; j["ownerSid"] = s.ownerSid;
+    j["netKind"] = ToString(s.netKind); j["netValue"] = s.netValue;
+    // Ipv4 按主机字节序存整数（192.168.1.7 -> 0xC0A80107），避免点分解析歧义。
+    j["netAddr"] = s.net.addr; j["netPrefix"] = PrefixBits(s.net.mask);
+    json pt = json::array();
+    for (std::size_t i = 0; i < s.ports.size(); ++i)
+        pt.push_back(json({ { "lo", s.ports[i].lo }, { "hi", s.ports[i].hi } }));
+    j["ports"] = pt;
+    return j;
+}
+
+Rule RuleFromJson(const json& j) {
+    Rule r;
+    MatchSpec& s = r.spec;
+    r.id = JGet<std::uint64_t>(j, "id", SSN_INVALID_ID);
+    r.name = JStr(j, "name"); r.groupId = JGet<std::uint32_t>(j, "groupId", 0u);
+    r.enabled = JGet<bool>(j, "enabled", true); r.priorityHint = JGet<std::int32_t>(j, "priority", 0);
+    r.filter = ParseEnum(j.is_object() ? JStr(j, "filter") : "", FilterAction::Ask, 3);
+    r.privacy = ParseEnum(j.is_object() ? JStr(j, "privacy") : "", PrivacyAction::Record, 2);
+    r.notify = ParseEnum(j.is_object() ? JStr(j, "notify") : "", NotifyAction::None, 3);
+    r.source = ParseEnum(j.is_object() ? JStr(j, "source") : "", RuleSource::User, 4);
+    s.direction = ParseEnum(j.is_object() ? JStr(j, "direction") : "", Direction::Out, 3);
+    s.proto = ParseEnum(j.is_object() ? JStr(j, "proto") : "", Protocol::Any, 4);
+    s.netKind = ParseEnum(j.is_object() ? JStr(j, "netKind") : "", NetKind::Any, 5);
+    s.procPattern = JStr(j, "proc"); s.signature = JStr(j, "signature");
+    s.useSignature = JGet<bool>(j, "useSignature", false); s.ownerSid = JStr(j, "ownerSid");
+    s.netValue = JStr(j, "netValue");
+    s.net.addr = JGet<Ipv4>(j, "netAddr", 0);
+    s.net.mask = MaskFromPrefix(JGet<int>(j, "netPrefix", 32));
+    s.profileTag = JGet<std::uint32_t>(j, "profileTag", kProfileAny);
+    if (j.is_object() && j.contains("ports") && j.at("ports").is_array()) {
+        for (const json& q : j.at("ports")) {
+            if (s.ports.size() >= SSN_MAX_PORTS) break;
+            PortRange pr;
+            pr.lo = static_cast<std::uint16_t>(JGet<int>(q, "lo", 0));
+            pr.hi = static_cast<std::uint16_t>(JGet<int>(q, "hi", 0));
+            if (pr.hi < pr.lo) pr.hi = pr.lo;
+            s.ports.push_back(pr);
+        }
+    }
+    return r;
+}
+
+}  // namespace
+
+std::string Store::RulesJson(const RuleSet& set) {
+    json root;
+    root["format"] = 1; root["nextRuleId"] = set.NextRuleId();
+    root["defaultFilter"] = ToString(set.DefaultFilter());
+    root["observeOnly"] = set.ObserveOnly(); root["profileTag"] = set.Profile();
+    json rs = json::array();
+    for (std::size_t i = 0; i < set.Rules().size(); ++i) rs.push_back(RuleToJson(set.Rules()[i]));
+    root["rules"] = rs;
+    json gs = json::array();
+    for (std::size_t i = 0; i < set.Groups().size(); ++i) {
+        const Group& g = set.Groups()[i];
+        gs.push_back(json({ { "name", g.name }, { "enabled", g.enabled },
+                            { "subscribeUrl", g.subscribeUrl } }));
+    }
+    root["groups"] = gs;
+    return root.dump(2);
+}
+
+LoadReport Store::RulesFromJson(const std::string& text, RuleSet* set) {
+    LoadReport rep;
+    if (!set) { rep.Fail("null ruleset"); return rep; }
+    json root;
+    try {
+        root = json::parse(text);
+    } catch (const std::exception& e) {
+        rep.Fail(std::string("json parse: ") + e.what());
+        return rep;
+    }
+    if (!root.is_object()) { rep.Fail("root is not an object"); return rep; }
+
+    const std::uint64_t declared = JGet<std::uint64_t>(root, "nextRuleId", 1);
+    set->SetDefaultFilter(ParseEnum(JStr(root, "defaultFilter"), FilterAction::Ask, 3));
+    set->SetObserveOnly(JGet<bool>(root, "observeOnly", false));
+    set->SetProfile(JGet<std::uint32_t>(root, "profileTag", kProfileAny));
+
+    std::uint64_t maxId = 0;
+    if (root.contains("groups") && root.at("groups").is_array()) {
+        for (const json& gj : root.at("groups")) {
+            Group g;
+            g.name = JStr(gj, "name"); g.enabled = JGet<bool>(gj, "enabled", true);
+            g.subscribeUrl = JStr(gj, "subscribeUrl");
+            set->AddGroup(g);
+            ++rep.groupsLoaded;
+        }
+    }
+    if (root.contains("rules") && root.at("rules").is_array()) {
+        for (const json& rj : root.at("rules")) {
+            if (!rj.is_object()) { ++rep.rulesSkipped; continue; }
+            const Rule r = RuleFromJson(rj);
+            if (r.id > maxId) maxId = r.id;
+            set->AddRule(r);
+            ++rep.rulesLoaded;
+        }
+    }
+    const std::uint64_t want = declared > maxId + 1ull ? declared : maxId + 1ull;
+    if (set->NextRuleId() < want) set->SetNextRuleId(want);
+    rep.nextRuleId = set->NextRuleId();
+    SSN_LOGI("store rules=%zu skipped=%zu groups=%zu next=%llu", rep.rulesLoaded,
+             rep.rulesSkipped, rep.groupsLoaded, static_cast<unsigned long long>(rep.nextRuleId));
+    return rep;
+}
+
+bool Store::SaveRules(const RuleSet& set, const Paths& paths, std::string* err) {
+    std::string text;
+    try {
+        text = RulesJson(set);
+    } catch (const std::exception& e) {
+        if (err) *err = std::string("dump: ") + e.what();
+        return false;
+    }
+    return AtomicWrite(paths.rulesFile, text, err);
+}
+
+LoadReport Store::LoadRules(RuleSet* set, const Paths& paths) {
+    LoadReport rep;
+    std::string text, err;
+    if (!ReadText(paths.rulesFile, &text, &err)) {
+        rep.notFound = (err == "not found");
+        if (!rep.notFound) rep.Fail(err);
+        return rep;
+    }
+    return RulesFromJson(text, set);
+}
+
+std::string Store::ConfigJson(const Config& c) {
+    json j;
+    j["format"] = 1; j["mode"] = ToString(c.mode);
+    j["defaultFilter"] = ToString(c.defaultFilter);
+    j["observeOnly"] = c.observeOnly; j["autoStartBackend"] = c.autoStartBackend;
+    j["toastEnabled"] = c.toastEnabled; j["privacyEnabled"] = c.privacyEnabled;
+    j["denyLogToFile"] = c.denyLogToFile; j["backendName"] = c.backendName;
+    j["askTimeoutMs"] = c.askTimeoutMs; j["cacheTtlSec"] = c.cacheTtlSec;
+    j["pendingCap"] = c.pendingCap; j["cacheBits"] = c.cacheBits;
+    j["minLogLevel"] = c.minLogLevel; j["ignorePaths"] = c.ignorePaths;
+    return j.dump(2);
+}
+
+bool Store::ConfigFromJson(const std::string& text, Config* c, std::string* err) {
+    if (!c) return false;
+    json j;
+    try {
+        j = json::parse(text);
+    } catch (const std::exception& e) {
+        if (err) *err = std::string("json parse: ") + e.what();
+        return false;
+    }
+    if (!j.is_object()) { if (err) *err = "root is not an object"; return false; }
+    c->mode = ParseEnum(JStr(j, "mode"), c->mode, 5);
+    c->defaultFilter = ParseEnum(JStr(j, "defaultFilter"), c->defaultFilter, 3);
+    c->observeOnly = JGet<bool>(j, "observeOnly", c->observeOnly);
+    c->autoStartBackend = JGet<bool>(j, "autoStartBackend", c->autoStartBackend);
+    c->toastEnabled = JGet<bool>(j, "toastEnabled", c->toastEnabled);
+    c->privacyEnabled = JGet<bool>(j, "privacyEnabled", c->privacyEnabled);
+    c->denyLogToFile = JGet<bool>(j, "denyLogToFile", c->denyLogToFile);
+    c->askTimeoutMs = JGet<std::uint64_t>(j, "askTimeoutMs", c->askTimeoutMs);
+    c->cacheTtlSec = JGet<std::uint64_t>(j, "cacheTtlSec", c->cacheTtlSec);
+    c->pendingCap = JGet<std::size_t>(j, "pendingCap", c->pendingCap);
+    c->cacheBits = JGet<int>(j, "cacheBits", c->cacheBits);
+    c->minLogLevel = JGet<int>(j, "minLogLevel", c->minLogLevel);
+    c->backendName = JStr(j, "backendName");
+    if (j.contains("ignorePaths") && j.at("ignorePaths").is_array()) {
+        c->ignorePaths.clear();
+        for (const json& s : j.at("ignorePaths"))
+            if (s.is_string()) c->ignorePaths.push_back(s.get<std::string>());
+    }
+    c->Clamp();
+    return true;
+}
+
+bool Store::SaveConfig(const Config& c, const Paths& paths, std::string* err) {
+    std::string text;
+    try {
+        text = ConfigJson(c);
+    } catch (const std::exception& e) {
+        if (err) *err = std::string("dump: ") + e.what();
+        return false;
+    }
+    return AtomicWrite(paths.configFile, text, err);
+}
+
+bool Store::LoadConfig(Config* c, const Paths& paths, std::string* err) {
+    std::string text, rd;
+    if (!ReadText(paths.configFile, &text, &rd)) {
+        if (err && rd != "not found") *err = rd;
+        return false;
+    }
+    return ConfigFromJson(text, c, err);
+}
+
+bool Store::AtomicWrite(const std::string& file, const std::string& text, std::string* err) {
+    namespace fs = std::filesystem;
+    if (file.empty()) { if (err) *err = "empty path"; return false; }
+    const fs::path target(file), tmp(file + ".tmp");
+    std::error_code ec;
+    if (target.has_parent_path()) fs::create_directories(target.parent_path(), ec);
+    {
+        std::FILE* f = std::fopen(tmp.string().c_str(), "wb");
+        if (!f) { if (err) *err = "fopen tmp failed: " + file; return false; }
+        const std::size_t n = text.size();
+        const std::size_t w = n ? std::fwrite(text.data(), 1, n, f) : 0;
+        std::fclose(f);
+        if (w != n) { fs::remove(tmp, ec); if (err) *err = "short write: " + file; return false; }
+    }
+    fs::rename(tmp, target, ec);
+    if (ec) {
+        // Windows 上目标已存在时 rename 会失败，删掉重试一次。
+        std::error_code d;
+        fs::remove(target, d);
+        std::error_code ec2;
+        fs::rename(tmp, target, ec2);
+        if (ec2) { if (err) *err = "rename failed: " + file; return false; }
+    }
+    return true;
+}
+
+bool Store::ReadText(const std::string& file, std::string* out, std::string* err) {
+    namespace fs = std::filesystem;
+    if (!out) return false;
+    std::error_code ec;
+    if (!fs::exists(fs::path(file), ec)) { if (err) *err = "not found"; return false; }
+    std::FILE* f = std::fopen(file.c_str(), "rb");
+    if (!f) { if (err) *err = "fopen failed: " + file; return false; }
+    std::fseek(f, 0, SEEK_END);
+    const long sz = std::ftell(f);
+    std::fseek(f, 0, SEEK_SET);
+    if (sz < 0 || sz > 8L * 1024L * 1024L) {
+        std::fclose(f); if (err) *err = "bad size"; return false;
+    }
+    out->assign(static_cast<std::size_t>(sz), '\0');
+    const std::size_t rd = sz ? std::fread(&(*out)[0], 1, static_cast<std::size_t>(sz), f) : 0;
+    std::fclose(f);
+    if (rd != static_cast<std::size_t>(sz)) {
+        out->clear(); if (err) *err = "short read"; return false;
+    }
+    return true;
+}
+
+bool Store::AppendDenyLog(const Paths& paths, const std::string& line, std::string* err) {
+    std::FILE* f = std::fopen(paths.denyLogFile.c_str(), "ab");
+    if (!f) { if (err) *err = "fopen deny log failed"; return false; }
+    const std::size_t n = line.size();
+    const std::size_t w = n ? std::fwrite(line.data(), 1, n, f) : 0;
+    std::fputc('\n', f);
+    std::fclose(f);
+    if (w != n) { if (err) *err = "short append"; return false; }
+    return true;
+}
+
+}  // namespace ssn
