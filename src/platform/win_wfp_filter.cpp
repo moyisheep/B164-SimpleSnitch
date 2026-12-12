@@ -46,6 +46,8 @@ bool WfpBackend::AddFilterLocked(AppEnt& e, bool v4, bool permit, std::uint64_t*
                         ? FWP_ACTION_PERMIT
                         : static_cast<FWP_ACTION_TYPE>(FWP_ACTION_BLOCK);
     f.weight.type = FWP_EMPTY;  // sublayer 已决定优先级，filter 不排序
+    // BFE 要求 filter 必须有显示名，否则返回 FWP_E_NULL_DISPLAY_NAME(0x80320023)。
+    f.displayData.name = const_cast<LPWSTR>(permit ? L"SimpleSnitch allow" : L"SimpleSnitch block");
     FWPM_FILTER_CONDITION0 cond;
     if (e.blob != nullptr) {
         std::memset(&cond, 0, sizeof(cond));
@@ -101,9 +103,10 @@ void WfpBackend::CopyBlobLocked(AppEnt& e, const void* srcv) {
     if (e.blob != nullptr) return;
     const FWP_BYTE_BLOB* s = static_cast<const FWP_BYTE_BLOB*>(srcv);
     if (s == nullptr || s->size == 0 || s->size > 8192) return;
-    FWP_BYTE_BLOB* d = static_cast<FWP_BYTE_BLOB*>(std::malloc(sizeof(UINT32) + s->size));
+    FWP_BYTE_BLOB* d = static_cast<FWP_BYTE_BLOB*>(std::malloc(sizeof(FWP_BYTE_BLOB) + s->size));
     if (d == nullptr) return;
     d->size = s->size;
+    d->data = reinterpret_cast<UINT8*>(d) + sizeof(FWP_BYTE_BLOB);  // 数据紧跟结构体，一次分配
     std::memcpy(d->data, s->data, s->size);
     e.blob = d;  // 自建副本：BFE 的 blob 回调返回即失效
     e.blobMalloc = true;

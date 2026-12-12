@@ -39,6 +39,7 @@ public:
     void Clear();
     void SetLevel(LogLevel min);
     LogLevel MinLevel() const;
+    void SetFile(const char* path);  // 诊断用：日志同时落到文件（--log 参数）
     std::size_t Capacity() const { return SSN_LOG_CAP; }
 
 private:
@@ -54,6 +55,7 @@ private:
     std::size_t count_;
     std::uint64_t total_;
     LogLevel minLevel_;
+    void* file_ = nullptr;
 };
 
 }  // namespace ssn

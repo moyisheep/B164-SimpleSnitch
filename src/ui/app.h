@@ -45,6 +45,7 @@ public:
 
 private:
     bool StartBackend();
+    void PushDenyRules();
     void ApplyConfig();
     void BindTokenToFlow(std::uint64_t token, const Flow& flow);
     void MaybeSave();

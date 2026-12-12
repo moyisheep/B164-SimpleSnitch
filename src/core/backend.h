@@ -57,6 +57,10 @@ public:
     virtual void Resolve(std::uint64_t token, FilterAction action) = 0;
     virtual void SetMode(AppMode mode) = 0;
     virtual void Info(BackendInfo* out) const = 0;
+
+    // 黑名单制后端的规则同步：把当前所有 Deny 规则涉及的程序路径下发。
+    // 默认放行的后端（WFP）据此只挂少量 BLOCK filter；扣包后端不关心，空实现。
+    virtual void SyncDenies(const std::vector<std::string>& /*paths*/) {}
 };
 
 class NullBackend : public IFirewallBackend {

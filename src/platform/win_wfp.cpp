@@ -60,10 +60,57 @@ typedef DWORD (*FnEventSub)(HANDLE, const FWPM_NET_EVENT_SUBSCRIPTION0*,
                             void (CALLBACK*)(void*, const FWPM_NET_EVENT1*), void*, HANDLE*);
 typedef DWORD (*FnEventUnsub)(HANDLE, HANDLE);
 
+// 单个 BFE 调用的 SEH 包装：函数体内不能有需要析构的 C++ 对象（否则 C2712）。
+// 安全软件注入（HIPS/沙箱 DLL）可能让 BFE 调用内部抛 AV，兜住后按失败处理即可。
+DWORD SafeProviderAdd(void* fn, HANDLE eng, const GUID* key, const FWPM_PROVIDER0* p) {
+    DWORD rc = ERROR_UNHANDLED_EXCEPTION;
+    __try {
+        rc = reinterpret_cast<FnProviderAdd>(fn)(eng, key, p, 0);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        rc = ERROR_UNHANDLED_EXCEPTION;
+    }
+    return rc;
+}
+
+DWORD SafeSubLayerAdd(void* fn, HANDLE eng, const FWPM_SUBLAYER0* s) {
+    DWORD rc = ERROR_UNHANDLED_EXCEPTION;
+    __try {
+        rc = reinterpret_cast<FnSubLayerAdd>(fn)(eng, s, 0);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        rc = ERROR_UNHANDLED_EXCEPTION;
+    }
+    return rc;
+}
+
+DWORD SafeEngineClose(void* fn, HANDLE eng) {
+    DWORD rc = ERROR_UNHANDLED_EXCEPTION;
+    __try {
+        rc = reinterpret_cast<FnEngineClose>(fn)(eng);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        rc = ERROR_UNHANDLED_EXCEPTION;
+    }
+    return rc;
+}
+
 const char* const kFnNames[kFnCount] = {
     "FwpmEngineOpen0", "FwpmEngineClose0", "FwpmProviderAdd0", "FwpmSubLayerAdd0",
-    "FwpmFilterAdd0", "FwpmFilterGetById0", "FwpmFilterDeleteById0", "FwpmFreeMemory",
+    "FwpmFilterAdd0", "FwpmFilterGetById0", "FwpmFilterDeleteById0", "FwpmFreeMemory0",
     "FwpmGetAppIdFromFileName0", "FwpmNetEventSubscribe0", "FwpmNetEventUnsubscribe0"};
+
+DWORD SafeEventSub(void* fn, HANDLE eng, const FWPM_NET_EVENT_SUBSCRIPTION0* sub, void* ctx,
+                   HANDLE* out) {
+    DWORD rc = ERROR_UNHANDLED_EXCEPTION;
+    __try {
+        rc = reinterpret_cast<FnEventSub>(fn)(
+            eng, sub,
+            reinterpret_cast<void (CALLBACK*)(void*, const FWPM_NET_EVENT1*)>(&WfpEventCb0), ctx,
+            out);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        rc = ERROR_UNHANDLED_EXCEPTION;
+        if (out) *out = nullptr;
+    }
+    return rc;
+}
 
 // 任一入口缺失即整体判不可用：半残的函数表比干净的失败更难排查。
 bool LoadWfpApi(void** slots, const char** missOut) {
@@ -173,27 +220,29 @@ BackendState WfpBackend::Start(const RuleTable* table, Ring<FlowEvent>* flows,
     std::memset(&prov, 0, sizeof(prov));
     prov.providerKey = kProvider;
     prov.displayData.name = const_cast<LPWSTR>(L"SimpleSnitch");
-    provAdd(eng, &kProvider, &prov, 0);
+    // 安全软件注入（如 aiep/hips）会在 BFE 调用内部触发 AV；这些注册步骤是可选的，
+    // 统一用 SEH 兜住，避免一次异常把整个后端拖挂。
+    const DWORD prc = SafeProviderAdd(reinterpret_cast<void*>(provAdd), eng, &kProvider, &prov);
+    if (prc != ERROR_SUCCESS) SSN_LOGW("FwpmProviderAdd0 rc=%lu（可选步骤，忽略）", static_cast<unsigned long>(prc));
+
     FnSubLayerAdd subAdd = reinterpret_cast<FnSubLayerAdd>(Fn(kFnSubLayerAdd));
     FWPM_SUBLAYER0 sl;
     std::memset(&sl, 0, sizeof(sl));
     sl.subLayerKey = kSubLayer;
     sl.displayData.name = const_cast<LPWSTR>(L"SimpleSnitch");
     sl.weight = 0xFFFF;  // PERMIT 层：压过一切 block
-    const DWORD slRc = subAdd(eng, &sl, 0);
+    const DWORD slRc = SafeSubLayerAdd(reinterpret_cast<void*>(subAdd), eng, &sl);
     if (slRc != ERROR_SUCCESS) SSN_LOGW("FwpmSubLayerAdd0 rc=%lu", static_cast<unsigned long>(slRc));
     FWPM_SUBLAYER0 slB = sl;  // BLOCK 层：低于 PERMIT，兜底块永远可被顶掉
     slB.subLayerKey = kBlockSub;
     slB.weight = 0x8000;
-    subAdd(eng, &slB, 0);
+    SafeSubLayerAdd(reinterpret_cast<void*>(subAdd), eng, &slB);
     // 订阅失败 = 完全没有事件来源，直接判不可用（不做假启动）。
     FnEventSub evSub = reinterpret_cast<FnEventSub>(Fn(kFnEventSub0));
     FWPM_NET_EVENT_SUBSCRIPTION0 sub;
     std::memset(&sub, 0, sizeof(sub));
     HANDLE sh = nullptr;
-    rc = evSub(eng, &sub,
-               reinterpret_cast<void (CALLBACK*)(void*, const FWPM_NET_EVENT1*)>(&WfpEventCb0),
-               this, &sh);
+    rc = SafeEventSub(reinterpret_cast<void*>(evSub), eng, &sub, this, &sh);
     if (rc != ERROR_SUCCESS || sh == nullptr) {
         char buf[128];
         std::snprintf(buf, sizeof(buf), "FwpmNetEventSubscribe0 rc=%lu",
@@ -216,12 +265,7 @@ BackendState WfpBackend::Start(const RuleTable* table, Ring<FlowEvent>* flows,
         err_.clear();
         g4_ = g6_ = 0;
         blockOn_ = false;
-        // 阻断模式开机即挂兜底块。引擎首轮 Pump 把预存规则落成 permit 之前
-        // 会多弹一次，可接受（Little Snitch 首启同样逐条确认）。
-        const AppMode m = mode_.load(std::memory_order_relaxed);
-        if ((m == AppMode::Alert || m == AppMode::SilentDeny) &&
-            observeOnly_.load(std::memory_order_relaxed) == 0)
-            InstallDefaultBlockLocked();
+        // 黑名单制：默认不挂兜底块（否则等于断网），只有 strict 模式才全拦。
         bOn = blockOn_;
     }
     eventsSeen_.store(0, std::memory_order_relaxed);

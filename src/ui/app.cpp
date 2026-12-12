@@ -110,8 +110,22 @@ bool App::StartBackend() {
 #endif
     }
     backendStarted_ = (st == BackendState::Ok);
+    if (backendStarted_) PushDenyRules();  // 启动即把已有 Deny 规则落成 BLOCK filter
     if (!backendStarted_) SSN_LOGW("backend unavailable state=%s", ToString(st));
     return backendStarted_;
+}
+
+// 黑名单制：把启用的 Deny 规则（按程序路径）同步给后端。
+void App::PushDenyRules() {
+    if (!backend_) return;
+    std::vector<std::string> deny;
+    for (const Rule& r : set_.Rules()) {
+        if (!r.enabled || r.filter != FilterAction::Deny) continue;
+        const std::string& pat = r.spec.procPattern;
+        if (pat.find('\\') != std::string::npos || pat.find('/') != std::string::npos)
+            deny.push_back(pat);
+    }
+    backend_->SyncDenies(deny);
 }
 
 void App::ApplyConfig() {

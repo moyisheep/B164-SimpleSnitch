@@ -78,6 +78,12 @@ void Log::VWrite(LogLevel level, const char* fmt, std::va_list ap) {
     PushLocked(level, msg);
 }
 
+void Log::SetFile(const char* path) {
+    std::lock_guard<std::mutex> lk(mu_);
+    if (file_) { std::fclose(static_cast<FILE*>(file_)); file_ = nullptr; }
+    if (path && path[0]) { file_ = std::fopen(path, "ab"); }
+}
+
 void Log::PushLocked(LogLevel level, const char* msg) {
     if (static_cast<int>(level) < static_cast<int>(minLevel_)) return;
     LogRec& slot = buf_[write_];
@@ -93,6 +99,7 @@ void Log::PushLocked(LogLevel level, const char* msg) {
     char line[SSN_MAX_MSG + 64];
     std::snprintf(line, sizeof(line), "[ssn:%s] %s\n", LogLevelName(level), msg);
     DebugOut(line);
+    if (file_) { std::fwrite(line, 1, std::strlen(line), static_cast<FILE*>(file_)); std::fflush(static_cast<FILE*>(file_)); }
 }
 
 std::size_t Log::Count() const {

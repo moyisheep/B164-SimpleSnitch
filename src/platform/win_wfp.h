@@ -88,6 +88,11 @@ public:
     // 引擎判定回调（装配层 hooks.onVerdict 转发）：把规则/缓存判定落成
     // PERMIT filter。缺了它，预存规则永远不生效——所有连接都会被兜底 BLOCK 拦死。
     void OnVerdict(const FlowEvent& ev, const FlowVerdict& v);
+    // 黑名单制：默认放行（不挂兜底块），只把 Deny 规则的程序落成 BLOCK filter。
+    void SyncDenies(const std::vector<std::string>& paths) override;
+    // 严格模式（Ask/Deny 全拦）才挂无条件兜底块；默认关，否则默认拒绝会直接断网。
+    void SetStrict(bool on);
+    bool Strict() const { return strict_; }
     // 挂上 DNS 嗅探表后在 push FlowEvent 之前填 flow.host（时序约束同 WinBackend）。
     void SetDns(DnsSnoop* dns) { dns_.store(dns, std::memory_order_release); }
     void SetObserveOnly(bool on) { observeOnly_.store(on ? 1 : 0, std::memory_order_relaxed); }
@@ -127,6 +132,8 @@ private:
     void FreeBlobLocked(AppEnt& e);
     void PurgeFiltersLocked();
     void EvictLocked();
+    std::unordered_map<std::string, AppEnt> denies_;  // 黑名单条目（按路径字符串）
+    bool strict_ = false;                             // 严格模式：挂无条件兜底块
     bool GetAppIdBlob(AppEnt& e);  // 仅事件缺 blob 时按 DOS 路径兜底生成
     // hdr 实为 const FWPM_NET_EVENT_HEADER1*：事件不带 pid，五元组反查补齐。
     void FillProcInfoLocked(AppEnt& e, const void* hdr);

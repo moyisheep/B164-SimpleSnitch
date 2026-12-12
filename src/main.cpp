@@ -61,12 +61,15 @@ void LoadChineseFont() {
 
 int main(int argc, char** argv) {
     std::string home;
+    std::string logPath;
     bool minimized = false;
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
         if (a == "--home" && i + 1 < argc) home = argv[++i];
+        else if (a == "--log" && i + 1 < argc) logPath = argv[++i];
         else if (a == "--minimized") minimized = true;
     }
+    if (!logPath.empty()) ssn::Log::Get().SetFile(logPath.c_str());
     if (home.empty()) home = AppDataDir();
 
     ssn::App app;

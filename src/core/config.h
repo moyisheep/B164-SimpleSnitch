@@ -27,7 +27,7 @@ struct Paths {
 };
 
 struct Config {
-    AppMode mode = AppMode::Alert;
+    AppMode mode = AppMode::SilentAllow;  // 黑名单制：默认放行，只拦 Deny 规则
     FilterAction defaultFilter = FilterAction::Ask;
     bool observeOnly = false;
     bool autoStartBackend = true;

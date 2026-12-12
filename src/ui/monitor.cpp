@@ -91,6 +91,17 @@ void MonitorPanel::PublishRules() {
     if (!set_ || !table_ || !engine_) return;
     table_->Publish(std::make_shared<const CompiledRules>(set_->Compile()));
     engine_->InvalidateCache();
+    // 黑名单制后端（WFP）要把 Deny 规则落成 BLOCK filter，否则规则只是摆设。
+    if (backend_ != nullptr) {
+        std::vector<std::string> deny;
+        for (const Rule& r : set_->Rules()) {
+            if (!r.enabled || r.filter != FilterAction::Deny) continue;
+            const std::string& pat = r.spec.procPattern;
+            if (pat.find('\\') != std::string::npos || pat.find('/') != std::string::npos)
+                deny.push_back(pat);
+        }
+        backend_->SyncDenies(deny);
+    }
     dirty_ = true;
 }
 

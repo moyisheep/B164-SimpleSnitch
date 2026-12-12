@@ -112,7 +112,7 @@ void WfpBackend::SetMode(AppMode mode) {
     mode_.store(mode, std::memory_order_relaxed);
     std::lock_guard<std::mutex> lk(mu_);
     if (engine_ == nullptr) return;
-    const bool block = (mode == AppMode::Alert || mode == AppMode::SilentDeny) &&
+    const bool block = strict_ && (mode == AppMode::Alert || mode == AppMode::SilentDeny) &&
                        observeOnly_.load(std::memory_order_relaxed) == 0;
     if (block && !blockOn_) {
         InstallDefaultBlockLocked();
@@ -216,6 +216,58 @@ void WfpBackend::HandleEvent(const void* evv) {
 void __stdcall WfpEventCb0(void* context, const void* ev) {
     WfpBackend* self = static_cast<WfpBackend*>(context);
     if (self != nullptr) self->HandleEvent(ev);
+}
+
+// 黑名单同步：按路径集合做增量——多余的删 filter、新增的挂 BLOCK。
+// 默认放行的网络不受影响，只有命中 Deny 规则的程序被挡。
+void WfpBackend::SyncDenies(const std::vector<std::string>& paths) {
+    std::lock_guard<std::mutex> lk(mu_);
+    if (engine_ == nullptr) return;
+    std::unordered_map<std::string, int> want;
+    for (const std::string& p : paths) {
+        if (!p.empty()) want[p] = 1;
+    }
+    for (auto it = denies_.begin(); it != denies_.end();) {
+        if (want.count(it->first) != 0) {
+            ++it;
+            continue;
+        }
+        DelFilterLocked(it->second.id4);
+        DelFilterLocked(it->second.id6);
+        FreeBlobLocked(it->second);
+        it = denies_.erase(it);
+    }
+    int added = 0;
+    for (auto& kv : want) {
+        if (denies_.count(kv.first) != 0) continue;
+        AppEnt e;
+        e.pathUtf8 = kv.first;
+        e.wpath = Utf8ToWide(kv.first);
+        if (!GetAppIdBlob(e)) continue;
+        const bool ok4 = AddFilterLocked(e, true, false, &e.id4);
+        const bool ok6 = AddFilterLocked(e, false, false, &e.id6);
+        if (!ok4 && !ok6) {
+            FreeBlobLocked(e);
+            continue;
+        }
+        e.state = 2;
+        e.sinceMs = NowMs();
+        denies_.emplace(kv.first, std::move(e));
+        ++added;
+    }
+    SSN_LOGI("wfp denies applied total=%zu added=%d", denies_.size(), added);
+}
+
+void WfpBackend::SetStrict(bool on) {
+    strict_ = on;
+    std::lock_guard<std::mutex> lk(mu_);
+    if (engine_ == nullptr) return;
+    if (on) {
+        InstallDefaultBlockLocked();
+    } else {
+        RemoveDefaultBlockLocked();
+    }
+    SSN_LOGW("wfp strict=%d defaultBlock=%d", on ? 1 : 0, blockOn_ ? 1 : 0);
 }
 
 }  // namespace ssn
