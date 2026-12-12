@@ -123,7 +123,12 @@ bool PromptPanel::Render() {
     ImGui::Text("协议: %s   本地端口: %u   PID: %u", ToString(it.req.flow.proto),
                 static_cast<unsigned>(it.req.flow.lport), it.req.flow.pid);
     if (!it.req.path.empty()) ImGui::Text("程序: %s", it.req.path.c_str());
-    if (queue_.size() > 1) ImGui::Text("等待中: %zu 条", queue_.size());
+    if (queue_.size() > 1) {
+        // WFP 后端弹窗时连接已被兜底块拦死，不是扣在半路——文案必须说清。
+        const bool blockAsk = backend_ != nullptr &&
+                              backend_->Caps().promptMode == PromptMode::BlockThenAsk;
+        ImGui::Text(blockAsk ? "已阻断，待决策: %zu 条" : "等待中: %zu 条", queue_.size());
+    }
 
     const std::uint64_t now = NowMs();
     std::int64_t left = static_cast<std::int64_t>(it.req.deadlineTick) -

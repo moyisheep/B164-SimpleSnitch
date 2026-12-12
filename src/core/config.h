@@ -34,7 +34,7 @@ struct Config {
     bool toastEnabled = true;
     bool privacyEnabled = false;
     bool denyLogToFile = false;
-    bool dnsSnoopEnabled = true;   // 旁路嗅探 DNS 应答，给弹窗/规则补域名
+    bool dnsSnoopEnabled = false;  // 默认关：WFP 构建下嗅探要开 WinDivert 驱动，会被火绒拦
     bool sniEnabled = false;       // 额外嗅探出站 443 ClientHello 取 SNI
     std::uint64_t askTimeoutMs = 20000;
     std::uint64_t cacheTtlSec = 300;

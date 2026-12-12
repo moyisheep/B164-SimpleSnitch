@@ -27,8 +27,15 @@ enum class BackendState : std::uint8_t {
     Unapproved = 4, AlreadyRunning = 5, Stopped = 6
 };
 
+// 询问时连接处于什么状态：扣包（WinDivert 扣留 SYN）或先拦后问（WFP 挂 BLOCK filter）。
+enum class PromptMode : std::uint8_t { PacketHold = 0, BlockThenAsk = 1 };
+
 struct BackendCaps {
     bool canBlock = false;
+    // false = 后端不扣原始报文，弹窗时连接要么已放行要么被 filter 拦死。
+    // 默认 true 与 WinBackend 既有行为一致，win_backend.* 无需改动。
+    bool canHoldSyn = true;
+    PromptMode promptMode = PromptMode::PacketHold;
     bool hasPidAtDecision = false;
     bool hasRemoteHostname = false;
     bool canPauseFlow = false;

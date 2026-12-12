@@ -2,11 +2,15 @@
 
 #include <chrono>
 #include <cstdio>
+#include <cstring>
 
 #include "backend.h"
 #include "log.h"
 #include "store.h"
-#include "win_backend.h"  // 仅装配层允许跨到 platform；MakeWinBackend/BindToken/SetDns
+#include "win_wfp.h"  // 装配层工厂 CreateBackend；WFP 为 b10 起默认后端
+#ifdef SSN_BACKEND_WINDIVERT
+#include "win_backend.h"  // 扣包后端的 SetHeldTtlMs/SetObserveOnly/HeldKeyFromFlow
+#endif
 
 namespace ssn {
 namespace {
@@ -36,7 +40,7 @@ bool App::Init(const std::string& cliHome) {
     set_.SetObserveOnly(cfg_.observeOnly);
     table_.Publish(std::make_shared<const CompiledRules>(set_.Compile()));
 
-    backend_.reset(new WinBackend());
+    backend_ = CreateBackend();  // SSN_BACKEND_WINDIVERT 编译期选 WinDivert，否则 WFP
     engine_.Attach(&set_, &table_, backend_.get(), &flows_, &prompts_);
     ApplyConfig();
 
@@ -44,15 +48,25 @@ bool App::Init(const std::string& cliHome) {
     hooks.onVerdict = [this](const FlowEvent& ev, const FlowVerdict& v) {
         stats_.Record(ev, v);
         monitor_.OnVerdict(ev, v);
+        // WFP 必须把 Allow 判定落成 PERMIT filter，否则兜底 BLOCK 会拦死一切；
+        // 引擎 Answer 路径先 Resolve（清 token/计数）再走这里，OnVerdict 幂等。
+        if (std::strcmp(backend_->Name(), "wfp") == 0)
+            static_cast<WfpBackend*>(backend_.get())->OnVerdict(ev, v);
     };  // 故意不接 onAsk：Engine::Ask 已把请求压进 prompts_ 环，重复消费会双入队。
     engine_.SetHooks(hooks);
 
-    WinBackend* win = static_cast<WinBackend*>(backend_.get());
     // DNS 嗅探是旁路只读增强：句柄打不开只留日志，弹窗继续显示裸 IP。
+    // 注意 dns_snoop 自身依赖 WinDivert SNIFF 句柄——纯 WFP 构建下 Start 会失败，
+    // 弹窗显示裸 IP、域名规则退化（见 docs/wfp-cmake.md）。
     if (cfg_.dnsSnoopEnabled) {
         std::string derr;
-        if (dns_.Start(cfg_.sniEnabled, &derr)) win->SetDns(&dns_);
-        else SSN_LOGW("dns snoop off: %s", derr.c_str());
+        if (dns_.Start(cfg_.sniEnabled, &derr)) {
+            if (std::strcmp(backend_->Name(), "wfp") == 0)
+                static_cast<WfpBackend*>(backend_.get())->SetDns(&dns_);
+#ifdef SSN_BACKEND_WINDIVERT
+            else static_cast<WinBackend*>(backend_.get())->SetDns(&dns_);
+#endif
+        } else SSN_LOGW("dns snoop off: %s", derr.c_str());
     }
     prompt_.Attach(&engine_, backend_.get(),
                    [this](std::uint64_t token, const Flow& flow) {
@@ -72,19 +86,28 @@ bool App::Init(const std::string& cliHome) {
 }
 
 bool App::StartBackend() {
-    WinBackend* win = static_cast<WinBackend*>(backend_.get());
-    win->SetHeldTtlMs(cfg_.askTimeoutMs + 2000ull);  // 必须 > 引擎超时，双保险
-    BackendState st = win->Start(&table_, &flows_, &prompts_);
+#ifdef SSN_BACKEND_WINDIVERT
+    // 扣包后端才有扣留 TTL 可调；WFP 无扣包池，直接 Start。
+    WinBackend* win = (std::strcmp(backend_->Name(), "wfp") != 0)
+                          ? static_cast<WinBackend*>(backend_.get()) : nullptr;
+    if (win != nullptr) win->SetHeldTtlMs(cfg_.askTimeoutMs + 2000ull);  // 必须 > 引擎超时
+#endif
+    BackendState st = backend_->Start(&table_, &flows_, &prompts_);
     if (st != BackendState::Ok) {
-        // 拦截模式打不开就退而求其次：SNIFF 复制模式只观察不扣包。
-        SSN_LOGW("backend start failed state=%s, retry observe", ToString(st));
-        win->SetObserveOnly(true);
-        st = win->Start(&table_, &flows_, &prompts_);
-        if (st == BackendState::Ok) {
-            cfg_.mode = AppMode::Observe;
-            engine_.SetMode(AppMode::Observe);
-            backend_->SetMode(AppMode::Observe);
+#ifdef SSN_BACKEND_WINDIVERT
+        // 扣包后端拦截模式打不开就退而求其次：SNIFF 复制模式只观察不扣包。
+        // WFP 没有无扣包的事件通道（兜底块摘掉就没了），不做 observe 重试。
+        if (win != nullptr) {
+            SSN_LOGW("backend start failed state=%s, retry observe", ToString(st));
+            win->SetObserveOnly(true);
+            st = win->Start(&table_, &flows_, &prompts_);
+            if (st == BackendState::Ok) {
+                cfg_.mode = AppMode::Observe;
+                engine_.SetMode(AppMode::Observe);
+                backend_->SetMode(AppMode::Observe);
+            }
         }
+#endif
     }
     backendStarted_ = (st == BackendState::Ok);
     if (!backendStarted_) SSN_LOGW("backend unavailable state=%s", ToString(st));
@@ -101,7 +124,14 @@ void App::ApplyConfig() {
 }
 
 void App::BindTokenToFlow(std::uint64_t token, const Flow& flow) {
+    if (std::strcmp(backend_->Name(), "wfp") == 0) {
+        // WFP 决策粒度是按程序（filter 按 appId），绑 pathHash 对应表项。
+        static_cast<WfpBackend*>(backend_.get())->BindToken(token, flow);
+        return;
+    }
+#ifdef SSN_BACKEND_WINDIVERT
     static_cast<WinBackend*>(backend_.get())->BindToken(token, HeldKeyFromFlow(flow));
+#endif
 }
 
 void App::Tick() {

@@ -19,8 +19,9 @@ namespace ssn {
 
 // 顶层装配：拥有 core 对象、后端、DNS 嗅探表与托盘，负责启动顺序、
 // 每帧驱动顺序、降级与退出保存。
-// app.cpp 是唯一允许 include platform 头的 UI 编译单元（分层约定的装配例外），
-// token 桥接直接用 win_backend.h 的 HeldKeyFromFlow，不重复实现五元组哈希。
+// app.cpp 是唯一允许 include platform 头的 UI 编译单元（分层约定的装配例外）。
+// b10 起后端经 win_wfp.h 的 CreateBackend() 工厂选择（默认 WFP，可选 WinDivert），
+// token 桥接按 Name() 分发：WFP 绑 flow.pathHash，WinDivert 绑 HeldKeyFromFlow 五元组。
 class App {
 public:
     bool Init(const std::string& cliHome);  // 失败返回 false，errOut 由日志承载

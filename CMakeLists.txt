@@ -14,7 +14,18 @@ find_package(nlohmann_json CONFIG REQUIRED)
 
 set(WD_DIR "${CMAKE_CURRENT_SOURCE_DIR}/third_party/windivert")
 
+# 拦截后端：wfp（默认，系统自带，免驱动） | windivert（需要内核驱动，火绒会拦）
+set(SS_BACKEND "wfp" CACHE STRING "防火墙后端: wfp | windivert")
+set_property(CACHE SS_BACKEND PROPERTY STRINGS wfp windivert)
+
 file(GLOB_RECURSE SNITCH_SRC CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/src/*.cpp")
+
+if(SS_BACKEND STREQUAL "windivert")
+  list(FILTER SNITCH_SRC EXCLUDE REGEX "/src/platform/win_wfp(_filter|_event)?\\.cpp$")
+else()
+  list(FILTER SNITCH_SRC EXCLUDE REGEX "/src/platform/win_backend(_recv)?\\.cpp$")
+endif()
+
 add_executable(SimpleSnitch WIN32 ${SNITCH_SRC})
 
 target_include_directories(SimpleSnitch PRIVATE

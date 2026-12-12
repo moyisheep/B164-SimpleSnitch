@@ -1,0 +1,221 @@
+// WfpBackend 的事件解析、判定落地与模式切换（与 win_wfp.cpp、win_wfp_filter.cpp
+// 属同一个类）。FWPM 结构体字段已对照 mingw fwpmtypes.h 逐名核实：
+//   FWPM_NET_EVENT_HEADER1 无 pid → 五元组 QueryOwnerPid 反查；
+//   FWPM_NET_EVENT1.classifyDrop 为 FWPM_NET_EVENT_CLASSIFY_DROP1*（filterId 在此）；
+//   appId 是 FWP_BYTE_BLOB（UTF-16LE 的 NT 设备路径），字段名 Size/Data。
+#include "win_wfp.h"
+
+#ifndef _WIN32_WINNT
+#define _WIN32_WINNT 0x0A00
+#endif
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <winsock2.h>
+#include <windows.h>
+#include <fwpmu.h>
+
+#include <cstdio>
+#include <cstring>
+
+#include "dns_snoop.h"
+#include "log.h"
+#include "rules.h"
+#include "win_procinfo.h"
+
+namespace ssn {
+namespace {
+
+constexpr std::uint64_t kAskCooloffMs = 60000;  // 拒绝后重问窗口，对齐 engine kDenyCooloffMs
+
+std::wstring Utf8ToWide(const std::string& s) {
+    if (s.empty()) return std::wstring();
+    const int n = ::MultiByteToWideChar(CP_UTF8, 0, s.c_str(), static_cast<int>(s.size()),
+                                        nullptr, 0);
+    std::wstring w(static_cast<std::size_t>(n > 0 ? n : 0), L'\0');
+    if (n > 0) ::MultiByteToWideChar(CP_UTF8, 0, s.c_str(), static_cast<int>(s.size()), &w[0], n);
+    return w;
+}
+
+// appId blob → 小写 UTF-8 的 NT 路径（\device\harddiskvolume3\...），作 map 键。
+std::string BlobToNtPath(const FWP_BYTE_BLOB* b) {
+    if (b == nullptr || b->size < 2 || b->size > 8192) return std::string();
+    const int cw = static_cast<int>(b->size / sizeof(wchar_t));
+    const int n = ::WideCharToMultiByte(CP_UTF8, 0, reinterpret_cast<LPCWCH>(b->data), cw,
+                                        nullptr, 0, nullptr, nullptr);
+    if (n <= 0) return std::string();
+    std::string s(static_cast<std::size_t>(n), '\0');
+    ::WideCharToMultiByte(CP_UTF8, 0, reinterpret_cast<LPCWCH>(b->data), cw, &s[0], n,
+                          nullptr, nullptr);
+    for (std::size_t i = 0; i < s.size(); ++i) {
+        if (s[i] >= 'A' && s[i] <= 'Z') s[i] = static_cast<char>(s[i] - 'A' + 'a');
+    }
+    return s;
+}
+
+}  // namespace
+
+// 事件不带 pid：五元组反查拥有进程，补路径/签名/SID。WFP 事件的地址与端口
+// 均为主机序，与 Ipv4 约定一致，无需转换。失败只留空字段，绝不弹窗误判。
+void WfpBackend::FillProcInfoLocked(AppEnt& e, const void* hdrv) {
+    const FWPM_NET_EVENT_HEADER1* h = static_cast<const FWPM_NET_EVENT_HEADER1*>(hdrv);
+    if (h == nullptr || e.pid != 0) return;
+    std::uint32_t pid = 0;
+    if (!QueryOwnerPid(h->ipProtocol, h->localAddrV4, h->localPort, h->remoteAddrV4,
+                       h->remotePort, &pid) || pid == 0)
+        return;
+    ProcInfo pi;
+    const std::uint64_t now = NowMs();
+    if (!procCache_.Get(pid, now, &pi)) {
+        pi = ProcInfo();
+        QueryProcInfo(pid, &pi);
+        procCache_.Put(pid, pi, SSN_PROC_TTL_MS);
+    }
+    e.pid = pid;
+    if (pi.ok) {  // DOS 路径覆盖 NT 路径显示，规则通配才能命中
+        e.pathUtf8 = pi.path;
+        e.signature = pi.signature;
+        e.ownerSid = pi.ownerSid;
+        e.wpath = Utf8ToWide(pi.path);
+    }
+}
+
+void WfpBackend::PushEventLocked(AppEnt& e, std::uint64_t key, const void* hdrv, bool isNew) {
+    const FWPM_NET_EVENT_HEADER1* h = static_cast<const FWPM_NET_EVENT_HEADER1*>(hdrv);
+    if (h == nullptr || flows_ == nullptr) return;
+    FlowEvent ev;
+    ev.flow.proto = (h->ipProtocol == 6) ? Protocol::Tcp : Protocol::Udp;
+    ev.flow.laddr = h->localAddrV4;
+    ev.flow.lport = h->localPort;
+    ev.flow.raddr = h->remoteAddrV4;
+    ev.flow.rport = h->remotePort;
+    ev.flow.pid = e.pid;
+    ev.flow.pathHash = key;
+    ev.flow.startTick = NowMs();
+    ev.flow.txBytes = 1;
+    ev.flow.direction = Direction::Out;
+    ev.path = e.pathUtf8;
+    ev.signature = e.signature;
+    ev.ownerSid = e.ownerSid;
+    ev.bytes = 1;
+    ev.isNew = isNew;
+    ev.inbound = false;
+    // host 必须在 push 之前填（FlowKey 含 host，engine 之后填会改变缓存键）。
+    DnsSnoop* d = dns_.load(std::memory_order_relaxed);
+    if (d != nullptr) d->Lookup(ev.flow.raddr, &ev.flow.host);
+    flows_->TryPush(ev);
+}
+
+// Alert/SilentDeny 挂兜底块，其余模式摘除。SilentAllow 下已允许程序保留
+// PERMIT filter（无害，且重开 Alert 时免重复询问）。
+void WfpBackend::SetMode(AppMode mode) {
+    mode_.store(mode, std::memory_order_relaxed);
+    std::lock_guard<std::mutex> lk(mu_);
+    if (engine_ == nullptr) return;
+    const bool block = (mode == AppMode::Alert || mode == AppMode::SilentDeny) &&
+                       observeOnly_.load(std::memory_order_relaxed) == 0;
+    if (block && !blockOn_) {
+        InstallDefaultBlockLocked();
+    } else if (!block && blockOn_) {
+        RemoveDefaultBlockLocked();
+    }
+}
+
+// 引擎判定 → PERMIT filter。Answer 路径里 Resolve 已把 state 置 1、计数已清，
+// 这里只补 filter；规则/缓存直接 Allow 的路径（无 Resolve）在此完成全部记账。
+void WfpBackend::OnVerdict(const FlowEvent& ev, const FlowVerdict& v) {
+    if (v.filter != FilterAction::Allow || ev.flow.pathHash == 0) return;
+    std::lock_guard<std::mutex> lk(mu_);
+    AppEnt& e = apps_[ev.flow.pathHash];
+    if (e.blob == nullptr) {
+        if (e.pathUtf8.empty()) e.pathUtf8 = ev.path;
+        if (e.signature.empty()) e.signature = ev.signature;
+        if (e.ownerSid.empty()) e.ownerSid = ev.ownerSid;
+        if (e.pid == 0) e.pid = ev.flow.pid;
+        if (e.wpath.empty()) e.wpath = Utf8ToWide(ev.path);
+        if (!GetAppIdBlob(e)) {
+            apps_.erase(ev.flow.pathHash);  // 造不出 blob 就留空占位，避免误配
+            ++noBlob_;
+            return;
+        }
+    }
+    if (e.state == 1 && (e.id4 != 0 || e.id6 != 0)) return;  // 幂等：已有 permit
+    DelFilterLocked(e.id4);
+    DelFilterLocked(e.id6);
+    e.id4 = e.id6 = 0;
+    const bool ok4 = AddFilterLocked(e, true, true, &e.id4);
+    const bool ok6 = AddFilterLocked(e, false, true, &e.id6);
+    if (!ok4 && !ok6) { e.state = 2; e.sinceMs = NowMs(); return; }  // 挂失败按拒绝处理
+    if (e.state == 0) blockedApps_.fetch_sub(1, std::memory_order_relaxed);
+    e.state = 1;
+    e.token = 0;
+    ++permittedApps_;
+    EvictLocked();
+}
+
+// BFE 工作线程入口：blob 拷贝、查表、挂 filter、入环，全程不阻塞不做决策。
+void WfpBackend::HandleEvent(const void* evv) {
+    if (!running_.load(std::memory_order_acquire) || evv == nullptr) return;
+    const FWPM_NET_EVENT1* ev = static_cast<const FWPM_NET_EVENT1*>(evv);
+    eventsSeen_.fetch_add(1, std::memory_order_relaxed);
+    if (ev->type != FWPM_NET_EVENT_TYPE_CLASSIFY_DROP || ev->classifyDrop == nullptr) return;
+    const FWPM_NET_EVENT_HEADER1& h = ev->header;
+    if (h.ipVersion != FWP_IP_VERSION_V4) return;  // Flow 模型无 v6 地址位，计数后跳过
+    if (h.ipProtocol != 6 && h.ipProtocol != 17) return;
+    if ((h.flags & FWPM_NET_EVENT_FLAG_REMOTE_ADDR_SET) == 0) return;
+    if ((h.flags & FWPM_NET_EVENT_FLAG_APP_ID_SET) == 0 || h.appId.size == 0) { ++noBlob_; return; }
+    const std::string ntPath = BlobToNtPath(&h.appId);
+    const std::uint64_t key = ntPath.empty() ? 0 : HashPathLower(ntPath);
+    if (key == 0) { ++noBlob_; return; }
+    const AppMode m = mode_.load(std::memory_order_relaxed);
+    std::lock_guard<std::mutex> lk(mu_);
+    // 只认兜底块产生的 drop：其它软件（Defender/火绒）的 drop 不是我们的决策点。
+    if (!blockOn_ || (ev->classifyDrop->filterId != g4_ && ev->classifyDrop->filterId != g6_))
+        return;
+    std::unordered_map<std::uint64_t, AppEnt>::iterator it = apps_.find(key);
+    if (it != apps_.end()) {
+        AppEnt& e = it->second;
+        if (e.state == 1) return;
+        const std::uint64_t now = NowMs();
+        const bool reask = (e.state == 2 || (e.state == 0 && e.token == 0)) &&
+                           now - e.sinceMs >= kAskCooloffMs;
+        if (!reask || m != AppMode::Alert) return;  // 冷却内/非 Alert：静默保持阻断
+        e.state = 0;
+        e.sinceMs = now;
+        ++blockedApps_;
+        PushEventLocked(e, key, &h, false);
+        return;
+    }
+    AppEnt e;
+    e.pathUtf8 = ntPath;  // 反查失败时至少显示 NT 路径
+    CopyBlobLocked(e, &h.appId);
+    FillProcInfoLocked(e, &h);
+    e.sinceMs = NowMs();
+    if (m == AppMode::Alert && observeOnly_.load(std::memory_order_relaxed) == 0) {
+        e.state = 0;
+        ++blockedApps_;
+        PushEventLocked(e, key, &h, true);
+    } else if (m == AppMode::SilentDeny) {
+        e.state = 2;
+        ++dropApps_;
+    } else {
+        // SilentAllow/Observe/Off 下仍收到兜底块 drop = 模式切换竞态：放行收尾。
+        if (AddFilterLocked(e, true, true, &e.id4)) {
+            AddFilterLocked(e, false, true, &e.id6);
+            e.state = 1;
+            ++permittedApps_;
+        } else {
+            e.state = 2;  // 造不出 permit：保守记为拒绝，避免刷屏
+            ++dropApps_;
+        }
+    }
+    apps_[key] = std::move(e);
+    EvictLocked();
+}
+
+void __stdcall WfpEventCb0(void* context, const void* ev) {
+    WfpBackend* self = static_cast<WfpBackend*>(context);
+    if (self != nullptr) self->HandleEvent(ev);
+}
+
+}  // namespace ssn
