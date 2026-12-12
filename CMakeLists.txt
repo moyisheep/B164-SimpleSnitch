@@ -12,18 +12,28 @@ find_package(SDL3 CONFIG REQUIRED)
 find_package(imgui CONFIG REQUIRED)
 find_package(nlohmann_json CONFIG REQUIRED)
 
-add_executable(SimpleSnitch WIN32
-  src/main.cpp
-)
+set(WD_DIR "${CMAKE_CURRENT_SOURCE_DIR}/third_party/windivert")
 
-target_include_directories(SimpleSnitch PRIVATE src)
+file(GLOB_RECURSE SNITCH_SRC CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/src/*.cpp")
+add_executable(SimpleSnitch WIN32 ${SNITCH_SRC})
+
+target_include_directories(SimpleSnitch PRIVATE src "${WD_DIR}/include")
 target_link_libraries(SimpleSnitch PRIVATE
   SDL3::SDL3
   imgui::imgui
   nlohmann_json::nlohmann_json
+  "${WD_DIR}/lib/WinDivert.lib"
   opengl32
   ws2_32
   iphlpapi
   psapi
+  advapi32
+  shell32
+  user32
 )
-target_compile_options(SimpleSnitch PRIVATE /utf-8 /W4 /permissive-)
+target_compile_options(SimpleSnitch PRIVATE /utf-8 /W4 /permissive- /wd4244 /wd4267)
+
+add_custom_command(TARGET SimpleSnitch POST_BUILD
+  COMMAND ${CMAKE_COMMAND} -E copy_if_different "${WD_DIR}/lib/WinDivert.dll" "$<TARGET_FILE_DIR:SimpleSnitch>"
+  COMMAND ${CMAKE_COMMAND} -E copy_if_different "${WD_DIR}/lib/WinDivert64.sys" "$<TARGET_FILE_DIR:SimpleSnitch>"
+)
