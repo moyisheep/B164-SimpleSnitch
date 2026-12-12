@@ -4,20 +4,20 @@
 
 namespace ssn {
 
-// HKCU Run èªå¯å¼å³ + æææ£æµ + ä»¥ç®¡çåéå¯ãå¨é¨ Win32ï¼åªå¨ platform/è£éå±ç¨ã
-// æ³¨åè¡¨å¼ååºå® SimpleSnitchï¼æ°æ®ä¸º "<exe>" --minimizedã
+// HKCU Run 自启开关 + 提权检测 + 以管理员重启。全部 Win32，只在 platform/装配层用。
+// 注册表值名固定 SimpleSnitch，数据为 "<exe>" --minimized。
 
 bool IsElevated();
 
-// exe å¨è·¯å¾ï¼UTF-8ï¼ï¼å¤±è´¥è¿åç©ºä¸²ã
+// exe 全路径（UTF-8），失败返回空串。
 std::string ExePathUtf8();
 
-// HKCU\...\Run ä¸æ¯å¦å·²ææ¬ç¨åºçèªå¯é¡¹ã
+// HKCU\...\Run 下是否已有本程序的自启项。
 bool AutostartEnabled();
 
 bool SetAutostart(bool on, std::string* err);
 
-// ShellExecuteExW runas æèµ·æ°å®ä¾ï¼æ²¿ç¨å½åå½ä»¤è¡åæ°ï¼ï¼ç¨æ·å¨ UAC éç¹å¦ä¼å¤±è´¥ã
+// ShellExecuteExW runas 拉起新实例（沿用当前命令行参数）；用户在 UAC 里点否会失败。
 bool RelaunchElevated(std::string* err);
 
 }  // namespace ssn

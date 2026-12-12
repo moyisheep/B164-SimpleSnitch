@@ -17,25 +17,30 @@
 
 namespace ssn {
 
-// é¡¶å±è£éï¼æ¥æ core å¯¹è±¡ãåç«¯ãDNS åæ¢è¡¨ä¸æçï¼è´è´£å¯å¨é¡ºåºã
-// æ¯å¸§é©±å¨é¡ºåºãéçº§ä¸éåºä¿å­ã
-// app.cpp æ¯å¯ä¸åè®¸ include platform å¤´ç UI ç¼è¯ååï¼åå±çº¦å®çè£éä¾å¤ï¼ï¼
-// token æ¡¥æ¥ç´æ¥ç¨ win_backend.h ç HeldKeyFromFlowï¼ä¸éå¤å®ç°äºåç»åå¸ã
+// 顶层装配：拥有 core 对象、后端、DNS 嗅探表与托盘，负责启动顺序、
+// 每帧驱动顺序、降级与退出保存。
+// app.cpp 是唯一允许 include platform 头的 UI 编译单元（分层约定的装配例外），
+// token 桥接直接用 win_backend.h 的 HeldKeyFromFlow，不重复实现五元组哈希。
 class App {
 public:
-    bool Init(const std::string& cliHome);  // å¤±è´¥è¿å falseï¼errOut ç±æ¥å¿æ¿è½½
-    void Tick();                            // æ¯å¸§ä¸æ¬¡å¼æé©±å¨
-    void Draw();                            // æ¯å¸§ä¸æ¬¡ UI ç»å¶ + æçå¨ä½æ¶è´¹
-    void Shutdown();                        // ææç/DNS + ååç«¯ + ä¿å­è§å/éç½®
+    bool Init(const std::string& cliHome);  // 失败返回 false，errOut 由日志承载
+    void Tick();                            // 每帧一次引擎驱动 + 性能采样
+    void Draw();                            // 每帧一次 UI 绘制 + 托盘动作消费
+    void Shutdown();                        // 拆托盘/DNS + 停后端 + 保存规则/配置
     bool ShouldQuit() const { return quit_; }
 
     void SetStartMinimized(bool on) { startMinimized_ = on; }
     bool StartMinimized() const { return startMinimized_; }
-    // çªå£å³é­è¯·æ±ï¼ææçâéèï¼æ æçâéåºãmain.cpp è½¬äº¤ã
+    // 窗口关闭请求：有托盘→隐藏，无托盘→退出。main.cpp 转交。
     void OnWindowClose();
     bool TakeHideRequest() { const bool r = hideReq_; hideReq_ = false; return r; }
     bool TakeRestoreRequest() { const bool r = restoreReq_; restoreReq_ = false; return r; }
     bool Silent() const { return silent_; }
+
+    // 快捷键入口（main.cpp 在 !io.WantCaptureKeyboard 时调用）。
+    void TogglePause();
+    void ToggleSilent();
+    void EmergencyAllow();  // 30 秒全放行，再按一次提前解除
 
 private:
     bool StartBackend();
@@ -44,6 +49,7 @@ private:
     void MaybeSave();
     void HandleTray();
     void SetSilent(bool on);
+    void UpdatePerf(std::uint64_t now);
 
     Config cfg_;
     Paths paths_;
@@ -58,9 +64,13 @@ private:
     TrayIcon tray_;
     PromptPanel prompt_;
     MonitorPanel monitor_;
+    PerfSnap perf_;
     std::uint64_t lastSaveMs_ = 0;
     std::uint64_t lastDenyMs_ = 0;
     std::uint64_t lastDenyWritten_ = 0;
+    std::uint64_t perfTickMs_ = 0;
+    std::uint64_t emergencyUntil_ = 0;
+    AppMode preEmergencyMode_ = AppMode::Alert;
     bool backendStarted_ = false;
     bool quit_ = false;
     bool trayOk_ = false;

@@ -11,7 +11,7 @@
 
 namespace ssn {
 
-// core å±ä¸å¾è°ç¨ Win32 APIï¼ææ°æ®æ ¹ç®å½åªæ¥èªæ¾å¼åæ°ãç¯å¢åéæå½åç®å½ã
+// core 层不得调用 Win32 API，故数据根目录只来自显式参数、环境变量或当前目录。
 constexpr const char* kEnvHome = "SSN_HOME";
 constexpr const char* kRootDirName = "simple-snitch";
 constexpr const char* kConfigName = "config.json";
@@ -23,6 +23,7 @@ struct Paths {
     std::string configFile;
     std::string rulesFile;
     std::string denyLogFile;
+    std::string profilesDir;  // <root>/profiles，规则 Profile 快照目录
 };
 
 struct Config {
@@ -33,17 +34,17 @@ struct Config {
     bool toastEnabled = true;
     bool privacyEnabled = false;
     bool denyLogToFile = false;
-    bool dnsSnoopEnabled = true;   // æè·¯åæ¢ DNS åºç­ï¼ç»å¼¹çª/è§åè¡¥åå
-    bool sniEnabled = false;       // é¢å¤åæ¢åºç« 443 ClientHello å SNI
+    bool dnsSnoopEnabled = true;   // 旁路嗅探 DNS 应答，给弹窗/规则补域名
+    bool sniEnabled = false;       // 额外嗅探出站 443 ClientHello 取 SNI
     std::uint64_t askTimeoutMs = 20000;
     std::uint64_t cacheTtlSec = 300;
     std::size_t pendingCap = 128;
     int cacheBits = 12;
     int minLogLevel = 1;  // 0=trace 1=info 2=warn 3=error
-    std::string backendName;  // ç©º=æè½åä½å¾èªå¨éæ©
-    std::vector<std::string> ignorePaths;  // åç¼å½ä¸­çè¿ç¨ä¸å¼¹çªï¼ç³»ç»æå¡ç¨ï¼
+    std::string backendName;  // 空=按能力位图自动选择
+    std::vector<std::string> ignorePaths;  // 前缀命中的进程不弹窗（系统服务用）
 
-    // è¶çå¼å¤¹ç´§ï¼é¿åéç½®æä»¶è¢«ææ¹åæå¼æè°æ­»ã
+    // 越界值夹紧，避免配置文件被手改后把引擎调死。
     void Clamp() {
         if (askTimeoutMs < 1000ull) askTimeoutMs = 1000ull;
         if (askTimeoutMs > 600000ull) askTimeoutMs = 600000ull;
@@ -80,7 +81,7 @@ struct Config {
     }
 };
 
-// cliHome éç©ºåä¼åï¼å¶æ¬¡ %SSN_HOME%ï¼æå <cwd>/simple-snitchã
+// cliHome 非空则优先；其次 %SSN_HOME%；最后 <cwd>/simple-snitch。
 inline std::string ResolveConfigRoot(const std::string& cliHome) {
     if (!cliHome.empty()) return cliHome;
     const char* env = std::getenv(kEnvHome);
@@ -99,6 +100,7 @@ inline Paths BuildPaths(const std::string& root) {
     p.configFile = (base / kConfigName).string();
     p.rulesFile = (base / kRulesName).string();
     p.denyLogFile = (base / kDenyLogName).string();
+    p.profilesDir = (base / "profiles").string();
     return p;
 }
 

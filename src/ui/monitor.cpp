@@ -1,5 +1,5 @@
-// MonitorPanel å¤å£³ï¼çº¢æ¡ãå·¥å·æ¡ãæ²çº¿ä¸è¿æ¥/ä¸»æºè¡¨ã
-// è§å/Profile/æ¥å¿è§å¾å¨ monitor_rules.cppï¼åæä»¶ â¤300 è¡æåï¼ã
+// MonitorPanel 外壳：红条、工具条、曲线与连接/主机表。
+// 规则/Profile/日志视图在 monitor_rules.cpp（单文件 ≤300 行拆分）。
 #include "monitor.h"
 
 #include <cstdio>
@@ -11,8 +11,8 @@
 namespace ssn {
 namespace {
 
-const char* const kTabs[4] = { "è¿æ¥", "è§å", "Profile", "æ¥å¿" };
-const char* const kModes[5] = { "å¼¹çªè¯¢é®", "éé»æ¾è¡", "éé»æç»", "åªè§å¯", "å³é­" };
+const char* const kTabs[5] = { "连接", "规则", "Profile", "管理", "日志" };
+const char* const kModes[5] = { "弹窗询问", "静默放行", "静默拒绝", "只观察", "关闭" };
 
 constexpr ImGuiTableFlags kTableFlags = ImGuiTableFlags_Borders | ImGuiTableFlags_RowBg |
                                         ImGuiTableFlags_Resizable | ImGuiTableFlags_ScrollY;
@@ -38,19 +38,31 @@ bool MonitorPanel::Hit(const char* needle, const std::string& hay) {
 }
 
 void MonitorPanel::Attach(Engine* engine, IFirewallBackend* backend, Stats* stats, RuleSet* set,
-                          RuleTable* table, DnsSnoop* dns) {
+                          RuleTable* table, DnsSnoop* dns, const Paths* paths,
+                          const PerfSnap* perf) {
     engine_ = engine;
     backend_ = backend;
     stats_ = stats;
     set_ = set;
     table_ = table;
     dns_ = dns;
+    paths_ = paths;
+    perf_ = perf;
     quit_ = false;
     dirty_ = false;
     paused_ = false;
     tab_ = 0;
+    showPerf_ = false;
+    showAbout_ = false;
+    replaceMode_ = false;
+    selProfile_ = -1;
     filter_[0] = '\0';
     newGroup_[0] = '\0';
+    profName_[0] = '\0';
+    ioPath_[0] = '\0';
+    msg_[0] = '\0';
+    profiles_.clear();
+    profilesTick_ = 0;
     allowRate_.clear();
     denyRate_.clear();
     secMark_ = 0;
@@ -93,7 +105,7 @@ void MonitorPanel::Render() {
     RenderBanner();
     RenderToolbar();
     ImGui::Spacing();
-    for (int i = 0; i < 4; ++i) {
+    for (int i = 0; i < 5; ++i) {
         if (i) ImGui::SameLine();
         if (ImGui::RadioButton(kTabs[i], tab_ == i)) tab_ = i;
     }
@@ -101,43 +113,58 @@ void MonitorPanel::Render() {
     if (tab_ == 0) RenderConnections();
     else if (tab_ == 1) RenderRules();
     else if (tab_ == 2) RenderProfile();
+    else if (tab_ == 3) RenderManage();
     else RenderLog();
     ImGui::End();
+    // 浮窗在主面板之后画，天然盖在上面。
+    if (showPerf_) RenderPerfWindow();
+    if (showAbout_) RenderAbout();
 }
 
 void MonitorPanel::RenderBanner() {
-    // DNS è¡¨éç©ºè¯´æååè§£æåæ¢å¨è·ï¼å¼¹çª/è¿æ¥åè¡¨ä¼æ¾ç¤ºååèéè£¸ IPã
+    // 紧急放行期间顶部黄条，避免用户忘了它还在计时。
+    if (perf_ && perf_->emergency) {
+        ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(1.0f, 0.85f, 0.3f, 1.0f));
+        ImGui::Text("紧急放行中：全部出站连接临时放行，剩余 %d s（F10 可提前解除）",
+                    perf_->emergencyLeftSec);
+        ImGui::PopStyleColor();
+    }
+    // DNS 表非空说明域名解析嗅探在跑，弹窗/连接列表会显示域名而非裸 IP。
     if (dns_ && dns_->Count() != 0)
-        ImGui::Text("DNS è§£æè¡¨: %zu æ¡", dns_->Count());
+        ImGui::Text("DNS 解析表: %zu 条", dns_->Count());
     if (!backend_) return;
     BackendInfo info;
     backend_->Info(&info);
     if (info.state == BackendState::Ok) return;
     ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(1.0f, 0.35f, 0.35f, 1.0f));
-    ImGui::Text("æªæ¦æª: %s%s%s", BackendStateHint(info.state),
+    ImGui::Text("未拦截: %s%s%s", BackendStateHint(info.state),
                 info.error.empty() ? "" : " | ", info.error.c_str());
     ImGui::PopStyleColor();
 }
 
 void MonitorPanel::RenderToolbar() {
     int m = engine_ ? static_cast<int>(engine_->Mode()) : 0;
-    if (ImGui::Combo("æ¨¡å¼", &m, kModes, 5) && engine_) {
+    if (ImGui::Combo("模式", &m, kModes, 5) && engine_) {
         const AppMode mode = static_cast<AppMode>(m);
         engine_->SetMode(mode);
         if (backend_) backend_->SetMode(mode);
         SSN_LOGI("mode=%s", ToString(mode));
     }
     ImGui::SameLine();
-    ImGui::Checkbox("æå", &paused_);
+    ImGui::Checkbox("暂停", &paused_);
     ImGui::SameLine();
-    if (ImGui::Button("æ¸ç©ºç»è®¡") && stats_) stats_->Reset();
+    if (ImGui::Button("清空统计") && stats_) stats_->Reset();
     ImGui::SameLine();
-    if (ImGui::Button("éåº")) quit_ = true;
+    if (ImGui::Button("退出")) quit_ = true;
+    ImGui::SameLine();
+    if (ImGui::Button("性能")) showPerf_ = !showPerf_;
+    ImGui::SameLine();
+    if (ImGui::Button("关于")) showAbout_ = !showAbout_;
     ImGui::SameLine();
     BackendInfo info;
     if (backend_) backend_->Info(&info);
     const std::size_t pending = engine_ ? engine_->PendingCount() : 0;
-    ImGui::Text("å %llu  æµ %llu  æ¾è¡ %llu  æ¦æª %llu  æ£å %llu  å¾å³ %zu  ä¸¢å¼ %llu",
+    ImGui::Text("包 %llu  流 %llu  放行 %llu  拦截 %llu  扣包 %llu  待决 %zu  丢弃 %llu",
                 static_cast<unsigned long long>(info.pkts),
                 static_cast<unsigned long long>(info.flows),
                 stats_ ? static_cast<unsigned long long>(stats_->AllowedFlows()) : 0ull,
@@ -148,28 +175,28 @@ void MonitorPanel::RenderToolbar() {
 
 void MonitorPanel::RenderConnections() {
     ImGui::SetNextItemWidth(240.0f);
-    ImGui::InputText("è¿æ»¤(å­ä¸²)", filter_, sizeof(filter_));
+    ImGui::InputText("过滤(子串)", filter_, sizeof(filter_));
     ImGui::SameLine();
-    ImGui::Text("éæ · %zu s", allowRate_.size());
+    ImGui::Text("采样 %zu s", allowRate_.size());
     if (allowRate_.size() >= 2) {
         const int n = static_cast<int>(allowRate_.size());
-        ImGui::PlotLines("åè®¸/ç§", allowRate_.data(), n, 0, nullptr, 0.0f, 0.0f,
+        ImGui::PlotLines("允许/秒", allowRate_.data(), n, 0, nullptr, 0.0f, 0.0f,
                          ImVec2(-1.0f, 60.0f));
-        ImGui::PlotLines("æç»/ç§", denyRate_.data(), static_cast<int>(denyRate_.size()), 0,
+        ImGui::PlotLines("拒绝/秒", denyRate_.data(), static_cast<int>(denyRate_.size()), 0,
                          nullptr, 0.0f, 0.0f, ImVec2(-1.0f, 60.0f));
     } else {
-        ImGui::TextColored(ImVec4(0.6f, 0.6f, 0.6f, 1.0f), "éæ ·ä¸­â¦");
+        ImGui::TextColored(ImVec4(0.6f, 0.6f, 0.6f, 1.0f), "采样中…");
     }
     if (!stats_) return;
 
     if (ImGui::BeginTable("apps", 6, kTableFlags, ImVec2(-1.0f, 240.0f))) {
         ImGui::TableSetupScrollFreeze(0, 1);
-        ImGui::TableSetupColumn("è¿ç¨");
+        ImGui::TableSetupColumn("进程");
         ImGui::TableSetupColumn("PID");
-        ImGui::TableSetupColumn("è¿æ¥");
-        ImGui::TableSetupColumn("åéKB");
-        ImGui::TableSetupColumn("æ¥æ¶KB");
-        ImGui::TableSetupColumn("è¢«æ");
+        ImGui::TableSetupColumn("连接");
+        ImGui::TableSetupColumn("发送KB");
+        ImGui::TableSetupColumn("接收KB");
+        ImGui::TableSetupColumn("被拒");
         ImGui::TableHeadersRow();
         for (std::size_t i = 0; i < stats_->AppCount(); ++i) {
             AppStat a;
@@ -195,11 +222,11 @@ void MonitorPanel::RenderConnections() {
     }
     if (ImGui::BeginTable("hosts", 5, kTableFlags, ImVec2(-1.0f, 240.0f))) {
         ImGui::TableSetupScrollFreeze(0, 1);
-        ImGui::TableSetupColumn("ç®æ ");
-        ImGui::TableSetupColumn("è¿æ¥");
-        ImGui::TableSetupColumn("æµéKB");
-        ImGui::TableSetupColumn("è¢«æ");
-        ImGui::TableSetupColumn("æè¿(s)");
+        ImGui::TableSetupColumn("目标");
+        ImGui::TableSetupColumn("连接");
+        ImGui::TableSetupColumn("流量KB");
+        ImGui::TableSetupColumn("被拒");
+        ImGui::TableSetupColumn("最近(s)");
         ImGui::TableHeadersRow();
         for (std::size_t i = 0; i < stats_->HostCount(); ++i) {
             HostStat h;

@@ -96,6 +96,16 @@ public:
     bool ObserveOnly() const { return observeOnly_; }
     void SetNextRuleId(std::uint64_t v) { nextRuleId_ = v; }
     std::uint64_t NextRuleId() const { return nextRuleId_; }
+    void SetNextGroupId(std::uint32_t v) { if (v > nextGroupId_) nextGroupId_ = v; }
+    std::uint32_t NextGroupId() const { return nextGroupId_; }
+    // Profile 整体替换用：组没有对外清空入口，只能类内做；nextId 一并复位。
+    void ResetAll() {
+        rules_.clear();
+        groups_.clear();
+        profileTag_ = kProfileAny;
+        nextGroupId_ = 1;
+        nextRuleId_ = 1;
+    }
 
     void BumpHit(std::uint64_t id, std::uint64_t tick);
     void ResetStats();

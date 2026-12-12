@@ -1,7 +1,8 @@
-// SimpleSnitch å¥å£ï¼SDL3 + Dear ImGui(OpenGL3) è£éï¼ä¸»å¾ªç¯åªè· UI çº¿ç¨ã
-// ç¨æ³: simple-snitch [--home <æ°æ®ç®å½>] [--minimized]
-// ç¼ºçæ°æ®ç®å½ %APPDATA%\simple-snitchï¼--minimized å¯å¨å³è¿æçï¼èªå¯é¡¹ä¼å¸¦ä¸ï¼ã
-// éè¦ç®¡çåæéæè½æ¦æªï¼æ æéæ¶ App::Init åé¨éçº§ä¸ºè§å¯æ¨¡å¼ï¼UI é¡¶é¨çº¢æ¡æç¤ºã
+// SimpleSnitch 入口：SDL3 + Dear ImGui(OpenGL3) 装配，主循环只跑 UI 线程。
+// 用法: simple-snitch [--home <数据目录>] [--minimized]
+// 缺省数据目录 %APPDATA%\simple-snitch；--minimized 启动即进托盘（自启项会带上）。
+// 需要管理员权限才能拦截；无权限时 App::Init 内部降级为观察模式，UI 顶部红条提示。
+// 全局快捷键：F8 暂停引擎、F9 静默、F10 紧急放行 30s（ImGui 输入框聚焦时不响应）。
 #ifdef _WIN32
 #include <windows.h>
 #include <shlobj.h>
@@ -21,7 +22,7 @@
 
 namespace {
 
-// å %APPDATA%ï¼å¤±è´¥è¿åç©ºä¸²ï¼core ç DefaultPaths ä¼éå cwdï¼ã
+// 取 %APPDATA%，失败返回空串（core 的 DefaultPaths 会退回 cwd）。
 std::string AppDataDir() {
 #ifdef _WIN32
     wchar_t* raw = nullptr;
@@ -38,7 +39,7 @@ std::string AppDataDir() {
     return std::string();
 }
 
-// ä¸­æå­ä½ï¼å¾®è½¯éé»ï¼ttc ç¨ 0 å·å­é¢ï¼ï¼å¤±è´¥ååé ImGui åç½®å­ä½ä¼æ¾ç¤ºä¹±ç ä½ä¸å´©ã
+// 中文字体：微软雅黑（ttc 用 0 号字面），失败则回退 ImGui 内置字体会显示乱码但不崩。
 void LoadChineseFont() {
     ImGuiIO& io = ImGui::GetIO();
     ImFontConfig cfg;
@@ -99,7 +100,7 @@ int main(int argc, char** argv) {
         return 1;
     }
     SDL_GL_MakeCurrent(win, gl);
-    SDL_GL_SetSwapInterval(1);  // åç´åæ­¥ï¼éèçªå£ä¸ swap ç±é©±å¨èæµï¼CPU å ç¨å¯æ¥å
+    SDL_GL_SetSwapInterval(1);  // 垂直同步；隐藏窗口下 swap 由驱动节流，CPU 占用可接受
 
     IMGUI_CHECKVERSION();
     ImGui::CreateContext();
@@ -118,7 +119,13 @@ int main(int argc, char** argv) {
             if (ev.type == SDL_EVENT_QUIT) running = false;
             if (ev.type == SDL_EVENT_WINDOW_CLOSE_REQUESTED &&
                 ev.window.windowID == SDL_GetWindowID(win))
-                app.OnWindowClose();  // ææçâéèï¼æ æçâåé¨ç½®éåº
+                app.OnWindowClose();  // 有托盘→隐藏；无托盘→内部置退出
+            // F8/F9/F10：文本框聚焦时 ImGui 吃掉按键，这里不重复响应。
+            if (ev.type == SDL_EVENT_KEY_DOWN && !io.WantCaptureKeyboard) {
+                if (ev.key.key == SDLK_F8) app.TogglePause();
+                else if (ev.key.key == SDLK_F9) app.ToggleSilent();
+                else if (ev.key.key == SDLK_F10) app.EmergencyAllow();
+            }
         }
         if (app.ShouldQuit()) running = false;
 
@@ -127,7 +134,7 @@ int main(int argc, char** argv) {
         ImGui_ImplOpenGL3_NewFrame();
         ImGui_ImplSDL3_NewFrame();
         ImGui::NewFrame();
-        app.Draw();  // æ«å°¾æ¶è´¹æçå¨ä½ï¼æ¾ç¤º/éé»/éåºï¼
+        app.Draw();  // 末尾消费托盘动作（显示/静默/退出）
         ImGui::Render();
         int fbW = 0, fbH = 0;
         SDL_GetWindowSizeInPixels(win, &fbW, &fbH);
@@ -139,6 +146,7 @@ int main(int argc, char** argv) {
 
         if (app.TakeHideRequest()) SDL_HideWindow(win);
         if (app.TakeRestoreRequest()) {
+            // SDL3 没有 SDL_SetWindowFocus，RaiseWindow 已足以把窗口带回前台。
             SDL_ShowWindow(win);
             SDL_RaiseWindow(win);
         }

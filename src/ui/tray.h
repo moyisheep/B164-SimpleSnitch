@@ -6,9 +6,9 @@
 
 namespace ssn {
 
-// æç®æçï¼éèé¡¶å±çªå£ + Shell_NotifyIconW + å³é®èåï¼æ¾ç¤º/éé»/éåºï¼ã
-// WndProc å¨æ¶æ¯çº¿ç¨åæ­¥æ´¾åï¼SDL ç PeekMessage ä¼ææ¬çªå£çæ¶æ¯ä¸å¹¶æ³µåºæ¥ã
-// å¿é¡»ç¨æ®ééèçªå£ï¼HWND_MESSAGE çªå£æ¶ä¸å°èªå®ä¹æ¶æ¯ã
+// 极简托盘：隐藏顶层窗口 + Shell_NotifyIconW + 右键菜单（显示/静默/退出）。
+// WndProc 在消息线程同步派发；SDL 的 PeekMessage 会把本窗口的消息一并泵出来。
+// 必须用普通隐藏窗口：HWND_MESSAGE 窗口收不到自定义消息。
 class TrayIcon {
 public:
     enum Action { None = 0, Show = 1, ToggleSilent = 2, Quit = 3 };
@@ -16,7 +16,7 @@ public:
     bool Create(HINSTANCE hinst, const char* tipUtf8, std::string* err);
     void Destroy();
 
-    // åèµ°èåäº§ççå¾å¤çå¨ä½ï¼ä¸»å¾ªç¯æ¯å¸§å¨ Draw åè°ä¸æ¬¡ï¼ã
+    // 取走菜单产生的待处理动作（主循环每帧在 Draw 后调一次）。
     Action Take();
 
     void SetSilent(bool on) { silent_ = on; }

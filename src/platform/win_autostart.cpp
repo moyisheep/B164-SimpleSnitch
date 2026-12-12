@@ -1,6 +1,6 @@
 #include "win_autostart.h"
 
-// winsock2 æ©äº windows.h ç± CMake ç /FI win_prelude.h ä¿è¯ï¼è¿éæ¾å¼åä¹æ å®³ã
+// winsock2 早于 windows.h 由 CMake 的 /FI win_prelude.h 保证，这里显式写也无害。
 #include <winsock2.h>
 #include <windows.h>
 #include <shellapi.h>
@@ -69,7 +69,7 @@ bool SetAutostart(bool on, std::string* err) {
     SetErr(err, "");
     HKEY key = nullptr;
     if (RegOpenKeyExW(HKEY_CURRENT_USER, kRunKey, 0, KEY_SET_VALUE, &key) != ERROR_SUCCESS) {
-        SetErr(err, "RegOpenKeyExW(HKCU Run) å¤±è´¥");
+        SetErr(err, "RegOpenKeyExW(HKCU Run) 失败");
         return false;
     }
     LONG r = ERROR_SUCCESS;
@@ -77,21 +77,21 @@ bool SetAutostart(bool on, std::string* err) {
         const std::string exe = ExePathUtf8();
         if (exe.empty()) {
             RegCloseKey(key);
-            SetErr(err, "GetModuleFileNameW å¤±è´¥");
+            SetErr(err, "GetModuleFileNameW 失败");
             return false;
         }
-        // å¸¦ç©ºæ ¼è·¯å¾å¿é¡»æ´ä½å å¼å·ï¼å¦å Run é¡¹è§£æä¼æ­ã
+        // 带空格路径必须整体加引号，否则 Run 项解析会断。
         const std::wstring cmd = L"\"" + Utf8ToWide(exe) + L"\" --minimized";
         r = RegSetValueExW(key, kRunValue, 0, REG_SZ, (const BYTE*)cmd.c_str(),
                            (DWORD)((cmd.size() + 1) * sizeof(wchar_t)));
     } else {
         r = RegDeleteValueW(key, kRunValue);
-        if (r == ERROR_FILE_NOT_FOUND) r = ERROR_SUCCESS;  // æ¬æ¥å°±æ²¡æï¼è§ä¸ºæå
+        if (r == ERROR_FILE_NOT_FOUND) r = ERROR_SUCCESS;  // 本来就没有，视为成功
     }
     RegCloseKey(key);
     if (r != ERROR_SUCCESS) {
         char buf[96];
-        std::snprintf(buf, sizeof(buf), "æ³¨åè¡¨åå¥å¤±è´¥ err=%lu", (unsigned long)r);
+        std::snprintf(buf, sizeof(buf), "注册表写入失败 err=%lu", (unsigned long)r);
         SetErr(err, buf);
         return false;
     }
@@ -103,10 +103,10 @@ bool RelaunchElevated(std::string* err) {
     SetErr(err, "");
     const std::string exe = ExePathUtf8();
     if (exe.empty()) {
-        SetErr(err, "exe è·¯å¾ä¸ºç©º");
+        SetErr(err, "exe 路径为空");
         return false;
     }
-    // æå½åå½ä»¤è¡é argv[0] ä¹åçåæ°åæ ·è½¬ç»æ°å®ä¾ï¼å« --homeï¼ã
+    // 把当前命令行里 argv[0] 之后的参数原样转给新实例（含 --home）。
     const wchar_t* cl = GetCommandLineW();
     const wchar_t* p = cl ? cl : L"";
     while (*p == L' ') ++p;
@@ -132,7 +132,7 @@ bool RelaunchElevated(std::string* err) {
     if (!ShellExecuteExW(&si)) {
         const DWORD e = GetLastError();
         char buf[120];
-        std::snprintf(buf, sizeof(buf), "ShellExecuteExW runas å¤±è´¥ err=%luï¼UAC è¢«æï¼ï¼",
+        std::snprintf(buf, sizeof(buf), "ShellExecuteExW runas 失败 err=%lu（UAC 被拒？）",
                       (unsigned long)e);
         SetErr(err, buf);
         return false;

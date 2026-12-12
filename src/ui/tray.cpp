@@ -25,7 +25,7 @@ std::wstring W(const std::string& s) {
     return w;
 }
 
-TrayIcon* g_tray = nullptr;  // åå»ºæåä¾ï¼åä¸è¿ç¨åªæä¸ä¸ªæçå®¿ä¸»çªå£
+TrayIcon* g_tray = nullptr;  // 创建期单例：同一进程只有一个托盘宿主窗口
 
 }  // namespace
 
@@ -42,13 +42,13 @@ bool TrayIcon::Create(HINSTANCE hinst, const char* tipUtf8, std::string* err) {
     wc.hInstance = hinst;
     wc.lpszClassName = cls;
     if (!RegisterClassExW(&wc) && GetLastError() != ERROR_CLASS_ALREADY_EXISTS) {
-        if (err) *err = "RegisterClassExW å¤±è´¥";
+        if (err) *err = "RegisterClassExW 失败";
         return false;
     }
     HWND h = CreateWindowExW(0, cls, L"SimpleSnitchTray", WS_OVERLAPPED, 0, 0, 0, 0, nullptr,
                              nullptr, hinst, nullptr);
     if (!h) {
-        if (err) *err = "CreateWindowExW å¤±è´¥";
+        if (err) *err = "CreateWindowExW 失败";
         return false;
     }
     g_tray = this;
@@ -61,13 +61,13 @@ bool TrayIcon::Create(HINSTANCE hinst, const char* tipUtf8, std::string* err) {
     nid.uID = kUid;
     nid.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP;
     nid.uCallbackMessage = kTrayMsg;
-    // ä¸ä¾èµèµæºé¡¹ï¼IDI_SHIELD è¯­ä¹è´´é²ç«å¢ï¼æçå°å°ºå¯¸ä¸ä»æ¸æ°ã
+    // 不依赖资源项：IDI_SHIELD 语义贴防火墙，托盘小尺寸下仍清晰。
     nid.hIcon = LoadIconW(nullptr, MAKEINTRESOURCEW(32517));
     const std::wstring tip = W(tipUtf8 && *tipUtf8 ? tipUtf8 : "SimpleSnitch");
     wcsncpy_s(nid.szTip, 128, tip.c_str(), _TRUNCATE);
     if (!Shell_NotifyIconW(NIM_ADD, &nid)) {
-        if (err) *err = "Shell_NotifyIcon NIM_ADD å¤±è´¥";
-        return false;  // çªå£ççï¼è£éå±ç§å¸¸è·ï¼åªæ¯æ²¡ææçå¾æ 
+        if (err) *err = "Shell_NotifyIcon NIM_ADD 失败";
+        return false;  // 窗口留着，装配层照常跑，只是没有托盘图标
     }
     uid_ = kUid;
     SSN_LOGI("tray created");
@@ -118,7 +118,7 @@ void TrayIcon::Handle(UINT m, LPARAM l) {
     if (m != kTrayMsg) return;
     const unsigned ev = static_cast<unsigned>(l & 0xFFFFu);
     if (ev == WM_RBUTTONUP || ev == WM_CONTEXTMENU) {
-        SetForegroundWindow(wnd_);  // å¦åèåç¹å±å¹å¶å®ä½ç½®ä¸æ¶å¤±
+        SetForegroundWindow(wnd_);  // 否则菜单点屏幕其它位置不消失
         ShowMenu();
     } else if (ev == WM_LBUTTONDBLCLK || ev == WM_LBUTTONUP) {
         pending_ = Show;
@@ -128,10 +128,10 @@ void TrayIcon::Handle(UINT m, LPARAM l) {
 void TrayIcon::ShowMenu() {
     HMENU menu = CreatePopupMenu();
     if (!menu) return;
-    AppendMenuW(menu, MF_STRING, kIdShow, L"æ¾ç¤ºä¸»çé¢");
-    AppendMenuW(menu, MF_STRING | (silent_ ? MF_CHECKED : 0), kIdSilent, L"éé»ï¼ä¸å¼¹çªï¼");
+    AppendMenuW(menu, MF_STRING, kIdShow, L"显示主界面");
+    AppendMenuW(menu, MF_STRING | (silent_ ? MF_CHECKED : 0), kIdSilent, L"静默（不弹窗）");
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
-    AppendMenuW(menu, MF_STRING, kIdQuit, L"éåº");
+    AppendMenuW(menu, MF_STRING, kIdQuit, L"退出");
     POINT pt;
     GetCursorPos(&pt);
     const int cmd = static_cast<int>(

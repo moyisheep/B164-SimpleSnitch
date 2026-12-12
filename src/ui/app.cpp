@@ -1,17 +1,20 @@
 #include "app.h"
 
+#include <chrono>
 #include <cstdio>
 
 #include "backend.h"
 #include "log.h"
 #include "store.h"
-#include "win_backend.h"  // ä»è£éå±åè®¸è·¨å° platformï¼MakeWinBackend/BindToken/SetDns
+#include "win_backend.h"  // 仅装配层允许跨到 platform；MakeWinBackend/BindToken/SetDns
 
 namespace ssn {
 namespace {
 
-constexpr std::uint64_t kSaveIntervalMs = 5000ull;     // è§åèçèæµ
-constexpr std::uint64_t kDenyLogIntervalMs = 2000ull;  // deny.log èæµ
+constexpr std::uint64_t kSaveIntervalMs = 5000ull;      // 规则脏盘节流
+constexpr std::uint64_t kDenyLogIntervalMs = 2000ull;   // deny.log 节流
+constexpr std::uint64_t kPerfIntervalMs = 500ull;       // 性能面板刷新
+constexpr std::uint64_t kEmergencyMs = 30000ull;        // 紧急放行时长
 
 }  // namespace
 
@@ -41,11 +44,11 @@ bool App::Init(const std::string& cliHome) {
     hooks.onVerdict = [this](const FlowEvent& ev, const FlowVerdict& v) {
         stats_.Record(ev, v);
         monitor_.OnVerdict(ev, v);
-    };  // ææä¸æ¥ onAskï¼Engine::Ask å·²æè¯·æ±åè¿ prompts_ ç¯ï¼éå¤æ¶è´¹ä¼åå¥éã
+    };  // 故意不接 onAsk：Engine::Ask 已把请求压进 prompts_ 环，重复消费会双入队。
     engine_.SetHooks(hooks);
 
     WinBackend* win = static_cast<WinBackend*>(backend_.get());
-    // DNS åæ¢æ¯æè·¯åªè¯»å¢å¼ºï¼å¥ææä¸å¼åªçæ¥å¿ï¼å¼¹çªç»§ç»­æ¾ç¤ºè£¸ IPã
+    // DNS 嗅探是旁路只读增强：句柄打不开只留日志，弹窗继续显示裸 IP。
     if (cfg_.dnsSnoopEnabled) {
         std::string derr;
         if (dns_.Start(cfg_.sniEnabled, &derr)) win->SetDns(&dns_);
@@ -56,7 +59,7 @@ bool App::Init(const std::string& cliHome) {
                        BindTokenToFlow(token, flow);
                    });
     prompt_.SetDefaultSeconds(cfg_.cacheTtlSec);
-    monitor_.Attach(&engine_, backend_.get(), &stats_, &set_, &table_, &dns_);
+    monitor_.Attach(&engine_, backend_.get(), &stats_, &set_, &table_, &dns_, &paths_, &perf_);
 
     std::string terr;
     trayOk_ = tray_.Create(GetModuleHandleW(nullptr), "SimpleSnitch", &terr);
@@ -70,10 +73,10 @@ bool App::Init(const std::string& cliHome) {
 
 bool App::StartBackend() {
     WinBackend* win = static_cast<WinBackend*>(backend_.get());
-    win->SetHeldTtlMs(cfg_.askTimeoutMs + 2000ull);  // å¿é¡» > å¼æè¶æ¶ï¼åä¿é©
+    win->SetHeldTtlMs(cfg_.askTimeoutMs + 2000ull);  // 必须 > 引擎超时，双保险
     BackendState st = win->Start(&table_, &flows_, &prompts_);
     if (st != BackendState::Ok) {
-        // æ¦æªæ¨¡å¼æä¸å¼å°±éèæ±å¶æ¬¡ï¼SNIFF å¤å¶æ¨¡å¼åªè§å¯ä¸æ£åã
+        // 拦截模式打不开就退而求其次：SNIFF 复制模式只观察不扣包。
         SSN_LOGW("backend start failed state=%s, retry observe", ToString(st));
         win->SetObserveOnly(true);
         st = win->Start(&table_, &flows_, &prompts_);
@@ -104,11 +107,46 @@ void App::BindTokenToFlow(std::uint64_t token, const Flow& flow) {
 void App::Tick() {
     const std::uint64_t now = NowMs();
     if (!monitor_.Paused()) {
+        const auto t0 = std::chrono::steady_clock::now();
         engine_.Pump(256, now);
-        engine_.ExpireStuck(now);  // è¶æ¶èªå¨æç»ï¼å¿é¡»æ¯å¸§è·ï¼å¦åæ£ååªè½é  TTL ååº
+        engine_.ExpireStuck(now);  // 超时自动拒绝，必须每帧跑，否则扣包只能靠 TTL 兜底
         prompt_.Drain(&prompts_);
+        const double us = std::chrono::duration<double, std::micro>(
+                              std::chrono::steady_clock::now() - t0).count();
+        // 指数滑动平均；单帧最大值直接保留。
+        perf_.pumpAvgUs = perf_.pumpAvgUs <= 0.0 ? us : perf_.pumpAvgUs * 0.9 + us * 0.1;
+        if (us > perf_.pumpMaxUs) perf_.pumpMaxUs = us;
+    }
+    // 紧急放行到期自动恢复。
+    if (emergencyUntil_ != 0 && now >= emergencyUntil_) {
+        emergencyUntil_ = 0;
+        engine_.SetMode(preEmergencyMode_);
+        backend_->SetMode(preEmergencyMode_);
+        SSN_LOGI("emergency allow expired, mode=%s", ToString(preEmergencyMode_));
+    }
+    if (now - perfTickMs_ >= kPerfIntervalMs) {
+        perfTickMs_ = now;
+        UpdatePerf(now);
     }
     MaybeSave();
+}
+
+void App::UpdatePerf(std::uint64_t now) {
+    const std::uint64_t h = engine_.CacheHits();
+    const std::uint64_t m = engine_.CacheMisses();
+    perf_.cacheHitPct = (h + m) ? static_cast<float>(100.0 * static_cast<double>(h) /
+                                static_cast<double>(h + m)) : 0.0f;
+    perf_.pending = static_cast<std::size_t>(engine_.PendingCount());
+    perf_.flowsSeen = engine_.FlowsSeen();
+    perf_.dnsCount = dns_.Count();
+    perf_.ruleCount = table_.RuleCount();
+    BackendInfo info;
+    if (backend_) backend_->Info(&info);
+    perf_.held = info.held;
+    perf_.pkts = info.pkts;
+    perf_.emergency = (emergencyUntil_ != 0);
+    perf_.emergencyLeftSec =
+        perf_.emergency ? static_cast<int>((emergencyUntil_ - now + 999ull) / 1000ull) : 0;
 }
 
 void App::Draw() {
@@ -131,12 +169,12 @@ void App::HandleTray() {
     if (a == TrayIcon::ToggleSilent) SetSilent(!silent_);
 }
 
-// éé» = ä¸å¼¹çªï¼åå°éé»æ¾è¡ï¼æ°è¿æ¥ä¸åè¯¢é®ï¼è§åä¸ç»è®¡ç§å¸¸ï¼ï¼
-// åæ¶æ¶åå°è¿å¥éé»åè®°ä¸çæ¨¡å¼ã
+// 静默 = 不弹窗：切到静默放行（新连接不再询问，规则与统计照常），
+// 取消时回到进入静默前记下的模式。
 void App::SetSilent(bool on) {
     silent_ = on;
     tray_.SetSilent(on);
-    tray_.SetTip(on ? "SimpleSnitchï¼éé»ï¼" : "SimpleSnitch");
+    tray_.SetTip(on ? "SimpleSnitch（静默）" : "SimpleSnitch");
     if (on) {
         preSilentMode_ = engine_.Mode();
         engine_.SetMode(AppMode::SilentAllow);
@@ -149,8 +187,34 @@ void App::SetSilent(bool on) {
     }
 }
 
+void App::TogglePause() {
+    monitor_.TogglePaused();
+    SSN_LOGI("pause=%d", monitor_.Paused() ? 1 : 0);
+}
+
+void App::ToggleSilent() { SetSilent(!silent_); }
+
+// 紧急放行：排障/断网自救。压过静默记录当前模式，30 秒后（或再按一次）恢复。
+void App::EmergencyAllow() {
+    const std::uint64_t now = NowMs();
+    if (emergencyUntil_ != 0) {  // 已在紧急态：提前解除
+        emergencyUntil_ = 0;
+        engine_.SetMode(preEmergencyMode_);
+        backend_->SetMode(preEmergencyMode_);
+        SSN_LOGI("emergency allow off, mode=%s", ToString(preEmergencyMode_));
+        return;
+    }
+    preEmergencyMode_ = engine_.Mode();
+    engine_.SetMode(AppMode::SilentAllow);
+    backend_->SetMode(AppMode::SilentAllow);
+    emergencyUntil_ = now + kEmergencyMs;
+    SSN_LOGW("emergency allow ON for %llu s, prev mode=%s",
+             static_cast<unsigned long long>(kEmergencyMs / 1000ull),
+             ToString(preEmergencyMode_));
+}
+
 void App::OnWindowClose() {
-    if (trayOk_) hideReq_ = true;  // ææçï¼å³çª=éèï¼è¿ç¨ç»§ç»­å®ç
+    if (trayOk_) hideReq_ = true;  // 有托盘：关窗=隐藏，进程继续守着
     else quit_ = true;
 }
 
@@ -186,8 +250,8 @@ void App::MaybeSave() {
 }
 
 void App::Shutdown() {
-    tray_.Destroy();   // åææçï¼é¿åéåºç¬é´è¿ç¹å¾å°èå
-    dns_.Stop();       // åååæ¢çº¿ç¨ï¼æåå³æ¦æªå¥æ
+    tray_.Destroy();   // 先拆托盘，避免退出瞬间还点得到菜单
+    dns_.Stop();       // 再停嗅探线程，最后关拦截句柄
     if (backend_) {
         backend_->Stop();
         SSN_LOGI("backend stopped");

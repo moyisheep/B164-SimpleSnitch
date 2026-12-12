@@ -1,17 +1,16 @@
-// MonitorPanel çè§å/Profile/æ¥å¿è§å¾ãä¸ monitor.cpp å±äº«åä¸ä¸ªç±»ï¼
-// æååªä¸ºååæä»¶è¡æ°ï¼â¤300ï¼ï¼CMake éææ¬æä»¶ä¸å¹¶å å¥æºåè¡¨ã
+// MonitorPanel 的规则/Profile/日志视图。与 monitor.cpp 共享同一个类，
+// 拆分只为压单文件行数（≤300），CMake 需把本文件一并加入源列表。
 #include "monitor.h"
 
 #include <cstdio>
 
 #include "imgui.h"
 #include "log.h"
-#include "win_autostart.h"  // è£éä¾å¤ï¼Profile é¡µè¦è¯»å HKCU Run ä¸ææç¶æ
 
 namespace ssn {
 namespace {
 
-const char* const kActions[3] = { "è¯¢é®", "åè®¸", "æç»" };
+const char* const kActions[3] = { "询问", "允许", "拒绝" };
 
 constexpr ImGuiTableFlags kTableFlags = ImGuiTableFlags_Borders | ImGuiTableFlags_RowBg |
                                         ImGuiTableFlags_Resizable | ImGuiTableFlags_ScrollY;
@@ -26,14 +25,14 @@ void MonitorPanel::RenderRules() {
     std::uint64_t dnId = SSN_INVALID_ID;
     if (ImGui::BeginTable("rules", 8, kTableFlags, ImVec2(-1.0f, 0.0f))) {
         ImGui::TableSetupScrollFreeze(0, 1);
-        ImGui::TableSetupColumn("å¯ç¨");
-        ImGui::TableSetupColumn("å¨ä½");
-        ImGui::TableSetupColumn("åº");
-        ImGui::TableSetupColumn("åç§°");
-        ImGui::TableSetupColumn("ç®æ ");
-        ImGui::TableSetupColumn("åè®®");
-        ImGui::TableSetupColumn("å½ä¸­");
-        ImGui::TableSetupColumn("æ¥æº");
+        ImGui::TableSetupColumn("启用");
+        ImGui::TableSetupColumn("动作");
+        ImGui::TableSetupColumn("序");
+        ImGui::TableSetupColumn("名称");
+        ImGui::TableSetupColumn("目标");
+        ImGui::TableSetupColumn("协议");
+        ImGui::TableSetupColumn("命中");
+        ImGui::TableSetupColumn("来源");
         ImGui::TableHeadersRow();
         for (std::size_t i = 0; i < rules.size(); ++i) {
             Rule& r = rules[i];
@@ -42,7 +41,7 @@ void MonitorPanel::RenderRules() {
                 : (r.spec.procPattern.empty() ? std::string("*") : r.spec.procPattern);
             if (!Hit(filter_, r.name) && !Hit(filter_, target)) continue;
             ImGui::TableNextRow();
-            ImGui::PushID(static_cast<int>(i));  // è¡åæé®/è¾å¥æ¡åååä¼æ ID
+            ImGui::PushID(static_cast<int>(i));  // 行内按钮/输入框同名列会撞 ID
             ImGui::TableSetColumnIndex(0);
             bool en = r.enabled;
             if (ImGui::Checkbox("##en", &en) && en != r.enabled) {
@@ -81,13 +80,13 @@ void MonitorPanel::RenderRules() {
         }
         ImGui::EndTable();
     }
-    // å¢å ç§»åºç»ä¸å¨å¾ªç¯å¤åï¼é¿åè¿­ä»£ä¸­æ¹ vector é æå¼ç¨å¤±æã
+    // 增删移序统一在循环外做，避免迭代中改 vector 造成引用失效。
     if (delId != SSN_INVALID_ID && set_->RemoveRule(delId)) PublishRules();
     if (upId != SSN_INVALID_ID && set_->MoveRule(upId, -1)) PublishRules();
     if (dnId != SSN_INVALID_ID && set_->MoveRule(dnId, 1)) PublishRules();
-    if (ImGui::Button("æ°å¢è§å")) {
+    if (ImGui::Button("新增规则")) {
         Rule r;
-        r.name = "æ°è§å";
+        r.name = "新规则";
         r.filter = set_->DefaultFilter();
         set_->AddRule(r);
         PublishRules();
@@ -97,58 +96,33 @@ void MonitorPanel::RenderRules() {
 void MonitorPanel::RenderProfile() {
     if (!set_) return;
     int df = static_cast<int>(set_->DefaultFilter());
-    if (ImGui::Combo("é»è®¤å¨ä½", &df, kActions, 3)) {
+    if (ImGui::Combo("默认动作", &df, kActions, 3)) {
         set_->SetDefaultFilter(static_cast<FilterAction>(df));
         PublishRules();
     }
     bool ob = set_->ObserveOnly();
-    if (ImGui::Checkbox("åªè§å¯ï¼æç»éçº§ä¸ºæ¾è¡å¹¶æ è®°ï¼", &ob)) {
+    if (ImGui::Checkbox("只观察（拒绝降级为放行并标记）", &ob)) {
         set_->SetObserveOnly(ob);
         PublishRules();
     }
     int tag = static_cast<int>(set_->Profile());
-    if (ImGui::InputInt("çæ Profile", &tag)) {
+    if (ImGui::InputInt("生效 Profile", &tag)) {
         set_->SetProfile(static_cast<std::uint32_t>(tag < 0 ? 0 : tag));
         PublishRules();
     }
     ImGui::Spacing();
-    ImGui::TextUnformatted("å¼æºä¸æé");
-    // IsElevated æ¥ä¸æ¬¡ç¼å­å°è¿ç¨ç»æï¼ææä¸å¦è¿è¡æä¸ä¼åï¼é¿åæ¯å¸§å¼ tokenã
-    static bool s_shown = false;
-    static bool s_elevated = false;
-    if (!s_shown) { s_shown = true; s_elevated = IsElevated(); }
-    bool autoOn = AutostartEnabled();  // åªå¨è¿è§å¾æ¶è¯»æ³¨åè¡¨ï¼å¼éå¯å¿½ç¥
-    if (ImGui::Checkbox("å¼æºèªå¯ï¼HKCU Runï¼æå°åè¿æçï¼", &autoOn)) {
-        std::string err;
-        if (!SetAutostart(autoOn, &err)) SSN_LOGW("autostart: %s", err.c_str());
-    }
-    ImGui::SameLine();
-    ImGui::Text("| å½å: %s", s_elevated ? "ç®¡çå" : "æ®éç¨æ·");
-    if (!s_elevated) {
-        if (ImGui::Button("ä»¥ç®¡çåéå¯")) {
-            std::string err;
-            if (RelaunchElevated(&err)) {
-                if (backend_) backend_->Stop();  // åéæ¾é©±å¨å¥æï¼é¿åæ°å®ä¾ AlreadyRunning
-                quit_ = true;
-            } else {
-                std::snprintf(relaunchMsg_, sizeof(relaunchMsg_), "%s", err.c_str());
-            }
-        }
-        if (relaunchMsg_[0]) {
-            ImGui::SameLine();
-            ImGui::TextColored(ImVec4(1.0f, 0.45f, 0.45f, 1.0f), "%s", relaunchMsg_);
-        }
-    }
+    // 快照列表与开机项统一挪到"管理"页（monitor_perf.cpp），这里只留入口提示。
+    RenderProfileList();
     ImGui::Spacing();
-    ImGui::TextUnformatted("è§åç»");
+    ImGui::TextUnformatted("规则组");
     std::uint32_t delG = kGroupBuiltin;
     const std::vector<Group>& groups = set_->Groups();
     if (ImGui::BeginTable("groups", 4, kTableFlags, ImVec2(-1.0f, 200.0f))) {
         ImGui::TableSetupScrollFreeze(0, 1);
-        ImGui::TableSetupColumn("å¯ç¨");
-        ImGui::TableSetupColumn("åç§°");
-        ImGui::TableSetupColumn("æ¡æ°");
-        ImGui::TableSetupColumn("æä½");
+        ImGui::TableSetupColumn("启用");
+        ImGui::TableSetupColumn("名称");
+        ImGui::TableSetupColumn("条数");
+        ImGui::TableSetupColumn("操作");
         ImGui::TableHeadersRow();
         for (std::size_t i = 0; i < groups.size(); ++i) {
             const Group& g = groups[i];
@@ -174,7 +148,7 @@ void MonitorPanel::RenderProfile() {
     ImGui::SetNextItemWidth(220.0f);
     ImGui::InputText("##gn", newGroup_, sizeof(newGroup_));
     ImGui::SameLine();
-    if (ImGui::Button("æ°å¢ç»") && newGroup_[0]) {
+    if (ImGui::Button("新增组") && newGroup_[0]) {
         Group g;
         g.name = newGroup_;
         set_->AddGroup(g);
@@ -183,14 +157,14 @@ void MonitorPanel::RenderProfile() {
     }
     ImGui::Spacing();
     if (stats_) {
-        ImGui::Text("å³ç­: åè®¸ %llu  æç» %llu  éç§éè %llu  æº¢åºä¸¢å¼ %llu",
+        ImGui::Text("决策: 允许 %llu  拒绝 %llu  隐私隐藏 %llu  溢出丢弃 %llu",
                     static_cast<unsigned long long>(stats_->AllowedFlows()),
                     static_cast<unsigned long long>(stats_->DeniedFlows()),
                     static_cast<unsigned long long>(stats_->HiddenRows()),
                     static_cast<unsigned long long>(stats_->DroppedEvents()));
     }
     if (engine_) {
-        ImGui::Text("å¼æ: æµ %llu  è¯¢é® %llu  å·²ç­ %llu  è¶æ¶ %llu  ç¼å­ %llu/%llu",
+        ImGui::Text("引擎: 流 %llu  询问 %llu  已答 %llu  超时 %llu  缓存 %llu/%llu",
                     static_cast<unsigned long long>(engine_->FlowsSeen()),
                     static_cast<unsigned long long>(engine_->Asked()),
                     static_cast<unsigned long long>(engine_->Answered()),
@@ -204,12 +178,12 @@ void MonitorPanel::RenderLog() {
     Log& lg = Log::Get();
     if (ImGui::BeginTable("log", 3, kTableFlags, ImVec2(-1.0f, 0.0f))) {
         ImGui::TableSetupScrollFreeze(0, 1);
-        ImGui::TableSetupColumn("æ¶é´(s)");
-        ImGui::TableSetupColumn("çº§å«");
-        ImGui::TableSetupColumn("æ¶æ¯");
+        ImGui::TableSetupColumn("时间(s)");
+        ImGui::TableSetupColumn("级别");
+        ImGui::TableSetupColumn("消息");
         ImGui::TableHeadersRow();
         const std::size_t n = lg.Count();
-        for (std::size_t i = 0; i < n; ++i) {  // At(0) æ¯ææ°ä¸æ¡
+        for (std::size_t i = 0; i < n; ++i) {  // At(0) 是最新一条
             LogRec rec;
             if (!lg.At(i, &rec)) continue;
             ImGui::TableNextRow();
@@ -226,7 +200,7 @@ void MonitorPanel::RenderLog() {
         }
         ImGui::EndTable();
     }
-    if (ImGui::Button("æ¸ç©ºæ¥å¿")) lg.Clear();
+    if (ImGui::Button("清空日志")) lg.Clear();
 }
 
 }  // namespace ssn
