@@ -13,8 +13,8 @@ namespace {
 
 using nlohmann::json;
 
-// 反向匹配 types.h 的 ToString 表；count 必须等于该枚举的真实成员数，
-// 因为部分 ToString 用 %/%& 取模，越界下标会回绕成合法字符串。
+// ååå¹é types.h ç ToString è¡¨ï¼count å¿é¡»ç­äºè¯¥æä¸¾ççå®æåæ°ï¼
+// å ä¸ºé¨å ToString ç¨ %/%& åæ¨¡ï¼è¶çä¸æ ä¼åç»æåæ³å­ç¬¦ä¸²ã
 template <typename T>
 T ParseEnum(const std::string& s, T dflt, int count) {
     for (int i = 0; i < count; ++i) { const T v = static_cast<T>(i); if (s == ToString(v)) return v; }
@@ -42,7 +42,7 @@ json RuleToJson(const Rule& r) {
     j["proc"] = s.procPattern; j["signature"] = s.signature;
     j["useSignature"] = s.useSignature; j["ownerSid"] = s.ownerSid;
     j["netKind"] = ToString(s.netKind); j["netValue"] = s.netValue;
-    // Ipv4 按主机字节序存整数（192.168.1.7 -> 0xC0A80107），避免点分解析歧义。
+    // Ipv4 æä¸»æºå­èåºå­æ´æ°ï¼192.168.1.7 -> 0xC0A80107ï¼ï¼é¿åç¹åè§£ææ­§ä¹ã
     j["netAddr"] = s.net.addr; j["netPrefix"] = PrefixBits(s.net.mask);
     json pt = json::array();
     for (std::size_t i = 0; i < s.ports.size(); ++i)
@@ -176,6 +176,7 @@ std::string Store::ConfigJson(const Config& c) {
     j["observeOnly"] = c.observeOnly; j["autoStartBackend"] = c.autoStartBackend;
     j["toastEnabled"] = c.toastEnabled; j["privacyEnabled"] = c.privacyEnabled;
     j["denyLogToFile"] = c.denyLogToFile; j["backendName"] = c.backendName;
+    j["dnsSnoopEnabled"] = c.dnsSnoopEnabled; j["sniEnabled"] = c.sniEnabled;
     j["askTimeoutMs"] = c.askTimeoutMs; j["cacheTtlSec"] = c.cacheTtlSec;
     j["pendingCap"] = c.pendingCap; j["cacheBits"] = c.cacheBits;
     j["minLogLevel"] = c.minLogLevel; j["ignorePaths"] = c.ignorePaths;
@@ -199,6 +200,7 @@ bool Store::ConfigFromJson(const std::string& text, Config* c, std::string* err)
     c->toastEnabled = JGet<bool>(j, "toastEnabled", c->toastEnabled);
     c->privacyEnabled = JGet<bool>(j, "privacyEnabled", c->privacyEnabled);
     c->denyLogToFile = JGet<bool>(j, "denyLogToFile", c->denyLogToFile);
+    c->dnsSnoopEnabled = JGet<bool>(j, "dnsSnoopEnabled", c->dnsSnoopEnabled); c->sniEnabled = JGet<bool>(j, "sniEnabled", c->sniEnabled);
     c->askTimeoutMs = JGet<std::uint64_t>(j, "askTimeoutMs", c->askTimeoutMs);
     c->cacheTtlSec = JGet<std::uint64_t>(j, "cacheTtlSec", c->cacheTtlSec);
     c->pendingCap = JGet<std::size_t>(j, "pendingCap", c->pendingCap);
@@ -250,7 +252,7 @@ bool Store::AtomicWrite(const std::string& file, const std::string& text, std::s
     }
     fs::rename(tmp, target, ec);
     if (ec) {
-        // Windows 上目标已存在时 rename 会失败，删掉重试一次。
+        // Windows ä¸ç®æ å·²å­å¨æ¶ rename ä¼å¤±è´¥ï¼å æéè¯ä¸æ¬¡ã
         std::error_code d;
         fs::remove(target, d);
         std::error_code ec2;

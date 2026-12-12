@@ -1,16 +1,20 @@
-// WinBackend 的批捕获与逐包解析路径，与 win_backend.cpp 同属一个类。
+// WinBackend çæ¹æè·ä¸éåè§£æè·¯å¾ï¼ä¸ win_backend.cpp å±åä¸ä¸ªç±»ã
+// b8ï¼æ°å¢ SetDns åï¼åºç«è¿æ¥å»º FlowEvent æ¶ç¨ DNS/SNI è¡¨å¡« flow.hostï¼
+// ååè§ååå¼¹çªæ¾ç¤ºéä¹çæï¼æªæè¡¨æ¶è¡ä¸ºä¸ b7 å®å¨ä¸è´ã
 #include "win_backend.h"
 
-// 必须在 windows.h 之前，否则旧版 winsock.h 抢先被引入。
 #include <winsock2.h>
 #include <windows.h>
 
 #include <cstring>
 #include <vector>
 
+#include "dns_snoop.h"
 #include "log.h"
 
 namespace ssn {
+
+void WinBackend::SetDns(DnsSnoop* dns) { dns_ = dns; }
 
 void WinBackend::ThreadMain() {
     std::vector<unsigned char> buf(SSN_BATCH_PKTS * SSN_MAX_PKT);
@@ -24,18 +28,18 @@ void WinBackend::ThreadMain() {
                                         &addrLen, nullptr);
         if (!ok) {
             const DWORD e = GetLastError();
-            if (!running_.load(std::memory_order_acquire)) break;  // Stop() 已关闭句柄
+            if (!running_.load(std::memory_order_acquire)) break;  // Stop() å·²å³é­å¥æ
             if (e == ERROR_INSUFFICIENT_BUFFER) continue;
             if (e == ERROR_NO_DATA || e == ERROR_PIPE_NOT_CONNECTED ||
                 e == ERROR_OPERATION_ABORTED)
                 break;
             SSN_LOGW("recvex err=%lu", static_cast<unsigned long>(e));
-            if (!stop_.Wait(50)) break;  // 有界退避，绝不空转
+            if (!stop_.Wait(50)) break;  // æçéé¿ï¼ç»ä¸ç©ºè½¬
             continue;
         }
         std::size_t n = (addrLen > 0) ? (addrLen / sizeof(WINDIVERT_ADDRESS)) : 1;
         if (n > SSN_BATCH_PKTS) n = SSN_BATCH_PKTS;
-        // 批次靠官方推荐的 ppNext/pNextLen 遍历，不依赖批头内部布局，也不手工偏移包头。
+        // æ¹æ¬¡é å®æ¹æ¨èç ppNext/pNextLen éåï¼ä¸ä¾èµæ¹å¤´åé¨å¸å±ï¼ä¹ä¸æå·¥åç§»åå¤´ã
         void* p = buf.data();
         unsigned len = recvLen;
         const WINDIVERT_ADDRESS* a = add.data();
@@ -69,7 +73,7 @@ void WinBackend::OnPacket(const void* pkt, unsigned len, const WINDIVERT_ADDRESS
                           const PWINDIVERT_IPHDR ip, const PWINDIVERT_TCPHDR th,
                           const PWINDIVERT_UDPHDR uh) {
     if (!pkt || !a || len == 0) { ++badPkt_; return; }
-    // 非 IPv4 或没有传输层头：不认识的一律放行，宁可漏拦也不掐断系统。
+    // é IPv4 ææ²¡æä¼ è¾å±å¤´ï¼ä¸è®¤è¯çä¸å¾æ¾è¡ï¼å®å¯æ¼æ¦ä¹ä¸ææ­ç³»ç»ã
     if (!ip || (!th && !uh)) { Inject(pkt, len, a); return; }
     const bool tcp = (th != nullptr);
     const std::uint8_t proto = tcp ? 6 : 17;
@@ -88,13 +92,13 @@ void WinBackend::OnPacket(const void* pkt, unsigned len, const WINDIVERT_ADDRESS
             drop = (cpid == SSN_PID_DENY_MARK);
         }
     }
-    if (drop) { ++dropHeld_; return; }  // 已判定拒绝：不回注，重传同样静默丢
-    if (known) { Inject(pkt, len, a); return; }  // 含 SSN_PID_PENDING：已扣住，不再重复弹窗
+    if (drop) { ++dropHeld_; return; }  // å·²å¤å®æç»ï¼ä¸åæ³¨ï¼éä¼ åæ ·éé»ä¸¢
+    if (known) { Inject(pkt, len, a); return; }  // å« SSN_PID_PENDINGï¼å·²æ£ä½ï¼ä¸åéå¤å¼¹çª
     std::uint32_t pid = 0;
     QueryOwnerPid(proto, laddr, sport, raddr, dport, &pid);
     const AppMode m = mode_.load(std::memory_order_relaxed);
-    // 网络层没有连接状态：TCP 认 SYN 且非 ACK；UDP 每个包看起来都一样，
-    // 该四元组在 PidCache 里查不到就按首包处理，后续包会命中 PENDING/ALLOW。
+    // ç½ç»å±æ²¡æè¿æ¥ç¶æï¼TCP è®¤ SYN ä¸é ACKï¼UDP æ¯ä¸ªåçèµ·æ¥é½ä¸æ ·ï¼
+    // è¯¥ååç»å¨ PidCache éæ¥ä¸å°å°±æé¦åå¤çï¼åç»­åä¼å½ä¸­ PENDING/ALLOWã
     const bool first = tcp ? (th->Syn && !th->Ack) : true;
     const bool blocking = !sniff_ && !observeOnly_.load(std::memory_order_relaxed);
     if (m == AppMode::Off || !blocking || !first) { Inject(pkt, len, a); return; }
@@ -127,6 +131,8 @@ void WinBackend::OnPacket(const void* pkt, unsigned len, const WINDIVERT_ADDRESS
     ev.bytes = len;
     ev.isNew = true;
     ev.inbound = !a->Outbound;
+    // DNS/SNI è¡¨å½ä¸­æå¡« hostï¼Lookup èªå¸¦éä¸è¿ææ£æ¥ï¼æ¿ä¸å°å°±çç©ºæ¾ç¤ºè£¸ IPã
+    if (dns_ != nullptr) dns_->Lookup(raddr, &ev.flow.host);
     bool held = false;
     {
         std::lock_guard<std::mutex> lk(heldMu_);
@@ -138,18 +144,18 @@ void WinBackend::OnPacket(const void* pkt, unsigned len, const WINDIVERT_ADDRESS
             held = Hold(pkt, len, a, fk, pid, now);
             pidCache_.Put(fk, SSN_PID_PENDING, holdTtlMs_);
         }
-        if (flows_) flows_->TryPush(ev);  // 决策全在 core，后端只搬运事实
+        if (flows_) flows_->TryPush(ev);  // å³ç­å¨å¨ coreï¼åç«¯åªæ¬è¿äºå®
         if (held) flowsSeen_.fetch_add(1, std::memory_order_relaxed);
     }
-    // 池满时先放行报文：日志与规则照常记录，不能因为拦截额度耗尽而卡死网络。
+    // æ± æ»¡æ¶åæ¾è¡æ¥æï¼æ¥å¿ä¸è§åç§å¸¸è®°å½ï¼ä¸è½å ä¸ºæ¦æªé¢åº¦èå°½èå¡æ­»ç½ç»ã
     if (!held) Inject(pkt, len, a);
 }
 
-// 要求调用方持有 heldMu_。data 自持有，不指向会复用的批缓冲。
+// è¦æ±è°ç¨æ¹ææ heldMu_ãdata èªææï¼ä¸æåä¼å¤ç¨çæ¹ç¼å²ã
 bool WinBackend::Hold(const void* pkt, unsigned len, const WINDIVERT_ADDRESS* a, std::uint64_t fk,
                       std::uint32_t pid, std::uint64_t now) {
     if (!pkt || !a || len == 0 || len > SSN_MAX_PKT) return false;
-    if (FindHeld(fk) >= 0) return true;  // 同流已扣住，不重复入池
+    if (FindHeld(fk) >= 0) return true;  // åæµå·²æ£ä½ï¼ä¸éå¤å¥æ± 
     if (held_.size() >= SSN_HELD_CAP) return false;
     held_.push_back(HeldPkt());
     HeldPkt& e = held_.back();

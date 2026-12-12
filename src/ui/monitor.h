@@ -12,25 +12,27 @@
 
 namespace ssn {
 
-// 实时曲线窗口：每秒一个采样点，保留最近 120 秒。
+class DnsSnoop;  // src/net/dns_snoop.hï¼ä»æéåç½®å£°æ
+
+// å®æ¶æ²çº¿çªå£ï¼æ¯ç§ä¸ä¸ªéæ ·ç¹ï¼ä¿çæè¿ 120 ç§ã
 constexpr std::size_t SSN_RATE_WINDOW = 120;
 
-// 主窗口：顶部降级红条 + 工具条 + 四个视图（连接/规则/Profile/日志）。
-// 只依赖 core 头，不 include 任何 platform 头（分层硬约束）。
+// ä¸»çªå£ï¼é¡¶é¨éçº§çº¢æ¡ + å·¥å·æ¡ + åä¸ªè§å¾ï¼è¿æ¥/è§å/Profile/æ¥å¿ï¼ã
+// åªä¾èµ core å¤´ï¼ä¸ include ä»»ä½ platform å¤´ï¼åå±ç¡¬çº¦æï¼ã
 class MonitorPanel {
 public:
     void Attach(Engine* engine, IFirewallBackend* backend, Stats* stats, RuleSet* set,
-                RuleTable* table);
+                RuleTable* table, DnsSnoop* dns);
 
-    // 每帧绘制一次；ShouldQuit/Paused 由装配层在 Render 之后读取。
+    // æ¯å¸§ç»å¶ä¸æ¬¡ï¼ShouldQuit/Paused ç±è£éå±å¨ Render ä¹åè¯»åã
     void Render();
     bool ShouldQuit() const { return quit_; }
     bool Paused() const { return paused_; }
 
-    // 接 EngineHooks.onVerdict，仅做曲线计数；数据本体在 Stats。
+    // æ¥ EngineHooks.onVerdictï¼ä»åæ²çº¿è®¡æ°ï¼æ°æ®æ¬ä½å¨ Statsã
     void OnVerdict(const FlowEvent& ev, const FlowVerdict& v);
 
-    // 规则/分组任何改动后置脏，装配层节流落盘后调 MarkSaved。
+    // è§å/åç»ä»»ä½æ¹å¨åç½®èï¼è£éå±èæµè½çåè° MarkSavedã
     bool Dirty() const { return dirty_; }
     void MarkSaved() { dirty_ = false; }
 
@@ -42,9 +44,9 @@ private:
     void RenderProfile();
     void RenderLog();
     void SampleTick(std::uint64_t now);
-    // 子串过滤（大小写敏感即可，路径/域名本来就小写）；两个 TU 共用。
+    // å­ä¸²è¿æ»¤ï¼å¤§å°åææå³å¯ï¼è·¯å¾/ååæ¬æ¥å°±å°åï¼ï¼ä¸¤ä¸ª TU å±ç¨ã
     static bool Hit(const char* needle, const std::string& hay);
-    // Compile + Publish 快照 + InvalidateCache + 置脏，规则改动的唯一出口。
+    // Compile + Publish å¿«ç§ + InvalidateCache + ç½®èï¼è§åæ¹å¨çå¯ä¸åºå£ã
     void PublishRules();
     static std::string BaseNameOf(const std::string& path);
     static std::string FmtAddr(Ipv4 ip);
@@ -54,13 +56,15 @@ private:
     Stats* stats_ = nullptr;
     RuleSet* set_ = nullptr;
     RuleTable* table_ = nullptr;
+    DnsSnoop* dns_ = nullptr;  // å¯ç©ºï¼ä»çº¢æ¡å¤æ¾ç¤ºè¡¨å¤§å°
 
-    int tab_ = 0;  // 0 连接 1 规则 2 Profile 3 日志
+    int tab_ = 0;  // 0 è¿æ¥ 1 è§å 2 Profile 3 æ¥å¿
     bool quit_ = false;
     bool dirty_ = false;
     bool paused_ = false;
     char filter_[128] = { 0 };
     char newGroup_[96] = { 0 };
+    char relaunchMsg_[160] = { 0 };  // ä»¥ç®¡çåéå¯å¤±è´¥æ¶çä¸æ¬¡æ§æç¤º
 
     std::uint64_t secMark_ = 0;
     std::uint64_t secAllow_ = 0;

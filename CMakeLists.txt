@@ -22,6 +22,7 @@ target_include_directories(SimpleSnitch PRIVATE
   src/core
   src/platform
   src/ui
+  src/net
   "${WD_DIR}/include"
 )
 target_link_libraries(SimpleSnitch PRIVATE

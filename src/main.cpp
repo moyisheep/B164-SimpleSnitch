@@ -1,6 +1,7 @@
-// SimpleSnitch 入口：SDL3 + Dear ImGui(OpenGL3) 装配，主循环只跑 UI 线程。
-// 用法: simple-snitch [--home <数据目录>]；缺省 %APPDATA%\simple-snitch。
-// 需要管理员权限才能拦截；无权限时 App::Init 内部降级为观察模式，UI 顶部红条提示。
+// SimpleSnitch å¥å£ï¼SDL3 + Dear ImGui(OpenGL3) è£éï¼ä¸»å¾ªç¯åªè· UI çº¿ç¨ã
+// ç¨æ³: simple-snitch [--home <æ°æ®ç®å½>] [--minimized]
+// ç¼ºçæ°æ®ç®å½ %APPDATA%\simple-snitchï¼--minimized å¯å¨å³è¿æçï¼èªå¯é¡¹ä¼å¸¦ä¸ï¼ã
+// éè¦ç®¡çåæéæè½æ¦æªï¼æ æéæ¶ App::Init åé¨éçº§ä¸ºè§å¯æ¨¡å¼ï¼UI é¡¶é¨çº¢æ¡æç¤ºã
 #ifdef _WIN32
 #include <windows.h>
 #include <shlobj.h>
@@ -20,7 +21,7 @@
 
 namespace {
 
-// 取 %APPDATA%，失败返回空串（core 的 DefaultPaths 会退回 cwd）。
+// å %APPDATA%ï¼å¤±è´¥è¿åç©ºä¸²ï¼core ç DefaultPaths ä¼éå cwdï¼ã
 std::string AppDataDir() {
 #ifdef _WIN32
     wchar_t* raw = nullptr;
@@ -37,7 +38,7 @@ std::string AppDataDir() {
     return std::string();
 }
 
-// 中文字体：微软雅黑（ttc 用 0 号字面），失败则回退 ImGui 内置字体会显示乱码但不崩。
+// ä¸­æå­ä½ï¼å¾®è½¯éé»ï¼ttc ç¨ 0 å·å­é¢ï¼ï¼å¤±è´¥ååé ImGui åç½®å­ä½ä¼æ¾ç¤ºä¹±ç ä½ä¸å´©ã
 void LoadChineseFont() {
     ImGuiIO& io = ImGui::GetIO();
     ImFontConfig cfg;
@@ -59,12 +60,16 @@ void LoadChineseFont() {
 
 int main(int argc, char** argv) {
     std::string home;
-    for (int i = 1; i + 1 < argc; ++i) {
-        if (std::string(argv[i]) == "--home") home = argv[i + 1];
+    bool minimized = false;
+    for (int i = 1; i < argc; ++i) {
+        const std::string a = argv[i];
+        if (a == "--home" && i + 1 < argc) home = argv[++i];
+        else if (a == "--minimized") minimized = true;
     }
     if (home.empty()) home = AppDataDir();
 
     ssn::App app;
+    app.SetStartMinimized(minimized);
     if (!app.Init(home)) {
         SDL_Log("init failed, see log");
         return 1;
@@ -77,8 +82,10 @@ int main(int argc, char** argv) {
     SDL_GL_SetAttribute(SDL_GL_CONTEXT_MAJOR_VERSION, 3);
     SDL_GL_SetAttribute(SDL_GL_CONTEXT_MINOR_VERSION, 3);
     SDL_GL_SetAttribute(SDL_GL_DOUBLEBUFFER, 1);
-    SDL_Window* win = SDL_CreateWindow("SimpleSnitch", 1200, 760,
-                                       SDL_WINDOW_OPENGL | SDL_WINDOW_RESIZABLE);
+    const SDL_WindowFlags startFlags = app.StartMinimized()
+        ? (SDL_WINDOW_OPENGL | SDL_WINDOW_RESIZABLE | SDL_WINDOW_HIDDEN)
+        : (SDL_WINDOW_OPENGL | SDL_WINDOW_RESIZABLE);
+    SDL_Window* win = SDL_CreateWindow("SimpleSnitch", 1200, 760, startFlags);
     if (!win) {
         SDL_Log("CreateWindow: %s", SDL_GetError());
         SDL_Quit();
@@ -92,7 +99,7 @@ int main(int argc, char** argv) {
         return 1;
     }
     SDL_GL_MakeCurrent(win, gl);
-    SDL_GL_SetSwapInterval(1);  // 垂直同步，主循环不需要额外 sleep
+    SDL_GL_SetSwapInterval(1);  // åç´åæ­¥ï¼éèçªå£ä¸ swap ç±é©±å¨èæµï¼CPU å ç¨å¯æ¥å
 
     IMGUI_CHECKVERSION();
     ImGui::CreateContext();
@@ -110,7 +117,8 @@ int main(int argc, char** argv) {
             ImGui_ImplSDL3_ProcessEvent(&ev);
             if (ev.type == SDL_EVENT_QUIT) running = false;
             if (ev.type == SDL_EVENT_WINDOW_CLOSE_REQUESTED &&
-                ev.window.windowID == SDL_GetWindowID(win)) running = false;
+                ev.window.windowID == SDL_GetWindowID(win))
+                app.OnWindowClose();  // ææçâéèï¼æ æçâåé¨ç½®éåº
         }
         if (app.ShouldQuit()) running = false;
 
@@ -119,7 +127,7 @@ int main(int argc, char** argv) {
         ImGui_ImplOpenGL3_NewFrame();
         ImGui_ImplSDL3_NewFrame();
         ImGui::NewFrame();
-        app.Draw();
+        app.Draw();  // æ«å°¾æ¶è´¹æçå¨ä½ï¼æ¾ç¤º/éé»/éåºï¼
         ImGui::Render();
         int fbW = 0, fbH = 0;
         SDL_GetWindowSizeInPixels(win, &fbW, &fbH);
@@ -129,6 +137,11 @@ int main(int argc, char** argv) {
         ImGui_ImplOpenGL3_RenderDrawData(ImGui::GetDrawData());
         SDL_GL_SwapWindow(win);
 
+        if (app.TakeHideRequest()) SDL_HideWindow(win);
+        if (app.TakeRestoreRequest()) {
+            SDL_ShowWindow(win);
+            SDL_RaiseWindow(win);
+        }
         if (app.ShouldQuit()) running = false;
     }
 

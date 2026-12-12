@@ -5,13 +5,13 @@
 #include "backend.h"
 #include "log.h"
 #include "store.h"
-#include "win_backend.h"  // 仅装配层允许跨到 platform；MakeWinBackend/BindToken
+#include "win_backend.h"  // ä»è£éå±åè®¸è·¨å° platformï¼MakeWinBackend/BindToken/SetDns
 
 namespace ssn {
 namespace {
 
-constexpr std::uint64_t kSaveIntervalMs = 5000ull;     // 规则脏盘节流
-constexpr std::uint64_t kDenyLogIntervalMs = 2000ull;  // deny.log 节流
+constexpr std::uint64_t kSaveIntervalMs = 5000ull;     // è§åèçèæµ
+constexpr std::uint64_t kDenyLogIntervalMs = 2000ull;  // deny.log èæµ
 
 }  // namespace
 
@@ -41,29 +41,39 @@ bool App::Init(const std::string& cliHome) {
     hooks.onVerdict = [this](const FlowEvent& ev, const FlowVerdict& v) {
         stats_.Record(ev, v);
         monitor_.OnVerdict(ev, v);
-    };  // 故意不接 onAsk：Engine::Ask 已把请求压进 prompts_ 环，重复消费会双入队。
+    };  // ææä¸æ¥ onAskï¼Engine::Ask å·²æè¯·æ±åè¿ prompts_ ç¯ï¼éå¤æ¶è´¹ä¼åå¥éã
     engine_.SetHooks(hooks);
 
     WinBackend* win = static_cast<WinBackend*>(backend_.get());
+    // DNS åæ¢æ¯æè·¯åªè¯»å¢å¼ºï¼å¥ææä¸å¼åªçæ¥å¿ï¼å¼¹çªç»§ç»­æ¾ç¤ºè£¸ IPã
+    if (cfg_.dnsSnoopEnabled) {
+        std::string derr;
+        if (dns_.Start(cfg_.sniEnabled, &derr)) win->SetDns(&dns_);
+        else SSN_LOGW("dns snoop off: %s", derr.c_str());
+    }
     prompt_.Attach(&engine_, backend_.get(),
                    [this](std::uint64_t token, const Flow& flow) {
                        BindTokenToFlow(token, flow);
                    });
     prompt_.SetDefaultSeconds(cfg_.cacheTtlSec);
-    monitor_.Attach(&engine_, backend_.get(), &stats_, &set_, &table_);
+    monitor_.Attach(&engine_, backend_.get(), &stats_, &set_, &table_, &dns_);
+
+    std::string terr;
+    trayOk_ = tray_.Create(GetModuleHandleW(nullptr), "SimpleSnitch", &terr);
+    if (!trayOk_) SSN_LOGW("tray unavailable: %s", terr.c_str());
 
     if (cfg_.autoStartBackend) StartBackend();
-    SSN_LOGI("app init ok backend=%s state=%s", backend_->Name(),
-             ToString(backend_->State()));
+    SSN_LOGI("app init ok backend=%s state=%s dns=%zu tray=%d", backend_->Name(),
+             ToString(backend_->State()), dns_.Count(), trayOk_ ? 1 : 0);
     return true;
 }
 
 bool App::StartBackend() {
     WinBackend* win = static_cast<WinBackend*>(backend_.get());
-    win->SetHeldTtlMs(cfg_.askTimeoutMs + 2000ull);  // 必须 > 引擎超时，双保险
+    win->SetHeldTtlMs(cfg_.askTimeoutMs + 2000ull);  // å¿é¡» > å¼æè¶æ¶ï¼åä¿é©
     BackendState st = win->Start(&table_, &flows_, &prompts_);
     if (st != BackendState::Ok) {
-        // 拦截模式打不开就退而求其次：SNIFF 复制模式只观察不扣包。
+        // æ¦æªæ¨¡å¼æä¸å¼å°±éèæ±å¶æ¬¡ï¼SNIFF å¤å¶æ¨¡å¼åªè§å¯ä¸æ£åã
         SSN_LOGW("backend start failed state=%s, retry observe", ToString(st));
         win->SetObserveOnly(true);
         st = win->Start(&table_, &flows_, &prompts_);
@@ -95,7 +105,7 @@ void App::Tick() {
     const std::uint64_t now = NowMs();
     if (!monitor_.Paused()) {
         engine_.Pump(256, now);
-        engine_.ExpireStuck(now);  // 超时自动拒绝，必须每帧跑，否则扣包只能靠 TTL 兜底
+        engine_.ExpireStuck(now);  // è¶æ¶èªå¨æç»ï¼å¿é¡»æ¯å¸§è·ï¼å¦åæ£ååªè½é  TTL ååº
         prompt_.Drain(&prompts_);
     }
     MaybeSave();
@@ -104,8 +114,44 @@ void App::Tick() {
 void App::Draw() {
     monitor_.Render();
     prompt_.Render();
-    if (cfg_.toastEnabled) prompt_.RenderToast();
+    if (cfg_.toastEnabled && !silent_) prompt_.RenderToast();
+    HandleTray();
     if (monitor_.ShouldQuit()) quit_ = true;
+}
+
+void App::HandleTray() {
+    if (!trayOk_) return;
+    const TrayIcon::Action a = tray_.Take();
+    if (a == TrayIcon::None) return;
+    if (a == TrayIcon::Show) {
+        restoreReq_ = true;
+        return;
+    }
+    if (a == TrayIcon::Quit) { quit_ = true; return; }
+    if (a == TrayIcon::ToggleSilent) SetSilent(!silent_);
+}
+
+// éé» = ä¸å¼¹çªï¼åå°éé»æ¾è¡ï¼æ°è¿æ¥ä¸åè¯¢é®ï¼è§åä¸ç»è®¡ç§å¸¸ï¼ï¼
+// åæ¶æ¶åå°è¿å¥éé»åè®°ä¸çæ¨¡å¼ã
+void App::SetSilent(bool on) {
+    silent_ = on;
+    tray_.SetSilent(on);
+    tray_.SetTip(on ? "SimpleSnitchï¼éé»ï¼" : "SimpleSnitch");
+    if (on) {
+        preSilentMode_ = engine_.Mode();
+        engine_.SetMode(AppMode::SilentAllow);
+        backend_->SetMode(AppMode::SilentAllow);
+        SSN_LOGI("silent on, prev mode=%s", ToString(preSilentMode_));
+    } else {
+        engine_.SetMode(preSilentMode_);
+        backend_->SetMode(preSilentMode_);
+        SSN_LOGI("silent off, restore mode=%s", ToString(preSilentMode_));
+    }
+}
+
+void App::OnWindowClose() {
+    if (trayOk_) hideReq_ = true;  // ææçï¼å³çª=éèï¼è¿ç¨ç»§ç»­å®ç
+    else quit_ = true;
 }
 
 void App::MaybeSave() {
@@ -140,6 +186,8 @@ void App::MaybeSave() {
 }
 
 void App::Shutdown() {
+    tray_.Destroy();   // åææçï¼é¿åéåºç¬é´è¿ç¹å¾å°èå
+    dns_.Stop();       // åååæ¢çº¿ç¨ï¼æåå³æ¦æªå¥æ
     if (backend_) {
         backend_->Stop();
         SSN_LOGI("backend stopped");

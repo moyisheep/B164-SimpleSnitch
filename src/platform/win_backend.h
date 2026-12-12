@@ -18,17 +18,19 @@
 
 namespace ssn {
 
+class DnsSnoop;  // src/net/dns_snoop.hï¼ä»æéåç½®å£°æ
+
 constexpr std::size_t SSN_HELD_CAP = 256;
 constexpr std::size_t SSN_BATCH_PKTS = 16;
 constexpr std::size_t SSN_MAX_PKT = 1536;
-constexpr std::uint64_t SSN_HELD_TTL_MS = 22000ull;  // 必须 > Engine 的 askTimeoutMs
-constexpr std::uint32_t SSN_PID_DENY_MARK = 0xFFFFFFFFu;  // 缓存命中即静默丢弃
-constexpr std::uint32_t SSN_PID_PENDING = 0xFFFFFFFEu;    // 已扣住，禁止重复弹窗
-constexpr std::uint64_t SSN_FLOW_PID_TTL = 300000ull;  // 已放行流的四元组抑制 TTL
-constexpr std::uint64_t SSN_FLOW_DENY_TTL = 60000ull;  // 已拒绝流的静默丢弃窗口
+constexpr std::uint64_t SSN_HELD_TTL_MS = 22000ull;  // å¿é¡» > Engine ç askTimeoutMs
+constexpr std::uint32_t SSN_PID_DENY_MARK = 0xFFFFFFFFu;  // ç¼å­å½ä¸­å³éé»ä¸¢å¼
+constexpr std::uint32_t SSN_PID_PENDING = 0xFFFFFFFEu;    // å·²æ£ä½ï¼ç¦æ­¢éå¤å¼¹çª
+constexpr std::uint64_t SSN_FLOW_PID_TTL = 300000ull;  // å·²æ¾è¡æµçååç»æå¶ TTL
+constexpr std::uint64_t SSN_FLOW_DENY_TTL = 60000ull;  // å·²æç»æµçéé»ä¸¢å¼çªå£
 
-// WinDivert 的 IP 字段是网络字节序，core 里的 Ipv4 统一按主机字节序存储。
-// 端口/协议号同理。自己实现，避免 ntohs 把 ws2_32.lib 拖进依赖。
+// WinDivert ç IP å­æ®µæ¯ç½ç»å­èåºï¼core éç Ipv4 ç»ä¸æä¸»æºå­èåºå­å¨ã
+// ç«¯å£/åè®®å·åçãèªå·±å®ç°ï¼é¿å ntohs æ ws2_32.lib æè¿ä¾èµã
 inline std::uint32_t SsnNetToHost(std::uint32_t v) {
     return (v << 24) | ((v & 0xFF00u) << 8) | ((v >> 8) & 0xFF00u) | (v >> 24);
 }
@@ -36,31 +38,31 @@ inline std::uint16_t SsnNtoHs(std::uint16_t v) {
     return static_cast<std::uint16_t>((v >> 8) | (v << 8));
 }
 
-// 扣包池索引键。装配层拿 PromptReq/FlowEvent 里的 Flow 也能算出同一个值，
-// 因此不依赖 WinDivert 内部句柄就能精确释放被扣住的报文。
+// æ£åæ± ç´¢å¼é®ãè£éå±æ¿ PromptReq/FlowEvent éç Flow ä¹è½ç®åºåä¸ä¸ªå¼ï¼
+// å æ­¤ä¸ä¾èµ WinDivert åé¨å¥æå°±è½ç²¾ç¡®éæ¾è¢«æ£ä½çæ¥æã
 inline std::uint64_t HeldKeyFromFlow(const Flow& f) {
     return FlowTupleKey(static_cast<std::uint8_t>(f.proto), f.laddr, f.lport, f.raddr,
                         f.rport);
 }
 
-// 被扣住等待决策的原始报文。data 自持有，不指向 RecvEx 的批缓冲。
+// è¢«æ£ä½ç­å¾å³ç­çåå§æ¥æãdata èªææï¼ä¸æå RecvEx çæ¹ç¼å²ã
 struct HeldPkt {
     std::uint64_t flowKey = 0;
     std::uint64_t expire = 0;
     std::uint32_t pid = 0;
     std::uint16_t len = 0;
-    std::uint8_t decision = 0;  // 0=待定 1=放行 2=丢弃
-    WINDIVERT_ADDRESS addr;     // 原样保存，放行时按同一路径回注
+    std::uint8_t decision = 0;  // 0=å¾å® 1=æ¾è¡ 2=ä¸¢å¼
+    WINDIVERT_ADDRESS addr;     // åæ ·ä¿å­ï¼æ¾è¡æ¶æåä¸è·¯å¾åæ³¨
     unsigned char data[SSN_MAX_PKT];
 };
 
-// WinDivert 2.2 后端。仅拦截 IPv4 出站 TCP/UDP，IPv6 一律放行。
-// 打开失败（无管理员 / 缺 dll / 驱动被拦）只置状态并返回，不抛不崩。
+// WinDivert 2.2 åç«¯ãä»æ¦æª IPv4 åºç« TCP/UDPï¼IPv6 ä¸å¾æ¾è¡ã
+// æå¼å¤±è´¥ï¼æ ç®¡çå / ç¼º dll / é©±å¨è¢«æ¦ï¼åªç½®ç¶æå¹¶è¿åï¼ä¸æä¸å´©ã
 //
-// 释放路径：报文按 flowKey（归一化五元组哈希）索引。装配层在弹窗出现时调用一次
-// BindToken(req.token, HeldKeyFromFlow(req.flow))，接口里的 Resolve(token) 就能精确
-// 命中 Engine 的答复/超时/溢出三条路径；未绑定时只计 lateResolve_，由 TTL 兜底。
-// 报文在 holdTtlMs_ 后仍未收到决策则按丢弃处理（与 Engine 的超时拒绝一致）。
+// éæ¾è·¯å¾ï¼æ¥ææ flowKeyï¼å½ä¸åäºåç»åå¸ï¼ç´¢å¼ãè£éå±å¨å¼¹çªåºç°æ¶è°ç¨ä¸æ¬¡
+// BindToken(req.token, HeldKeyFromFlow(req.flow))ï¼æ¥å£éç Resolve(token) å°±è½ç²¾ç¡®
+// å½ä¸­ Engine çç­å¤/è¶æ¶/æº¢åºä¸æ¡è·¯å¾ï¼æªç»å®æ¶åªè®¡ lateResolve_ï¼ç± TTL ååºã
+// æ¥æå¨ holdTtlMs_ åä»æªæ¶å°å³ç­åæä¸¢å¼å¤çï¼ä¸ Engine çè¶æ¶æç»ä¸è´ï¼ã
 class WinBackend : public IFirewallBackend {
 public:
     WinBackend();
@@ -83,6 +85,8 @@ public:
     void ResolveFlow(std::uint64_t flowKey, FilterAction action);
     void BindToken(std::uint64_t token, std::uint64_t flowKey);
     void SetObserveOnly(bool on) { observeOnly_.store(on ? 1 : 0, std::memory_order_relaxed); }
+    // æä¸ DNS åæ¢è¡¨åï¼åºç«é¦åå»º FlowEvent æ¶å¡« flow.hostï¼ååè§å/å¼¹çªçæï¼ã
+    void SetDns(DnsSnoop* dns);
     void SetHeldTtlMs(std::uint64_t ms) { holdTtlMs_ = (ms > 1000ull) ? ms : SSN_HELD_TTL_MS; }
     bool IsAvailable() const { return available_; }
     std::uint64_t HeldNow() const { return heldCount_.load(std::memory_order_relaxed); }
@@ -90,13 +94,13 @@ public:
 private:
     BackendState OpenHandle(std::string* why);
     void ThreadMain();
-    // 包头由 ThreadMain 里的 WinDivertHelperParsePacket 一次性解析好再传进来，
-    // 本类内部不再手工偏移 IP 头长度。ip 为空表示非 IPv4，直接放行。
+    // åå¤´ç± ThreadMain éç WinDivertHelperParsePacket ä¸æ¬¡æ§è§£æå¥½åä¼ è¿æ¥ï¼
+    // æ¬ç±»åé¨ä¸åæå·¥åç§» IP å¤´é¿åº¦ãip ä¸ºç©ºè¡¨ç¤ºé IPv4ï¼ç´æ¥æ¾è¡ã
     void OnPacket(const void* pkt, unsigned len, const WINDIVERT_ADDRESS* a,
                   const PWINDIVERT_IPHDR ip, const PWINDIVERT_TCPHDR th,
                   const PWINDIVERT_UDPHDR uh);
     void ReleaseExpired(std::uint64_t now);
-    // 以下三个函数要求调用方已持有 heldMu_。
+    // ä»¥ä¸ä¸ä¸ªå½æ°è¦æ±è°ç¨æ¹å·²ææ heldMu_ã
     long FindHeld(std::uint64_t flowKey) const;
     bool ReleaseLocked(std::uint64_t flowKey, FilterAction action);
     void FreeAt(std::size_t i);
@@ -127,6 +131,7 @@ private:
     std::unordered_map<std::uint64_t, std::uint64_t> tokenMap_;
     PidCache pidCache_;
     ProcInfoCache procCache_;
+    DnsSnoop* dns_ = nullptr;
     std::string err_;
     bool available_;
     bool sniff_;

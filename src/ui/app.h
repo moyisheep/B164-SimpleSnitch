@@ -5,32 +5,45 @@
 #include <string>
 
 #include "config.h"
+#include "dns_snoop.h"
 #include "engine.h"
 #include "monitor.h"
 #include "prompt.h"
 #include "ring.h"
 #include "rules.h"
 #include "stats.h"
+#include "tray.h"
 #include "types.h"
 
 namespace ssn {
 
-// 顶层装配：拥有 core 对象与后端，负责启动顺序、每帧驱动顺序、降级与退出保存。
-// app.cpp 是唯一允许 include platform 头的 UI 编译单元（分层约定的装配例外），
-// token 桥接直接用 win_backend.h 的 HeldKeyFromFlow，不重复实现五元组哈希。
+// é¡¶å±è£éï¼æ¥æ core å¯¹è±¡ãåç«¯ãDNS åæ¢è¡¨ä¸æçï¼è´è´£å¯å¨é¡ºåºã
+// æ¯å¸§é©±å¨é¡ºåºãéçº§ä¸éåºä¿å­ã
+// app.cpp æ¯å¯ä¸åè®¸ include platform å¤´ç UI ç¼è¯ååï¼åå±çº¦å®çè£éä¾å¤ï¼ï¼
+// token æ¡¥æ¥ç´æ¥ç¨ win_backend.h ç HeldKeyFromFlowï¼ä¸éå¤å®ç°äºåç»åå¸ã
 class App {
 public:
-    bool Init(const std::string& cliHome);  // 失败返回 false，errOut 由日志承载
-    void Tick();                            // 每帧一次引擎驱动
-    void Draw();                            // 每帧一次 UI 绘制
-    void Shutdown();                        // 停后端 + 保存规则/配置
+    bool Init(const std::string& cliHome);  // å¤±è´¥è¿å falseï¼errOut ç±æ¥å¿æ¿è½½
+    void Tick();                            // æ¯å¸§ä¸æ¬¡å¼æé©±å¨
+    void Draw();                            // æ¯å¸§ä¸æ¬¡ UI ç»å¶ + æçå¨ä½æ¶è´¹
+    void Shutdown();                        // ææç/DNS + ååç«¯ + ä¿å­è§å/éç½®
     bool ShouldQuit() const { return quit_; }
+
+    void SetStartMinimized(bool on) { startMinimized_ = on; }
+    bool StartMinimized() const { return startMinimized_; }
+    // çªå£å³é­è¯·æ±ï¼ææçâéèï¼æ æçâéåºãmain.cpp è½¬äº¤ã
+    void OnWindowClose();
+    bool TakeHideRequest() { const bool r = hideReq_; hideReq_ = false; return r; }
+    bool TakeRestoreRequest() { const bool r = restoreReq_; restoreReq_ = false; return r; }
+    bool Silent() const { return silent_; }
 
 private:
     bool StartBackend();
     void ApplyConfig();
     void BindTokenToFlow(std::uint64_t token, const Flow& flow);
     void MaybeSave();
+    void HandleTray();
+    void SetSilent(bool on);
 
     Config cfg_;
     Paths paths_;
@@ -41,6 +54,8 @@ private:
     Ring<FlowEvent> flows_{ 4096 };
     Ring<PromptReq> prompts_{ 1024 };
     std::unique_ptr<IFirewallBackend> backend_;
+    DnsSnoop dns_;
+    TrayIcon tray_;
     PromptPanel prompt_;
     MonitorPanel monitor_;
     std::uint64_t lastSaveMs_ = 0;
@@ -48,6 +63,12 @@ private:
     std::uint64_t lastDenyWritten_ = 0;
     bool backendStarted_ = false;
     bool quit_ = false;
+    bool trayOk_ = false;
+    bool silent_ = false;
+    bool startMinimized_ = false;
+    bool hideReq_ = false;
+    bool restoreReq_ = false;
+    AppMode preSilentMode_ = AppMode::Alert;
 };
 
 }  // namespace ssn
