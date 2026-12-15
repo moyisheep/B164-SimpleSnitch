@@ -59,7 +59,7 @@ const char* kSchemaSql =
     " tx INTEGER NOT NULL DEFAULT 0, tcp_rx INTEGER NOT NULL DEFAULT 0, tcp_tx INTEGER NOT NULL DEFAULT 0,"
     " udp_rx INTEGER NOT NULL DEFAULT 0, udp_tx INTEGER NOT NULL DEFAULT 0, denied INTEGER NOT NULL DEFAULT 0);"
     "CREATE TABLE IF NOT EXISTS app(id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL DEFAULT '',"
-    " path TEXT NOT NULL UNIQUE);"
+    " path TEXT NOT NULL DEFAULT '', ident TEXT NOT NULL DEFAULT '', UNIQUE(ident));"
     "CREATE TABLE IF NOT EXISTS app_day(day INTEGER NOT NULL, app_id INTEGER NOT NULL,"
     " rx INTEGER NOT NULL DEFAULT 0, tx INTEGER NOT NULL DEFAULT 0, denied INTEGER NOT NULL DEFAULT 0,"
     " top_port INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(day, app_id));"
@@ -90,7 +90,7 @@ const char* kSchemaSql =
     " PRIMARY KEY(minute, app_id, target_id, port, proto));"
     "CREATE INDEX IF NOT EXISTS idx_conn_app ON conn_log(app_id, last_ts);"
     "CREATE INDEX IF NOT EXISTS idx_conn_target ON conn_log(target_id, last_ts);"
-    "PRAGMA user_version=3;";
+    "PRAGMA user_version=4;";
 
 std::string LowerCopy(std::string s) {
     for (char& c : s)
@@ -308,6 +308,32 @@ bool HistoryDb::Open(const std::string& file, std::string* err) {
 
 bool HistoryDb::CreateSchema() {
     if (!Exec(kSchemaSql)) return false;
+    // v3 旧库的 app 表为 path UNIQUE、没有 ident 列：原地迁移为新结构（保留 id 以维持
+    // app_day 等关联），旧行身份键 = lower(path)。新结构 path 保留真实路径，ident 唯一。
+    bool hasIdent = false;
+    {
+        Stmt q(db_, "PRAGMA table_info(app)");
+        while (q.Step()) {
+            if (q.ColText(1) == "ident") {
+                hasIdent = true;
+                break;
+            }
+        }
+    }
+    if (hasIdent) return true;
+    if (!Exec("BEGIN IMMEDIATE;")) return false;
+    bool ok = Exec("ALTER TABLE app RENAME TO app_old_v3;");
+    if (ok)
+        ok = Exec("CREATE TABLE app(id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL DEFAULT '',"
+                  " path TEXT NOT NULL DEFAULT '', ident TEXT NOT NULL DEFAULT '', UNIQUE(ident));");
+    if (ok)
+        ok = Exec("INSERT INTO app(id,name,path,ident) SELECT id,name,path,lower(path) FROM app_old_v3;");
+    if (ok) ok = Exec("DROP TABLE app_old_v3;");
+    if (ok) ok = Exec("COMMIT;");
+    if (!ok) {
+        Exec("ROLLBACK;");
+        return false;
+    }
     return true;
 }
 
@@ -325,37 +351,36 @@ void HistoryDb::Close() {
 }
 
 std::int64_t HistoryDb::AppId(const std::string& path, const std::string& name) {
-    // svchost 服务拆分行的身份键是带标签 name；写入 path 列以复用唯一约束，
-    // 但 name 列保留原名，查询/导出均按带标签名区分各服务。
-    std::string key = AppIdentityKey(name, path);
-    for (char& c : key)
-        if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
-    auto it = appIds_.find(key);
+    // 身份键：普通应用=完整路径；svchost 服务拆分=路径+带标签名（唯一约束在 ident）。
+    // path 列始终保留真实 exe 路径，供导出/限速/进程详情使用。
+    const std::string ident = LowerCopy(AppIdentityKey(name, path));
+    auto it = appIds_.find(ident);
     if (it != appIds_.end()) return it->second;
     std::int64_t id = 0;
-    sqlite3_stmt* sel = CachedStmt("SELECT id FROM app WHERE path=?1");
+    sqlite3_stmt* sel = CachedStmt("SELECT id FROM app WHERE ident=?1");
     if (!sel) return 0;
     sqlite3_reset(sel);
     sqlite3_clear_bindings(sel);
-    sqlite3_bind_text(sel, 1, key.c_str(), static_cast<int>(key.size()), SQLITE_TRANSIENT);
+    sqlite3_bind_text(sel, 1, ident.c_str(), static_cast<int>(ident.size()), SQLITE_TRANSIENT);
     if (sqlite3_step(sel) == SQLITE_ROW) id = sqlite3_column_int64(sel, 0);
     sqlite3_reset(sel);
     if (id == 0) {
-        sqlite3_stmt* ins = CachedStmt("INSERT OR IGNORE INTO app(name,path) VALUES(?1,?2)");
+        sqlite3_stmt* ins = CachedStmt("INSERT OR IGNORE INTO app(name,path,ident) VALUES(?1,?2,?3)");
         if (ins) {
             sqlite3_reset(ins);
             sqlite3_clear_bindings(ins);
             sqlite3_bind_text(ins, 1, name.c_str(), static_cast<int>(name.size()), SQLITE_TRANSIENT);
-            sqlite3_bind_text(ins, 2, key.c_str(), static_cast<int>(key.size()), SQLITE_TRANSIENT);
+            sqlite3_bind_text(ins, 2, path.c_str(), static_cast<int>(path.size()), SQLITE_TRANSIENT);
+            sqlite3_bind_text(ins, 3, ident.c_str(), static_cast<int>(ident.size()), SQLITE_TRANSIENT);
             if (sqlite3_step(ins) != SQLITE_DONE) err_ = sqlite3_errmsg(db_);
             sqlite3_reset(ins);
         }
         sqlite3_clear_bindings(sel);
-        sqlite3_bind_text(sel, 1, key.c_str(), static_cast<int>(key.size()), SQLITE_TRANSIENT);
+        sqlite3_bind_text(sel, 1, ident.c_str(), static_cast<int>(ident.size()), SQLITE_TRANSIENT);
         if (sqlite3_step(sel) == SQLITE_ROW) id = sqlite3_column_int64(sel, 0);
         sqlite3_reset(sel);
     }
-    if (id != 0) appIds_[key] = id;
+    if (id != 0) appIds_[ident] = id;
     return id;
 }
 
@@ -407,7 +432,9 @@ std::int64_t HistoryDb::TargetId(const std::string& ip, const std::string& host)
 std::int64_t HistoryDb::FindAppId(const std::string& ident) const {
     if (!db_ || !schemaOk_ || ident.empty()) return 0;
     const std::string low = LowerCopy(ident);
-    Stmt q(db_, "SELECT id FROM app WHERE lower(path)=?1 OR lower(name)=?1 LIMIT 1");
+    // ident 精确优先（避免 svchost 真实路径命中带标签行），其次名称，再次历史路径。
+    Stmt q(db_, "SELECT id FROM app WHERE lower(ident)=?1 OR lower(name)=?1 OR lower(path)=?1"
+                " ORDER BY CASE WHEN lower(ident)=?1 THEN 0 WHEN lower(name)=?1 THEN 1 ELSE 2 END LIMIT 1");
     q.BindText(1, low);
     return q.Step() ? q.ColI64(0) : 0;
 }
@@ -1195,7 +1222,8 @@ bool HistoryDb::QueryAppDays(const std::string& ident, int days,
         if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
     std::int64_t id = 0;
     {
-        Stmt q(db_, "SELECT id FROM app WHERE lower(path)=?1 OR lower(name)=?1 LIMIT 1");
+        Stmt q(db_, "SELECT id FROM app WHERE lower(ident)=?1 OR lower(name)=?1 OR lower(path)=?1"
+                    " ORDER BY CASE WHEN lower(ident)=?1 THEN 0 WHEN lower(name)=?1 THEN 1 ELSE 2 END LIMIT 1");
         q.BindText(1, low);
         if (q.Step()) id = q.ColI64(0);
     }

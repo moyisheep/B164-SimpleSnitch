@@ -156,11 +156,14 @@ void App::Tick() {
         uiDns_.Poll(now_);
     }
     if (remote_) {
+        // 连接断开时放弃未完成的诊断请求，重连后下一轮自动重发。
+        if (!client_.Connected()) diagPending_ = false;
         if (!client_.Connected()) {
             if (now_ - lastConnectTry_ >= 1500ull) {
                 lastConnectTry_ = now_;
                 if (client_.Connect(0)) {
                     rulesSynced_ = false;
+                    diagPending_ = false;
                     nlohmann::json hj;
                     hj["cmd"] = "hello";
                     hj["proto"] = kSnapVersion;
@@ -198,6 +201,10 @@ void App::Tick() {
                         if (req != 0 && req == detailReq_) {
                             detailReq_ = 0;
                             ApplyDetailReply(reply);
+                        } else if (kind == "diagnostics" && req != 0 && req == diagReq_) {
+                            // 诊断回包：req 与 detailReq_ 共用 reqSeq_ 生成，不会互相误吞。
+                            diagPending_ = false;
+                            ApplyDiagnosticsJson(reply);
                         } else if (kind == "brief") {
                             ApplyBriefJson(reply);
                         } else if (kind == "hello") {
@@ -298,6 +305,11 @@ void App::Tick() {
         } else if (runtime_) {
             ApplyRulesText(runtime_->RulesJson());
         }
+    }
+    // 诊断页停留时每约 3 秒自动刷新一次自检信息；进入页面（diagTick_==0）立即触发。
+    if (page_ == 8 && (diagTick_ == 0 || now_ - diagTick_ >= 3000ull)) {
+        diagTick_ = now_;
+        RequestDiagnostics();
     }
     // 限速规则列表只在可见处（设置页 / 右键菜单 / 限速弹窗）刷新；服务状态只在设置页轮询。
     const bool needLimits = (page_ == 7) || ctxOpen_ || limitOpen_;
@@ -1010,7 +1022,7 @@ void App::DoSetPeriod(int p) {
 
 void App::SwitchPage(int p) {
     if (p < 0) p = 0;
-    if (p > 7) p = 7;
+    if (p > 8) p = 8;
     if (p == page_ && detailKind_ == 0) return;
     page_ = p;
     detailKind_ = 0;
@@ -1023,6 +1035,9 @@ void App::SwitchPage(int p) {
     if (p == 7) {
         svcTick_ = 0;    // 进入设置页立即查询服务状态与限速列表
         limitsTick_ = 0;
+    }
+    if (p == 8) {
+        diagTick_ = 0;  // 进入诊断页立即刷新自检信息
     }
 }
 
@@ -1158,7 +1173,7 @@ void App::OpenCtxMenu() {
 void App::OnRightClick(float x, float y) {
     in_.mx = x;
     in_.my = y;
-    if (onboardOpen_) return;  // 引导弹窗打开时不打开/关闭下层右键菜单
+    if (OnboardingActive()) return;  // 引导弹窗打开时不打开/关闭下层右键菜单
     if (ctxOpen_) {
         ctxOpen_ = false;
         return;
@@ -1805,6 +1820,152 @@ void App::ApplyDetailReply(const std::string& json) {
     }
 }
 
+// ---------------- 诊断 ----------------
+
+void App::RequestDiagnostics() {
+    if (remote_) {
+        if (!client_.Connected()) {
+            // 未连接后台服务：明确提示失败，重连后由 Tick 定时刷新自动恢复。
+            if (!diagPending_) {
+                diagLoaded_ = true;
+                diag_ = DiagData();
+                diag_.ok = false;
+                diag_.msg = TR("后台服务未连接，无法获取诊断信息");
+            }
+            return;
+        }
+        if (diagPending_) return;  // 上一请求未回包时不重复堆积
+        nlohmann::json j;
+        j["cmd"] = "diagnose";
+        // 与详情页共用 reqSeq_ 分配，保证回包 req 全局唯一，不会被 detailReq_ 分支误吞。
+        j["req"] = ++reqSeq_;
+        diagReq_ = reqSeq_;
+        diagPending_ = true;
+        SendCmd(j.dump());
+        return;
+    }
+    if (runtime_) {
+        diagPending_ = false;
+        ApplyDiagnosticsJson(runtime_->DiagnosticsJson());
+    }
+}
+
+void App::ApplyDiagnosticsJson(const std::string& raw) {
+    diagLoaded_ = true;
+    diagRaw_ = raw;
+    DiagData d;
+    try {
+        const nlohmann::json j = nlohmann::json::parse(raw);
+        d.ok = j.value("ok", false);
+        d.msg = j.value("msg", std::string());
+        if (d.ok) {
+            d.version = j.value("version", std::string());
+            d.snapshotVersion = j.value("snapshotVersion", 0);
+            d.demo = j.value("demo", false);
+            d.elevated = j.value("elevated", false);
+            d.paused = j.value("paused", false);
+            d.observeOnly = j.value("observeOnly", false);
+            d.mode = j.value("mode", 0);
+            d.modeName = j.value("modeName", std::string());
+            auto subObj = [&j](const char* key) -> nlohmann::json {
+                if (j.contains(key) && j.at(key).is_object()) return j.at(key);
+                return nlohmann::json::object();
+            };
+            {
+                const nlohmann::json bj = subObj("backend");
+                d.backendName = bj.value("name", std::string());
+                d.backendState = bj.value("state", 0);
+                d.backendStateText = bj.value("stateText", std::string());
+                d.backendRunning = bj.value("running", false);
+                d.backendPkts = bj.value("pkts", 0ull);
+                d.backendFlows = bj.value("flows", 0ull);
+                d.backendHeld = bj.value("held", 0ull);
+                d.backendDropped = bj.value("dropped", 0ull);
+                d.backendError = bj.value("error", std::string());
+                if (bj.contains("caps") && bj.at("caps").is_object()) {
+                    const nlohmann::json& cj = bj.at("caps");
+                    d.canBlock = cj.value("canBlock", false);
+                    d.canHoldSyn = cj.value("canHoldSyn", false);
+                    d.promptMode = cj.value("promptMode", 0);
+                    d.hasPidAtDecision = cj.value("hasPidAtDecision", false);
+                    d.hasRemoteHostname = cj.value("hasRemoteHostname", false);
+                    d.canPauseFlow = cj.value("canPauseFlow", false);
+                    d.canObserveOnly = cj.value("canObserveOnly", false);
+                    d.needsElevation = cj.value("needsElevation", false);
+                }
+            }
+            {
+                const nlohmann::json tj = subObj("traffic");
+                d.trafficSource = tj.value("sourceName", std::string());
+                d.trafficRunning = tj.value("running", false);
+                d.trafficError = tj.value("error", std::string());
+                d.trafficDropped = tj.value("dropped", 0ull);
+                d.trafficRx = tj.value("rx", 0ull);
+                d.trafficTx = tj.value("tx", 0ull);
+                d.trafficDenied = tj.value("denied", 0ull);
+            }
+            {
+                const nlohmann::json rj = subObj("rules");
+                d.rulesTotal = rj.value("total", 0ull);
+                d.rulesEnabled = rj.value("enabled", 0ull);
+                d.rulesAllow = rj.value("allow", 0ull);
+                d.rulesDeny = rj.value("deny", 0ull);
+                d.rulesAsk = rj.value("ask", 0ull);
+                d.rulesConflicts = rj.value("conflicts", 0ull);
+                d.groups = rj.value("groups", 0ull);
+                d.groupsEnabled = rj.value("groupsEnabled", 0ull);
+            }
+            {
+                const nlohmann::json lj = subObj("limits");
+                d.limitApp = lj.value("app", 0ull);
+                d.limitIp = lj.value("ip", 0ull);
+                d.limitPort = lj.value("port", 0ull);
+                d.limitHits = lj.value("hits", 0ull);
+            }
+            {
+                const nlohmann::json hj = subObj("history");
+                d.histReady = hj.value("ready", false);
+                d.histPath = hj.value("path", std::string());
+                d.histBytes = hj.value("bytes", 0ull);
+                d.histDays = hj.value("days", 0ull);
+                d.histMinuteRows = hj.value("minuteRows", 0ull);
+                d.histHourRows = hj.value("hourRows", 0ull);
+                d.histAppRows = hj.value("appRows", 0ull);
+                d.histTargetRows = hj.value("targetRows", 0ull);
+                d.histPortRows = hj.value("portRows", 0ull);
+                d.histAutoCompress = hj.value("autoCompress", false);
+            }
+            {
+                const nlohmann::json pj = subObj("paths");
+                d.pathRoot = pj.value("root", std::string());
+                d.pathConfig = pj.value("config", std::string());
+                d.pathRules = pj.value("rules", std::string());
+            }
+            {
+                const nlohmann::json aj = subObj("audit");
+                d.auditPath = aj.value("path", std::string());
+                d.auditBytes = aj.value("bytes", 0ull);
+            }
+            if (j.contains("selfTest") && j.at("selfTest").is_array()) {
+                for (const auto& c : j.at("selfTest")) {
+                    if (!c.is_object()) continue;
+                    DiagCheck ck;
+                    ck.id = c.value("id", std::string());
+                    ck.level = c.value("level", std::string("ok"));
+                    ck.title = c.value("title", std::string());
+                    ck.detail = c.value("detail", std::string());
+                    d.checks.push_back(std::move(ck));
+                }
+            }
+        }
+    } catch (...) {
+        d = DiagData();
+        d.ok = false;
+        d.msg = TR("诊断信息解析失败");
+    }
+    diag_ = std::move(d);
+}
+
 void App::DoAnswer(std::uint64_t token, int action, int kind, std::uint64_t ttl, bool narrow) {
     if (demo_ && token == 0) demoPrompt_ = false;
     if (remote_) {
@@ -1908,12 +2069,12 @@ void App::OnMouseUp(float x, float y) {
 }
 
 void App::OnWheel(float dy) {
-    if (onboardOpen_) return;
+    if (OnboardingActive()) return;
     in_.wheel += dy;
 }
 
 void App::OnText(const char* utf8) {
-    if (!utf8 || onboardOpen_) return;  // 引导弹窗没有输入框，屏蔽文字输入
+    if (!utf8 || OnboardingActive()) return;  // 引导弹窗没有输入框，屏蔽文字输入
     std::string* s = FocusedText();
     if (!s) return;
     if (focusId_ == ui::kIdLimitRx || focusId_ == ui::kIdLimitTx) {
@@ -1931,7 +2092,7 @@ void App::OnText(const char* utf8) {
 void App::OnKey(int sdlKey, bool ctrl, bool shift) {
     // 首次使用引导：拦截全部按键（含 Ctrl+K / Tab / 方向键切页 / 数字键 / Esc 返回），
     // 只保留引导自身的快捷键：Esc 跳过，Enter/→ 下一步（末步完成），← 上一步。
-    if (onboardOpen_) {
+    if (OnboardingActive()) {
         (void)ctrl;
         (void)shift;
         if (sdlKey == SDLK_ESCAPE) {
@@ -2001,20 +2162,20 @@ void App::OnKey(int sdlKey, bool ctrl, bool shift) {
             return;
         }
         if (limitOpen_ || modeOpen_ || ctxOpen_) return;
-        // 键盘导航：Tab / ←→ 切页，数字键 1-8 直达，Home/End/PageUp/PageDown 滚动当前列表。
+        // 键盘导航：Tab / ←→ 切页，数字键 1-9 直达，Home/End/PageUp/PageDown 滚动当前列表。
         if (sdlKey == SDLK_TAB) {
-            SwitchPage(shift ? (page_ + 7) % 8 : (page_ + 1) % 8);
+            SwitchPage(shift ? (page_ + 8) % 9 : (page_ + 1) % 9);
             return;
         }
         if (sdlKey == SDLK_RIGHT) {
-            SwitchPage((page_ + 1) % 8);
+            SwitchPage((page_ + 1) % 9);
             return;
         }
         if (sdlKey == SDLK_LEFT) {
-            SwitchPage((page_ + 7) % 8);
+            SwitchPage((page_ + 8) % 9);
             return;
         }
-        if (sdlKey >= SDLK_1 && sdlKey <= SDLK_8) {
+        if (sdlKey >= SDLK_1 && sdlKey <= SDLK_9) {
             SwitchPage(sdlKey - SDLK_1);
             return;
         }
@@ -2026,6 +2187,7 @@ void App::OnKey(int sdlKey, bool ctrl, bool shift) {
         else if (page_ == 5) sc = &connsScroll_;
         else if (page_ == 6) sc = &rulesScroll_;
         else if (page_ == 7) sc = &setScroll_;
+        else if (page_ == 8) sc = &diagScroll_;
         if (sc) {
             if (sdlKey == SDLK_HOME) *sc = 0.0f;
             else if (sdlKey == SDLK_END) *sc = 1000000.0f;
@@ -2381,6 +2543,15 @@ void App::DrawIcon(Painter& p, int which, float cx, float cy, Color c) {
         p.Line(cx - 0.8f, cy + 2.0f, cx + 3.4f, cy - 2.6f, 1.5f, kSidebar);
         break;
     }
+    case 8:
+        // 诊断：心率/脉搏折线（盾牌感圆环 + 心跳）
+        p.Ring(cx, cy, 7.2f, 1.4f, c);
+        p.Line(cx - 4.6f, cy, cx - 2.2f, cy, 1.4f, c);
+        p.Line(cx - 2.2f, cy, cx - 0.8f, cy - 3.2f, 1.4f, c);
+        p.Line(cx - 0.8f, cy - 3.2f, cx + 1.0f, cy + 3.0f, 1.4f, c);
+        p.Line(cx + 1.0f, cy + 3.0f, cx + 2.4f, cy, 1.4f, c);
+        p.Line(cx + 2.4f, cy, cx + 4.6f, cy, 1.4f, c);
+        break;
     default:
         for (int i = 0; i < 3; ++i) {
             const float y = cy - 5.0f + i * 5.0f;
@@ -2418,8 +2589,8 @@ void App::RenderSidebar(Painter& p, float w, float h) {
     p.DrawText(Font::Medium, "SimpleSnitch", 60.0f, 22.0f, kText);
     p.DrawText(Font::Small, p.Fit(Font::Small, TR("流量与连接监视器"), ui::kSidebarW - 68.0f), 60.0f, 42.0f, kFaint);
 
-    static const char* const kNav[8] = { "概览", "统计", "应用", "IP", "端口", "连接", "规则", "设置" };
-    for (int i = 0; i < 8; ++i) {
+    static const char* const kNav[9] = { "概览", "统计", "应用", "IP", "端口", "连接", "规则", "设置", "诊断" };
+    for (int i = 0; i < 9; ++i) {
         const float y = 90.0f + i * 44.0f;
         const float x = 12.0f, ww = ui::kSidebarW - 24.0f, hh = 38.0f;
         // 先处理点击再取 active：点击当帧就切页并立即高亮，不等下一次重绘。
@@ -2432,6 +2603,7 @@ void App::RenderSidebar(Painter& p, float w, float h) {
                 modeOpen_ = false;
                 ctxOpen_ = false;
                 pageEnterTick_ = now_;
+                if (i == 8) diagTick_ = 0;  // 进入诊断页立即刷新
             }
         }
         const bool hit = Hover(x, y, ww, hh);
@@ -2468,8 +2640,8 @@ void App::RenderSidebar(Painter& p, float w, float h) {
 
 void App::RenderHeader(Painter& p, float x, float w, float h) {
     (void)h;
-    static const char* const kTitle[8] = { "概览", "统计", "应用", "IP", "端口", "连接", "规则", "设置" };
-    static const char* const kSub[8] = {
+    static const char* const kTitle[9] = { "概览", "统计", "应用", "IP", "端口", "连接", "规则", "设置", "诊断" };
+    static const char* const kSub[9] = {
         "实时流量、速率与连接概况",
         "协议、端口与流量构成分析",
         "按应用统计的收发流量、端口与连接",
@@ -2478,9 +2650,11 @@ void App::RenderHeader(Painter& p, float x, float w, float h) {
         "系统当前活动 TCP 连接",
         "放行与拦截规则",
         "后台服务、流量解析、启动项与规则导入导出",
+        "运行自检、后端/采集/历史库状态与数据路径",
     };
-    p.DrawText(Font::Title, TR(kTitle[page_]), x, 20.0f, kText);
-    p.DrawText(Font::Small, TR(kSub[page_]), x, 50.0f, kFaint);
+    const int tipPage = (page_ >= 0 && page_ <= 8) ? page_ : 7;
+    p.DrawText(Font::Title, TR(kTitle[tipPage]), x, 20.0f, kText);
+    p.DrawText(Font::Small, TR(kSub[tipPage]), x, 50.0f, kFaint);
 
     const float right = w - 24.0f;
     const float bw = 52.0f, bh = 32.0f, by = 24.0f;
@@ -2582,8 +2756,9 @@ void App::Render(Painter* p, float w, float h) {
 
     // 引导弹窗打开时：底层页面与其它弹窗只绘制、不接收输入（点击/悬停/滚轮），
     // 绘制引导弹窗前再恢复真实输入，确保遮罩与空白处点击不会误触下层控件。
+    const bool obActive = OnboardingActive();
     const UiInput frameIn = in_;
-    if (onboardOpen_) {
+    if (obActive) {
         in_.pressed = false;
         in_.released = false;
         in_.mouseDown = false;
@@ -2652,24 +2827,26 @@ void App::Render(Painter* p, float w, float h) {
         break;
     case 5: RenderConnections(*p, x0, contentY_, cw, ch); break;
     case 6: RenderRules(*p, x0, contentY_, cw, ch); break;
+    case 7: RenderSettings(*p, x0, contentY_, cw, ch); break;
+    case 8: RenderDiagnostics(*p, x0, contentY_, cw, ch); break;
     default: RenderSettings(*p, x0, contentY_, cw, ch); break;
     }
 
-    if (onboardOpen_) tipKind_ = 0;  // 引导打开时不显示被遮住的悬浮明细
+    if (obActive) tipKind_ = 0;  // 引导打开时不显示被遮住的悬浮明细
     RenderHoverTip(*p);
     if (modeOpen_) RenderModePopup(*p, modeBtnX_, modeBtnY_ + modeBtnH_ + 6.0f, modeBtnW_);
     RenderLimitModal(*p, w, h);
     RenderContextMenu(*p, w, h);
     RenderPromptModal(*p, w, h);
     RenderPalette(*p, w, h);
-    RenderToast(*p, w, h);
-    if (onboardOpen_) {
+    if (obActive) {
         in_ = frameIn;  // 恢复真实输入供引导弹窗交互（pressId_ 保留，抬起帧才能判定点击）
         hoverId_ = 0;
         hand_ = false;
     }
-    // 引导弹窗位于最上层，盖住 toast 与其它弹窗。
-    RenderOnboarding(*p, w, h);
+    // 引导弹窗位于最上层；Toast 最后绘制，保证 UAC 取消/设置反馈在引导上方可见。
+    if (obActive) RenderOnboarding(*p, w, h);
+    RenderToast(*p, w, h);
     if (in_.released) pressId_ = 0;
     in_.pressed = false;
     in_.released = false;

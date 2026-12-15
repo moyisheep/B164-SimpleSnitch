@@ -471,6 +471,11 @@ const char* ActionEn(FilterAction a) {
 }  // namespace
 
 std::vector<RuleConflict> DetectRuleConflicts(const std::vector<Rule>& rules) {
+    std::size_t enabledCount = 0;
+    for (const Rule& r : rules)
+        if (r.enabled) ++enabledCount;
+    if (enabledCount > kRuleConflictScanLimit) return {};  // 规则过多时跳过 O(n²) 扫描
+
     struct Hit {
         std::uint64_t keyLo = 0;
         std::uint64_t keyHi = 0;

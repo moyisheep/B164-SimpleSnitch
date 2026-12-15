@@ -7,6 +7,8 @@
 #include <cstring>
 #include <ctime>
 #include <string>
+#include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 #include "app.h"
@@ -248,6 +250,16 @@ void OpenFolderInExplorer(const std::string& path) {
     std::wstring w(static_cast<std::size_t>(n), L'\0');
     MultiByteToWideChar(CP_UTF8, 0, path.c_str(), static_cast<int>(path.size()), w.data(), n);
     ShellExecuteW(nullptr, L"open", w.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+}
+
+bool DirExistsUtf8(const std::string& path) {
+    if (path.empty()) return false;
+    const int n = MultiByteToWideChar(CP_UTF8, 0, path.c_str(), static_cast<int>(path.size()), nullptr, 0);
+    if (n <= 0) return false;
+    std::wstring w(static_cast<std::size_t>(n), L'\0');
+    MultiByteToWideChar(CP_UTF8, 0, path.c_str(), static_cast<int>(path.size()), w.data(), n);
+    const DWORD a = GetFileAttributesW(w.c_str());
+    return a != INVALID_FILE_ATTRIBUTES && (a & FILE_ATTRIBUTE_DIRECTORY) != 0;
 }
 
 }  // namespace
@@ -2954,8 +2966,54 @@ void App::RenderRules(Painter& p, float x, float y, float w, float h) {
     p.DrawText(Font::Small,
                p.Fit(Font::Small, TR("绿点：拒绝规则已直接下发拦截（进程路径 / 精确 IP / 单端口）；未命中规则的流量按上方默认动作处理，命中规则的按规则执行。"), w),
                x, y + 37.0f, kFaint);
-    const float ty = y + 62.0f;
-    const float th = h - 62.0f;
+    // 冲突/重复检测：每次绘制按当前规则即时计算，编辑后下一帧自动刷新。
+    // 规则过多（> kRuleConflictScanLimit）时跳过，避免 O(n²) 扫描拖慢界面。
+    const bool conflictScanSkipped =
+        uiRules_.Rules().size() > kRuleConflictScanLimit;
+    const std::vector<RuleConflict> conflicts =
+        conflictScanSkipped ? std::vector<RuleConflict>() : DetectRuleConflicts(uiRules_.Rules());
+    std::unordered_map<std::uint64_t, std::string> ruleNames;
+    std::unordered_set<std::uint64_t> conflictIds;
+    if (!conflicts.empty()) {
+        for (const Rule& r : uiRules_.Rules()) ruleNames[r.id] = r.name;
+        for (const RuleConflict& c : conflicts) {
+            conflictIds.insert(c.ruleA);
+            conflictIds.insert(c.ruleB);
+        }
+    }
+    float ty = y + 62.0f;
+    if (!conflicts.empty()) {
+        const int totalC = static_cast<int>(conflicts.size());
+        const int shown = std::min(3, totalC);
+        const int more = totalC > shown ? 1 : 0;
+        const int lines = shown + more;
+        const float bh = 34.0f + static_cast<float>(lines) * 18.0f;
+        p.FillRoundRect(x, ty, w, bh, 10.0f, WithA(kWarn, 22));
+        p.StrokeRoundRect(x, ty, w, bh, 10.0f, 1.0f, WithA(kWarn, 90));
+        p.FillCircle(x + 16.0f, ty + 17.0f, 3.2f, kWarn);
+        const std::string head = TR("发现 ") + std::to_string(totalC) +
+                                 TR(" 处规则冲突/重复：同范围不同动作按规则优先级（更具体者优先）执行");
+        p.DrawText(Font::Small, p.Fit(Font::Small, head, w - 40.0f), x + 28.0f, ty + 9.0f, kWarn);
+        auto nameOf = [&ruleNames](std::uint64_t id) -> std::string {
+            const auto it = ruleNames.find(id);
+            if (it == ruleNames.end() || it->second.empty()) return TR("(未命名)");
+            return it->second;
+        };
+        for (int i = 0; i < shown; ++i) {
+            const RuleConflict& c = conflicts[static_cast<std::size_t>(i)];
+            const std::string ln = nameOf(c.ruleA) + " ↔ " + nameOf(c.ruleB) + "：" + TR(c.reason.c_str());
+            p.DrawText(Font::Small, p.Fit(Font::Small, ln, w - 58.0f), x + 32.0f, ty + 29.0f + i * 18.0f,
+                       kText);
+        }
+        if (more) {
+            const std::string ln =
+                TR("…另有 ") + std::to_string(totalC - shown) + TR(" 处，见下方标有 ! 的行");
+            p.DrawText(Font::Small, p.Fit(Font::Small, ln, w - 58.0f), x + 32.0f,
+                       ty + 29.0f + shown * 18.0f, kDim);
+        }
+        ty += bh + 8.0f;
+    }
+    const float th = h - (ty - y);
     Card(p, x, ty, w, th);
     const float padX = 18.0f;
     const float colEn = 56.0f, colAct = 76.0f, colProto = 58.0f, colHit = 96.0f, colOps = 108.0f;
@@ -3005,7 +3063,13 @@ void App::RenderRules(Painter& p, float x, float y, float w, float h) {
         Rule& r = rules[static_cast<std::size_t>(i)];
         const float ry = ry0 + static_cast<float>(i) * rowH - rulesScroll_;
         const bool hit = Hover(x + 6.0f, ry, w - 20.0f, rowH - 2.0f);
-        if (hit) p.FillRoundRect(x + 6.0f, ry, w - 20.0f, rowH - 2.0f, 9.0f, kCardHover);
+        const bool conflictRow = conflictIds.find(r.id) != conflictIds.end();
+        if (hit) {
+            p.FillRoundRect(x + 6.0f, ry, w - 20.0f, rowH - 2.0f, 9.0f,
+                            conflictRow ? Mix(kCardHover, kWarn, 0.12f) : kCardHover);
+        } else if (conflictRow) {
+            p.FillRoundRect(x + 6.0f, ry, w - 20.0f, rowH - 2.0f, 9.0f, WithA(kWarn, 18));
+        }
         const float nty = ry + (rowH - p.TextHeight(Font::Body)) * 0.5f - 1.0f;
         // 启用
         bool en = r.enabled;
@@ -3027,11 +3091,20 @@ void App::RenderRules(Painter& p, float x, float y, float w, float h) {
         p.FillRoundRect(colX[1], ry + 9.0f, chipW, 24.0f, 12.0f, WithA(ac, chit ? 64 : 38));
         p.DrawTextCenter(Font::Small, TR(kAct[act % 3]), colX[1] + chipW * 0.5f,
                          ry + 9.0f + (24.0f - p.TextHeight(Font::Small)) * 0.5f, ac);
-        // 名称（左侧圆点表示该规则是否已在黑名单模式下直接下发拦截）
+        // 名称（左侧圆点表示该规则是否已在黑名单模式下直接下发拦截；冲突规则追加黄色 ! 徽标）
         const bool direct = RuleDirectFilter(r);
         p.FillCircle(colX[2] + 4.0f, ry + rowH * 0.5f - 1.0f, 3.0f, direct ? kAllow : kFaint);
-        p.DrawText(Font::Body, p.Fit(Font::Body, r.name.empty() ? TR("(未命名)") : r.name, colName - 26.0f),
-                   colX[2] + 12.0f, nty, kText);
+        float nameX = colX[2] + 12.0f;
+        float nameMaxW = colName - 26.0f;
+        if (conflictRow) {
+            p.FillCircle(colX[2] + 14.5f, ry + rowH * 0.5f - 1.0f, 6.0f, WithA(kWarn, 55));
+            p.DrawTextCenter(Font::Small, "!", colX[2] + 14.5f,
+                             ry + rowH * 0.5f - 1.0f - p.TextHeight(Font::Small) * 0.5f, kWarn);
+            nameX = colX[2] + 24.0f;
+            nameMaxW = colName - 38.0f;
+        }
+        p.DrawText(Font::Body, p.Fit(Font::Body, r.name.empty() ? TR("(未命名)") : r.name, nameMaxW), nameX, nty,
+                   conflictRow ? kWarn : kText);
         // 目标
         const std::string target = !r.spec.netValue.empty()
             ? std::string(ToString(r.spec.netKind)) + ":" + r.spec.netValue
@@ -3553,6 +3626,238 @@ void App::RenderSettings(Painter& p, float x, float y, float wOut, float h) {
 
     p.PopClip();
     Scrollbar(p, x + wOut - 9.0f, y, h, total, h, setScroll_);
+}
+
+// ================= 诊断 =================
+
+void App::RenderDiagnostics(Painter& p, float x, float y, float wOut, float h) {
+    const float gap = 14.0f;
+    const float pad = 20.0f;
+    // 右侧预留 16px 滚动条留白，滚动条不压住卡片边框。
+    const float w = wOut - 16.0f;
+    const float innerW = w - pad * 2.0f;
+    const bool loaded = diagLoaded_;
+    const bool hasInfo = loaded && diag_.ok;
+    const int checkCount = hasInfo ? static_cast<int>(diag_.checks.size()) : 0;
+
+    const float hTool = 110.0f;
+    const float hChecks =
+        hasInfo ? (48.0f + static_cast<float>(std::max(1, checkCount)) * 48.0f + 12.0f) : 104.0f;
+    const float hBackend = 148.0f + (diag_.backendError.empty() ? 0.0f : 20.0f);
+    const float hTraffic = 110.0f + (diag_.trafficError.empty() ? 0.0f : 20.0f);
+    const float hRules = 138.0f;
+    const float hHistory = 138.0f;
+    const float hPaths = 138.0f;
+    float total = hTool + gap + hChecks;
+    if (hasInfo) {
+        total += (hBackend + gap) + (hTraffic + gap) + (hRules + gap) + (hHistory + gap) + hPaths;
+    }
+
+    if (Hover(x, y, wOut, h)) diagScroll_ -= in_.wheel * 52.0f;
+    const float maxScroll = std::max(0.0f, total - h);
+    if (diagScroll_ < 0.0f) diagScroll_ = 0.0f;
+    if (diagScroll_ > maxScroll) diagScroll_ = maxScroll;
+    float cy = y - diagScroll_;
+
+    p.PushClip(x, y, wOut, h);
+
+    auto line = [&](float ly, const std::string& s, Color c) {
+        p.DrawText(Font::Small, p.Fit(Font::Small, s, innerW), x + pad, ly, c);
+    };
+    auto yn = [](bool b) -> std::string { return b ? TR("是") : TR("否"); };
+
+    // 1. 工具栏：标题、版本与操作按钮
+    Card(p, x, cy, w, hTool);
+    p.DrawText(Font::Medium, TR("诊断与自检"), x + pad, cy + 14.0f, kText);
+    std::string sub;
+    if (hasInfo) {
+        sub = TR("界面/服务版本 v") + (diag_.version.empty() ? std::string(kAppVersion) : diag_.version) +
+              TR(" · 快照协议 v") + std::to_string(diag_.snapshotVersion) +
+              (remote_ ? TR(" · 远程服务模式") : TR(" · 本机模式"));
+        if (diag_.demo) sub += TR(" · 演示模式");
+        if (diag_.elevated) sub += TR(" · 管理员权限");
+    } else {
+        sub = TR("运行自检、后端/采集/历史库状态与数据路径");
+    }
+    p.DrawText(Font::Small, p.Fit(Font::Small, sub, innerW), x + pad, cy + 40.0f, kFaint);
+    {
+        float bx = x + pad;
+        auto tbBtn = [&](int id, const std::string& label, Color bg, Color fg, bool ghost) -> bool {
+            const float bw = std::max(88.0f, p.TextWidth(Font::Medium, label) + 28.0f);
+            if (bx + bw > x + w - pad) return false;  // 极窄宽度保护：放不下的按钮不绘制
+            const bool clicked = Button(p, id, bx, cy + 66.0f, bw, 32.0f, label, bg, fg, ghost);
+            bx += bw + 8.0f;
+            return clicked;
+        };
+        if (tbBtn(4700, TR("重新自检"), kAccent, kOnAccent, false)) {
+            RequestDiagnostics();
+            Toast(TR("正在重新自检…"));
+        }
+        if (tbBtn(4701, TR("复制诊断信息"), kSurface2, kText, false)) {
+            if (diagRaw_.empty()) Toast(TR("暂无诊断信息可复制"));
+            else if (SDL_SetClipboardText(diagRaw_.c_str())) Toast(TR("诊断信息已复制到剪贴板"));
+            else Toast(TR("复制失败：无法写入剪贴板"));
+        }
+        if (tbBtn(4702, TR("打开数据目录"), kSurface2, kText, false)) {
+            const std::string root = !diag_.pathRoot.empty() ? diag_.pathRoot : uiPaths_.root;
+            if (root.empty()) Toast(TR("数据目录为空"));
+            else OpenFolderInExplorer(root);
+        }
+        if (tbBtn(4703, TR("崩溃转储目录"), kSurface2, kText, false)) {
+            const std::string root = !diag_.pathRoot.empty() ? diag_.pathRoot : uiPaths_.root;
+            const std::string crash = root.empty() ? std::string() : root + "\\crash";
+            if (crash.empty()) Toast(TR("数据目录为空"));
+            else if (DirExistsUtf8(crash)) OpenFolderInExplorer(crash);
+            else {
+                OpenFolderInExplorer(root);
+                Toast(TR("崩溃转储目录尚未创建，已打开数据目录"));
+            }
+        }
+    }
+    cy += hTool + gap;
+
+    // 2. 自检结果
+    Card(p, x, cy, w, hChecks);
+    p.DrawText(Font::Medium, TR("自检结果"), x + pad, cy + 14.0f, kText);
+    if (!hasInfo) {
+        const std::string msg = loaded ? (diag_.msg.empty() ? TR("诊断信息获取失败") : TR(diag_.msg.c_str()))
+                                       : TR("正在收集诊断信息…");
+        p.FillCircle(x + pad + 6.0f, cy + 56.0f, 3.6f, loaded ? kDeny : kDim);
+        p.DrawText(Font::Small, p.Fit(Font::Small, msg, innerW - 24.0f), x + pad + 20.0f, cy + 48.0f,
+                   loaded ? kDeny : kDim);
+    } else {
+        float ry = cy + 44.0f;
+        if (diag_.checks.empty()) {
+            p.DrawText(Font::Small, TR("正在收集诊断信息…"), x + pad, ry + 12.0f, kDim);
+        }
+        for (const DiagCheck& ck : diag_.checks) {
+            const Color lc = ck.level == "ok" ? kAllow : (ck.level == "warn" ? kWarn : kDeny);
+            p.FillCircle(x + pad + 6.0f, ry + 13.0f, 3.6f, lc);
+            p.DrawText(Font::Medium, p.Fit(Font::Medium, TR(ck.title.c_str()), innerW - 110.0f),
+                       x + pad + 20.0f, ry + 2.0f, kText);
+            const std::string lv =
+                ck.level == "ok" ? TR("正常") : (ck.level == "warn" ? TR("警告") : TR("异常"));
+            p.DrawTextRight(Font::Small, lv, x + w - pad, ry + 5.0f, lc);
+            p.DrawText(Font::Small, p.Fit(Font::Small, TR(ck.detail.c_str()), innerW - 26.0f),
+                       x + pad + 20.0f, ry + 23.0f, kDim);
+            ry += 48.0f;
+        }
+    }
+    cy += hChecks + gap;
+
+    if (hasInfo) {
+        // 3. 拦截后端
+        Card(p, x, cy, w, hBackend);
+        const Color bcol = diag_.backendRunning ? kAllow : (diag_.backendState == 1 ? kWarn : kDeny);
+        p.FillCircle(x + pad + 6.0f, cy + 22.0f, 3.6f, bcol);
+        p.DrawText(Font::Medium, TR("拦截后端"), x + pad + 20.0f, cy + 14.0f, kText);
+        line(cy + 44.0f,
+             TR("后端：") + (diag_.backendName.empty() ? std::string("-") : diag_.backendName) + " · " +
+                 (diag_.backendStateText.empty() ? TR("状态未知") : TR(diag_.backendStateText.c_str())) +
+                 (diag_.backendRunning ? TR("（运行中）") : TR("（未运行）")),
+             diag_.backendRunning ? kDim : kWarn);
+        line(cy + 64.0f,
+             TR("统计：收包 ") + FmtNum(diag_.backendPkts) + TR(" · 流 ") + FmtNum(diag_.backendFlows) +
+                 TR(" · 扣留 ") + FmtNum(diag_.backendHeld) + TR(" · 丢弃 ") + FmtNum(diag_.backendDropped),
+             kDim);
+        line(cy + 84.0f,
+             TR("能力：可阻断 ") + yn(diag_.canBlock) + TR(" · 扣包 SYN ") + yn(diag_.canHoldSyn) +
+                 TR(" · 决定时取 PID ") + yn(diag_.hasPidAtDecision) + TR(" · 可获取远端主机名 ") +
+                 yn(diag_.hasRemoteHostname),
+             kDim);
+        line(cy + 104.0f,
+             TR("可暂停流 ") + yn(diag_.canPauseFlow) + TR(" · 支持仅观察 ") + yn(diag_.canObserveOnly) +
+                 TR(" · 需要管理员提权 ") + yn(diag_.needsElevation),
+             kDim);
+        if (!diag_.backendError.empty()) {
+            line(cy + 124.0f, TR("错误：") + TR(diag_.backendError.c_str()), kDeny);
+        }
+        cy += hBackend + gap;
+
+        // 4. 流量采集
+        Card(p, x, cy, w, hTraffic);
+        const Color tcol = diag_.trafficRunning ? kAllow : (diag_.trafficError.empty() ? kWarn : kDeny);
+        p.FillCircle(x + pad + 6.0f, cy + 22.0f, 3.6f, tcol);
+        p.DrawText(Font::Medium, TR("流量采集"), x + pad + 20.0f, cy + 14.0f, kText);
+        line(cy + 44.0f,
+             TR("采集源：") + (diag_.trafficSource.empty() ? std::string("-") : diag_.trafficSource) + " · " +
+                 (diag_.trafficRunning ? TR("运行中") : TR("未运行")),
+             diag_.trafficRunning ? kDim : kWarn);
+        line(cy + 64.0f,
+             TR("接收 ") + FmtBytes(diag_.trafficRx) + TR(" · 发送 ") + FmtBytes(diag_.trafficTx) +
+                 TR(" · 拒绝连接 ") + FmtNum(diag_.trafficDenied) + TR(" · 丢弃 ") +
+                 FmtNum(diag_.trafficDropped),
+             kDim);
+        if (!diag_.trafficError.empty()) {
+            line(cy + 84.0f, TR("错误：") + TR(diag_.trafficError.c_str()), kDeny);
+        }
+        cy += hTraffic + gap;
+
+        // 5. 规则与限速
+        Card(p, x, cy, w, hRules);
+        p.DrawText(Font::Medium, TR("规则与限速"), x + pad, cy + 14.0f, kText);
+        {
+            const std::string lab = TR("查看规则");
+            const float bw = std::max(84.0f, p.TextWidth(Font::Medium, lab) + 24.0f);
+            if (Button(p, 4704, x + w - pad - bw, cy + 8.0f, bw, 28.0f, lab, kSurface2, kText)) SwitchPage(6);
+        }
+        line(cy + 44.0f,
+             TR("规则共 ") + FmtNum(diag_.rulesTotal) + TR(" 条，已启用 ") + FmtNum(diag_.rulesEnabled) +
+                 TR(" 条（放行 ") + FmtNum(diag_.rulesAllow) + TR(" / 拒绝 ") + FmtNum(diag_.rulesDeny) +
+                 TR(" / 询问 ") + FmtNum(diag_.rulesAsk) + "）",
+             kDim);
+        line(cy + 64.0f,
+             TR("规则组：共 ") + FmtNum(diag_.groups) + TR(" 个，已启用 ") + FmtNum(diag_.groupsEnabled) +
+                 TR(" 组"),
+             kDim);
+        if (diag_.rulesConflicts == 0) {
+            line(cy + 84.0f, TR("未发现规则冲突或重复"), kAllow);
+        } else {
+            line(cy + 84.0f,
+                 TR("发现 ") + FmtNum(diag_.rulesConflicts) + TR(" 处规则冲突/重复，建议前往规则页检查"),
+                 kWarn);
+        }
+        line(cy + 104.0f,
+             TR("限速规则：应用 ") + FmtNum(diag_.limitApp) + TR(" · IP ") + FmtNum(diag_.limitIp) +
+                 TR(" · 端口 ") + FmtNum(diag_.limitPort) + TR(" · 累计命中 ") + FmtNum(diag_.limitHits),
+             kDim);
+        cy += hRules + gap;
+
+        // 6. 历史数据库
+        Card(p, x, cy, w, hHistory);
+        p.FillCircle(x + pad + 6.0f, cy + 22.0f, 3.6f, diag_.histReady ? kAllow : kDeny);
+        p.DrawText(Font::Medium, TR("历史数据库"), x + pad + 20.0f, cy + 14.0f, kText);
+        line(cy + 44.0f,
+             TR("状态：") + (diag_.histReady ? TR("已就绪") : TR("未就绪")) + TR(" · 文件大小 ") +
+                 FmtBytes(diag_.histBytes) + TR(" · 已保存 ") + FmtNum(diag_.histDays) + TR(" 天记录"),
+             diag_.histReady ? kDim : kDeny);
+        line(cy + 64.0f,
+             TR("行数：分钟 ") + FmtNum(diag_.histMinuteRows) + TR(" · 小时 ") + FmtNum(diag_.histHourRows) +
+                 TR(" · 应用 ") + FmtNum(diag_.histAppRows) + TR(" · 目标 ") + FmtNum(diag_.histTargetRows) +
+                 TR(" · 端口 ") + FmtNum(diag_.histPortRows),
+             kDim);
+        line(cy + 84.0f, TR("自动压缩：") + (diag_.histAutoCompress ? TR("已开启") : TR("已关闭")), kDim);
+        line(cy + 104.0f, TR("文件：") + (diag_.histPath.empty() ? std::string("-") : diag_.histPath), kDim);
+        cy += hHistory + gap;
+
+        // 7. 数据与审计路径
+        Card(p, x, cy, w, hPaths);
+        p.DrawText(Font::Medium, TR("数据与审计路径"), x + pad, cy + 14.0f, kText);
+        line(cy + 44.0f,
+             TR("数据目录：") + (diag_.pathRoot.empty() ? std::string("-") : diag_.pathRoot), kDim);
+        line(cy + 64.0f,
+             TR("配置文件：") + (diag_.pathConfig.empty() ? std::string("-") : diag_.pathConfig), kDim);
+        line(cy + 84.0f,
+             TR("规则文件：") + (diag_.pathRules.empty() ? std::string("-") : diag_.pathRules), kDim);
+        line(cy + 104.0f,
+             TR("审计日志：") + (diag_.auditPath.empty() ? std::string("-") : diag_.auditPath) + "（" +
+                 FmtBytes(diag_.auditBytes) + "）",
+             kDim);
+        cy += hPaths + gap;
+    }
+
+    p.PopClip();
+    Scrollbar(p, x + wOut - 9.0f, y, h, total, h, diagScroll_);
 }
 
 }  // namespace ssn

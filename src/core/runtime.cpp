@@ -822,7 +822,7 @@ bool Runtime::ExportHistoryCsv(const std::string& dir, std::string* msg, int per
     const std::int64_t nowSec = static_cast<std::int64_t>(std::time(nullptr));
     const std::int64_t today = HistoryDb::LocalDayKey(nowSec);
     std::int64_t fromDay = 0, toDay = 0;
-        auto parseYmd = [](const std::string& t, std::int64_t* outKey) -> bool {
+    auto parseYmd = [](const std::string& t, std::int64_t* outKey) -> bool {
         int y = 0, m = 0, d = 0, consumed = 0;
         if (std::sscanf(t.c_str(), "%d-%d-%d%n", &y, &m, &d, &consumed) != 3) return false;
         while (consumed < static_cast<int>(t.size()) && (t[static_cast<std::size_t>(consumed)] == ' ' ||
@@ -952,13 +952,16 @@ std::string Runtime::DiagnosticsJson() const {
 
         const std::vector<Rule>& rules = set_.Rules();
         std::uint64_t ruleTotal = 0, ruleEnabled = 0, ruleAllow = 0, ruleDeny = 0, ruleAsk = 0;
+        std::vector<Rule> activeRules;  // 实际参与匹配的规则：自身启用且所属组启用
+        activeRules.reserve(rules.size());
         for (const Rule& r : rules) {
             ++ruleTotal;
-            if (!r.enabled) continue;
+            if (!r.enabled || !set_.GroupIsEnabled(r.groupId)) continue;
             ++ruleEnabled;
             if (r.filter == FilterAction::Allow) ++ruleAllow;
             else if (r.filter == FilterAction::Deny) ++ruleDeny;
             else ++ruleAsk;
+            activeRules.push_back(r);
         }
         const std::vector<Group>& groups = set_.Groups();
         std::uint64_t groupsEnabled = 0;
@@ -1008,6 +1011,12 @@ std::string Runtime::DiagnosticsJson() const {
         cj["canObserveOnly"] = bi.caps.canObserveOnly;
         cj["needsElevation"] = bi.caps.needsElevation;
         bj["caps"] = cj;
+        if (demo_) {
+            // 演示模式没有真实后端：状态与 selfTest 的“演示模式无需拦截后端”保持一致。
+            bj["state"] = static_cast<int>(BackendState::Ok);
+            bj["stateText"] = "demo";
+            bj["running"] = true;
+        }
         j["backend"] = bj;
 
         nlohmann::json tj;
@@ -1020,7 +1029,9 @@ std::string Runtime::DiagnosticsJson() const {
         tj["denied"] = traffic_.DeniedFlows();
         j["traffic"] = tj;
 
-        const int ruleConflicts = static_cast<int>(DetectRuleConflicts(rules).size());
+        const bool conflictScanSkipped = ruleEnabled > static_cast<std::uint64_t>(kRuleConflictScanLimit);
+        const int ruleConflicts =
+            conflictScanSkipped ? 0 : static_cast<int>(DetectRuleConflicts(activeRules).size());
         nlohmann::json rj;
         rj["total"] = ruleTotal;
         rj["enabled"] = ruleEnabled;
@@ -1028,6 +1039,7 @@ std::string Runtime::DiagnosticsJson() const {
         rj["deny"] = ruleDeny;
         rj["ask"] = ruleAsk;
         rj["conflicts"] = ruleConflicts;
+        rj["conflictScanSkipped"] = conflictScanSkipped;
         rj["groups"] = groups.size();
         rj["groupsEnabled"] = groupsEnabled;
         j["rules"] = rj;
@@ -1133,8 +1145,11 @@ std::string Runtime::DiagnosticsJson() const {
                                  std::to_string(ruleAsk) + "）";
         if (mode == AppMode::Alert && ruleAsk == 0) ruleDetail += "；Ask 模式无询问规则时默认询问";
         if (ruleDeny > 0) ruleDetail += "；启用拒绝规则 " + std::to_string(ruleDeny) + " 条";
-        if (ruleConflicts > 0) ruleDetail += "；发现 " + std::to_string(ruleConflicts) + " 处条件重叠/重复冲突";
-        addCheck("rules", ruleConflicts > 0 ? "warn" : "ok", "规则集", ruleDetail);
+        if (conflictScanSkipped)
+            ruleDetail += "；启用的规则超过 " + std::to_string(kRuleConflictScanLimit) + " 条，已跳过冲突扫描";
+        else if (ruleConflicts > 0)
+            ruleDetail += "；发现 " + std::to_string(ruleConflicts) + " 处条件重叠/重复冲突";
+        addCheck("rules", ruleConflicts > 0 || conflictScanSkipped ? "warn" : "ok", "规则集", ruleDetail);
 
         addCheck("limits", "ok", "限速规则",
                  "已配置 " + std::to_string(appLimitCount + ipLimitCount + portLimitCount) +
@@ -1504,7 +1519,8 @@ void Runtime::FillSnapshot(UiSnapshot* s, std::uint64_t now) {
         o.ports = a.ports;
         o.topPort = a.topPort;
         o.topPort2 = a.topPort2;
-        const auto lm = limMap.find(LowerKey(AppIdentityKey(a.name, a.path)));
+        // 限速配置键始终是真实 exe 路径（svchost 服务拆分行共用该路径，不按服务单独限速）。
+        const auto lm = limMap.find(LowerKey(a.path.empty() ? a.name : a.path));
         if (lm != limMap.end()) {
             o.limitRx = static_cast<std::uint16_t>(
                 lm->second->rxKBps > 65535u ? 65535u : lm->second->rxKBps);
@@ -2174,8 +2190,13 @@ std::string Runtime::AppDetailJson(const std::string& ident, Period period) {
     j["ports"] = ports;
     // 近 14 天历史（来自 SQLite）
     std::vector<HistoryDayPoint> hist;
-    if (!d.path.empty()) history_.QueryAppDays(d.path, 14, &hist);
-    if (hist.empty() && !d.name.empty()) history_.QueryAppDays(d.name, 14, &hist);
+    // 优先用 UI 传入的身份键：svchost 拆分行共用 exe 路径，若直接按 path 查会
+    // 命中同路径下的任意服务，导致历史曲线串到别的服务上。
+    if (!ident.empty()) history_.QueryAppDays(ident, 14, &hist);
+    if (hist.empty() && !d.path.empty() && d.path != ident)
+        history_.QueryAppDays(d.path, 14, &hist);
+    if (hist.empty() && !d.name.empty() && d.name != ident)
+        history_.QueryAppDays(d.name, 14, &hist);
     nlohmann::json hj = nlohmann::json::array();
     for (const HistoryDayPoint& p : hist) {
         nlohmann::json x;

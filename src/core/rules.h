@@ -54,6 +54,8 @@ struct RuleConflict {
     std::string reason;       // 简洁中文说明，界面直接展示
 };
 
+// 冲突检测是 O(n²)：启用规则超过该阈值时跳过扫描，避免导入大量订阅规则后 UI/诊断卡顿。
+constexpr std::size_t kRuleConflictScanLimit = 256;
 std::vector<RuleConflict> DetectRuleConflicts(const std::vector<Rule>& rules);
 
 struct CompiledRule {

@@ -54,7 +54,9 @@ public:
     bool HandCursor() const { return hand_; }
     int ScalePref() const { return scalePref_; }
     bool TakeScaleChanged() { const bool r = scaleChanged_; scaleChanged_ = false; return r; }
-    bool OnboardingOpen() const { return onboardOpen_; }  // 主循环快捷键（F8/F9/F10）据此屏蔽
+    bool OnboardingOpen() const { return OnboardingActive(); }  // 主循环快捷键（F8/F9/F10）据此屏蔽
+    // 有待处理询问弹窗时暂缓引导显示与输入拦截，避免询问被引导盖住而超时。
+    bool OnboardingActive() const { return onboardOpen_ && model_.prompts.empty(); }
 
 private:
     struct AppRow {
@@ -217,6 +219,43 @@ private:
         std::string key;
         std::uint32_t rx = 0, tx = 0, hits = 0;
     };
+    // 诊断页数据（来源：本地 Runtime::DiagnosticsJson 或服务端 diagnose 回包）
+    struct DiagCheck {
+        std::string id, level, title, detail;
+    };
+    struct DiagData {
+        bool ok = false;
+        std::string msg, version;
+        int snapshotVersion = 0;
+        bool demo = false, elevated = false, paused = false, observeOnly = false;
+        int mode = 0;
+        std::string modeName;
+        // 拦截后端
+        std::string backendName, backendStateText, backendError;
+        int backendState = 0;
+        bool backendRunning = false;
+        std::uint64_t backendPkts = 0, backendFlows = 0, backendHeld = 0, backendDropped = 0;
+        bool canBlock = false, canHoldSyn = false, hasPidAtDecision = false, hasRemoteHostname = false,
+             canPauseFlow = false, canObserveOnly = false, needsElevation = false;
+        int promptMode = 0;
+        // 流量采集
+        std::string trafficSource, trafficError;
+        bool trafficRunning = false;
+        std::uint64_t trafficDropped = 0, trafficRx = 0, trafficTx = 0, trafficDenied = 0;
+        // 规则与限速
+        std::uint64_t rulesTotal = 0, rulesEnabled = 0, rulesAllow = 0, rulesDeny = 0, rulesAsk = 0,
+                      rulesConflicts = 0, groups = 0, groupsEnabled = 0;
+        std::uint64_t limitApp = 0, limitIp = 0, limitPort = 0, limitHits = 0;
+        // 历史数据库
+        bool histReady = false, histAutoCompress = false;
+        std::string histPath;
+        std::uint64_t histBytes = 0, histDays = 0, histMinuteRows = 0, histHourRows = 0,
+                      histAppRows = 0, histTargetRows = 0, histPortRows = 0;
+        // 路径与审计
+        std::string pathRoot, pathConfig, pathRules, auditPath;
+        std::uint64_t auditBytes = 0;
+        std::vector<DiagCheck> checks;
+    };
     // 右键菜单目标（行悬停时记录，右键按下时使用）
     struct CtxTarget {
         int kind = 0;  // 1 应用 2 目标 3 端口
@@ -274,6 +313,8 @@ private:
     void RenderHoverTip(Painter& p);
     void RequestDetail(bool force);
     void ApplyDetailReply(const std::string& json);
+    void RequestDiagnostics();
+    void ApplyDiagnosticsJson(const std::string& raw);
     void DoAnswer(std::uint64_t token, int action, int kind, std::uint64_t ttl, bool narrow);
     void SendCmd(const std::string& json);
     void SetSilent(bool on);
@@ -298,6 +339,7 @@ private:
     void RenderConnections(Painter& p, float x, float y, float w, float h);
     void RenderRules(Painter& p, float x, float y, float w, float h);
     void RenderSettings(Painter& p, float x, float y, float w, float h);
+    void RenderDiagnostics(Painter& p, float x, float y, float w, float h);
     void RenderPromptModal(Painter& p, float w, float h);
     void RenderLimitModal(Painter& p, float w, float h);
     void RenderOnboarding(Painter& p, float w, float h);
@@ -385,7 +427,7 @@ private:
 
     std::string searchApps_, searchIps_, searchConns_, searchPorts_;
     float appsScroll_ = 0.0f, ipsScroll_ = 0.0f, connsScroll_ = 0.0f, rulesScroll_ = 0.0f,
-          setScroll_ = 0.0f, statsScroll_ = 0.0f, portsScroll_ = 0.0f;
+          setScroll_ = 0.0f, statsScroll_ = 0.0f, portsScroll_ = 0.0f, diagScroll_ = 0.0f;
     float appDetailScroll_ = 0.0f, ipDetailScroll_ = 0.0f;
     int appsSortCol_ = 6;
     bool appsSortDesc_ = true;
@@ -485,6 +527,14 @@ private:
     int preSilentMode_ = 1;
     int promptRange_ = 0;
     float modeBtnX_ = 0.0f, modeBtnY_ = 0.0f, modeBtnW_ = 0.0f, modeBtnH_ = 0.0f;
+
+    // 诊断页状态（本地立即解析；远程经管道 diagnose 回包，req 递增防串包）
+    bool diagLoaded_ = false;
+    DiagData diag_;
+    std::string diagRaw_;
+    std::uint64_t diagTick_ = 0;
+    int diagReq_ = 0;
+    bool diagPending_ = false;
 
     // 详情页
     int detailKind_ = 0;  // 0 无 1 应用 2 目标

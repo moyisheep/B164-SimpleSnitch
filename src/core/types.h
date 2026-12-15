@@ -202,13 +202,29 @@ inline Ipv4 MaskFromPrefix(int prefix) {
     return ~((1u << (32 - prefix)) - 1u);
 }
 
-// 应用身份键：svchost 按托管服务拆分后的名字形如 "svchost.exe (Dnscache)"，
-// 这类行必须以带标签的 name 区分（共用同一路径）；其余应用仍以路径为准（空路径退回 name）。
+// 应用身份键：仅 svchost 按托管服务拆分后的名字形如 "svchost.exe (Dnscache)" 时
+// 需以「路径 + 带标签名」区分（共用一个 exe 路径）；其余应用以路径为准（空路径退回 name）。
 inline bool IsTaggedAppName(const std::string& name) {
-    return name.size() >= 4 && name.back() == ')' && name.find(" (") != std::string::npos;
+    static const char kPrefix[] = "svchost.exe (";
+    const std::size_t plen = sizeof(kPrefix) - 1;
+    if (name.size() <= plen || name.back() != ')') return false;
+    for (std::size_t i = 0; i < plen; ++i) {
+        char c = name[i];
+        if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
+        if (c != kPrefix[i]) return false;
+    }
+    return true;
 }
 inline std::string AppIdentityKey(const std::string& name, const std::string& path) {
-    if (IsTaggedAppName(name)) return name;
+    if (IsTaggedAppName(name)) {
+        std::string lowPath = path;
+        for (char& c : lowPath)
+            if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
+        std::string lowName = name;
+        for (char& c : lowName)
+            if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
+        return (lowPath.empty() ? std::string() : lowPath + "|") + lowName;
+    }
     return path.empty() ? name : path;
 }
 

@@ -7,12 +7,14 @@
 #include <cstring>
 #include <ctime>
 #include <filesystem>
+#include <fstream>
 #include <string>
 #include <thread>
 #include <vector>
 
 #include "history.h"
 #include "traffic.h"
+#include "types.h"
 
 using namespace ssn;
 
@@ -300,6 +302,110 @@ int main() {
         Check(Scalar(raw, "SELECT COALESCE(SUM(d.rx),0) FROM app_day d JOIN app a ON a.id=d.app_id "
                           "WHERE a.name = 'svchost.exe (Dhcp)'", 0) == 700,
               "D: Dhcp 服务流量单独记 700");
+        sqlite3_close(raw);
+    }
+
+    // ---------- E. app 身份列 ident：语义、真实 path、CSV 导出、v3 旧库迁移 ----------
+    {
+        Check(!IsTaggedAppName("foo (1)") && IsTaggedAppName("svchost.exe (Dhcp)"),
+              "E1: IsTaggedAppName 仅识别 svchost.exe (...) 前缀");
+        Check(AppIdentityKey("foo (1)", "C:\\App\\foo.exe") == "C:\\App\\foo.exe",
+              "E1: 普通应用名带 (1) 不被误判为服务标签");
+        Check(AppIdentityKey("svchost.exe (Dnscache)", "C:\\Windows\\System32\\svchost.exe") ==
+                  "c:\\windows\\system32\\svchost.exe|svchost.exe (dnscache)",
+              "E1: svchost 拆分行身份键 = 小写路径|小写标签名");
+    }
+    {
+        const std::string svcDb = dir + "/svc.db";
+        sqlite3* raw = OpenRaw(svcDb);
+        bool hasIdent = false;
+        sqlite3_stmt* st = nullptr;
+        if (sqlite3_prepare_v2(raw, "PRAGMA table_info(app)", -1, &st, nullptr) == SQLITE_OK) {
+            while (sqlite3_step(st) == SQLITE_ROW) {
+                const unsigned char* t = sqlite3_column_text(st, 1);
+                if (t && std::strcmp(reinterpret_cast<const char*>(t), "ident") == 0) hasIdent = true;
+            }
+        }
+        sqlite3_finalize(st);
+        Check(hasIdent, "E2: 新库 app 表含 ident 列");
+        Check(Scalar(raw, "SELECT COUNT(*) FROM app WHERE ident='' OR path LIKE 'svchost.exe (%'", 0) == 0,
+              "E2: svchost 行 path 为真实 exe 路径且 ident 非空");
+        Check(Scalar(raw, "SELECT COUNT(*) FROM app WHERE ident LIKE '%|svchost.exe (%'", 0) == 2,
+              "E2: 两个服务 ident 各自独立且带真实路径前缀");
+        sqlite3_close(raw);
+
+        HistoryDb hs2;
+        Check(hs2.Open(svcDb, &err), "E2: 重开 svchost 库成功");
+        HistoryAppTotal tDns, tDhcp;
+        const bool okDns = hs2.QueryAppTotal(
+            "c:\\windows\\system32\\svchost.exe|svchost.exe (dnscache)", Period::All, &tDns);
+        const bool okDhcp = hs2.QueryAppTotal(
+            "c:\\windows\\system32\\svchost.exe|svchost.exe (dhcp)", Period::All, &tDhcp);
+        Check(okDns && okDhcp && tDns.rx == 500 && tDhcp.rx == 700,
+              "E2: 按完整 ident 精确区分两个服务，未串到同 exe 路径的其他行");
+        std::vector<HistoryDayPoint> hpDns, hpDhcp;
+        hs2.QueryAppDays("svchost.exe (Dnscache)", 14, &hpDns);
+        hs2.QueryAppDays("svchost.exe (Dhcp)", 14, &hpDhcp);
+        Check(hpDns.size() == 1 && hpDns[0].rx == 500 && hpDhcp.size() == 1 && hpDhcp[0].rx == 700,
+              "E2: 按标签名查 14 天历史不串到同 exe 路径的其他服务");
+        std::string msg;
+        const std::string expDir = dir + "/exp_ident";
+        Check(hs2.ExportCsv(expDir, &msg), "E2: CSV 导出成功");
+        std::ifstream f(expDir + "/apps.csv");
+        std::string line, all;
+        while (std::getline(f, line)) all += line + "\n";
+        f.close();
+        Check(all.find("C:\\Windows\\System32\\svchost.exe") != std::string::npos,
+              "E2: apps.csv 的 path 列为真实 exe 路径");
+        Check(all.find("svchost.exe (Dnscache)") != std::string::npos,
+              "E2: apps.csv 的 app 列保留服务标签名");
+        hs2.Close();
+    }
+    {
+        const std::string migDb = dir + "/mig_v3.db";
+        {
+            sqlite3* raw = nullptr;
+            sqlite3_open(migDb.c_str(), &raw);
+            const char* sql =
+                "CREATE TABLE app(id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL DEFAULT '',"
+                " path TEXT NOT NULL UNIQUE);"
+                "INSERT INTO app(id,name,path) VALUES(7,'chrome.exe','C:\\App\\chrome.exe');"
+                "CREATE TABLE app_day(day INTEGER NOT NULL, app_id INTEGER NOT NULL,"
+                " rx INTEGER NOT NULL DEFAULT 0, tx INTEGER NOT NULL DEFAULT 0,"
+                " denied INTEGER NOT NULL DEFAULT 0, top_port INTEGER NOT NULL DEFAULT 0,"
+                " PRIMARY KEY(day,app_id));"
+                "INSERT INTO app_day(day,app_id,rx) VALUES(20261215,7,4321);"
+                "PRAGMA user_version=3;";
+            char* em = nullptr;
+            Check(sqlite3_exec(raw, sql, nullptr, nullptr, &em) == SQLITE_OK, "E3: 构造 v3 旧库");
+            if (em) sqlite3_free(em);
+            sqlite3_close(raw);
+        }
+        HistoryDb hm;
+        Check(hm.Open(migDb, &err), "E3: v3 旧库打开并迁移成功");
+        std::vector<HistoryAppTotal> totals;
+        hm.QueryAppTotals(16, Period::All, &totals);
+        Check(totals.size() == 1 && totals[0].path == "C:\\App\\chrome.exe" && totals[0].rx == 4321,
+              "E3: 迁移后聚合查询仍读到旧 app_day 数据且 path 为真实路径");
+        hm.Close();
+        sqlite3* raw = OpenRaw(migDb);
+        Check(Scalar(raw, "SELECT COUNT(*) FROM pragma_table_info('app') WHERE name='ident'", 0) == 1,
+              "E3: 迁移后 app 表含 ident 列");
+        Check(Scalar(raw, "SELECT COUNT(*) FROM app WHERE id=7 AND ident='c:\\app\\chrome.exe'"
+                          " AND path='C:\\App\\chrome.exe'", 0) == 1,
+              "E3: 旧行 id 保留、ident = lower(path)、path 不变");
+        Check(Scalar(raw, "SELECT COUNT(*) FROM sqlite_master WHERE name='app_old_v3'", 0) == 0,
+              "E3: 迁移临时表已清理");
+        Check(Scalar(raw, "SELECT COUNT(*) FROM app_day WHERE app_id=7 AND rx=4321", 0) == 1,
+              "E3: app_day 关联未因 ALTER TABLE 断裂");
+        Check(Scalar(raw, "PRAGMA user_version", 0) == 4, "E3: user_version 升到 4");
+        sqlite3_close(raw);
+        HistoryDb hm2;
+        Check(hm2.Open(migDb, &err), "E3: 重复打开已迁移库不报错（迁移幂等）");
+        hm2.Close();
+        raw = OpenRaw(migDb);
+        Check(Scalar(raw, "SELECT COUNT(*) FROM app", 0) == 1 && Scalar(raw, "PRAGMA user_version", 0) == 4,
+              "E3: 重复打开未产生重复 app 行");
         sqlite3_close(raw);
     }
 
