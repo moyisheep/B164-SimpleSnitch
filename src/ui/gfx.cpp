@@ -10,6 +10,8 @@ namespace {
 
 constexpr float kBasePx[6] = { 11.0f, 13.0f, 14.0f, 16.0f, 20.0f, 28.0f };
 constexpr float kPi = 3.14159265358979323846f;
+constexpr int kRR = 5;                       // 圆角每段细分数
+constexpr int kRRPts = 4 * (kRR + 1);        // 圆角矩形周长点数
 
 inline SDL_FColor FC(Color c) {
     return SDL_FColor{ c.r / 255.0f, c.g / 255.0f, c.b / 255.0f, c.a / 255.0f };
@@ -19,20 +21,21 @@ struct Pt {
     float x, y;
 };
 
-// 生成圆角矩形周长点（顺时针，从右上角弧起点开始）。
-void RoundRectPerimeter(float x, float y, float w, float h, float r, int seg, std::vector<Pt>* out) {
-    out->clear();
+// 生成圆角矩形周长点（顺时针，从右上角弧起点开始），写入固定长度数组 out[kRRPts]。
+void RoundRectPerimeter(float x, float y, float w, float h, float r, Pt* out) {
     if (r > w * 0.5f) r = w * 0.5f;
     if (r > h * 0.5f) r = h * 0.5f;
     if (r < 0.0f) r = 0.0f;
     const float cx[4] = { x + w - r, x + w - r, x + r, x + r };
     const float cy[4] = { y + r, y + h - r, y + h - r, y + r };
     const float a0[4] = { -90.0f, 0.0f, 90.0f, 180.0f };
-    for (int k = 0; k < 4; ++k) {
-        for (int i = 0; i <= seg; ++i) {
-            const float a = (a0[k] + 90.0f * static_cast<float>(i) / static_cast<float>(seg)) *
-                            kPi / 180.0f;
-            out->push_back(Pt{ cx[k] + r * std::cos(a), cy[k] + r * std::sin(a) });
+    int k = 0;
+    for (int c = 0; c < 4; ++c) {
+        for (int i = 0; i <= kRR; ++i) {
+            const float a = (a0[c] + 90.0f * static_cast<float>(i) / static_cast<float>(kRR)) * kPi / 180.0f;
+            out[k].x = cx[c] + r * std::cos(a);
+            out[k].y = cy[c] + r * std::sin(a);
+            ++k;
         }
     }
 }
@@ -55,7 +58,7 @@ bool Painter::Init(SDL_Renderer* r, float dpi, std::string* err) {
     };
     const char* picked = nullptr;
     for (const char* path : candidates) {
-        TTF_Font* probe = TTF_OpenFont(path, 13.0f * dpi_);
+        TTF_Font* probe = TTF_OpenFont(path, 14.0f);
         if (probe != nullptr) {
             TTF_CloseFont(probe);
             picked = path;
@@ -66,12 +69,17 @@ bool Painter::Init(SDL_Renderer* r, float dpi, std::string* err) {
         if (err) *err = "找不到中文字体（msyh.ttc / simhei.ttf）";
         return false;
     }
+    // 字号取整到物理像素：FreeType 在整数像素尺寸下才能把笔画对齐到像素网格，
+    // 分数尺寸（如 13.75px）会导致小字号发虚。
     for (int i = 0; i < 6; ++i) {
-        fonts_[i] = TTF_OpenFont(picked, kBasePx[i] * dpi_);
+        const int px = std::max(8, static_cast<int>(std::lround(kBasePx[i] * dpi_)));
+        fonts_[i] = TTF_OpenFont(picked, static_cast<float>(px));
         if (!fonts_[i]) {
             if (err) *err = std::string("TTF_OpenFont: ") + SDL_GetError();
             return false;
         }
+        TTF_SetFontHinting(fonts_[i], TTF_HINTING_NORMAL);
+        TTF_SetFontKerning(fonts_[i], true);
     }
     return true;
 }
@@ -81,6 +89,7 @@ void Painter::Shutdown() {
         if (kv.second.tex) SDL_DestroyTexture(kv.second.tex);
     }
     cache_.clear();
+    widthCache_.clear();
     for (int i = 0; i < 6; ++i) {
         if (fonts_[i]) TTF_CloseFont(fonts_[i]);
         fonts_[i] = nullptr;
@@ -120,42 +129,37 @@ void Painter::FillRoundRect(float x, float y, float w, float h, float r, Color c
         FillRect(x, y, w, h, c);
         return;
     }
-    std::vector<Pt> pts;
-    RoundRectPerimeter(x, y, w, h, r, 5, &pts);
-    std::vector<SDL_Vertex> v(pts.size() + 1);
-    std::vector<int> idx;
-    idx.reserve(pts.size() * 3);
+    Pt pts[kRRPts];
+    RoundRectPerimeter(x, y, w, h, r, pts);
+    SDL_Vertex v[kRRPts + 1];
+    int idx[kRRPts * 3];
     const SDL_FColor fc = FC(c);
     v[0].position = { x + w * 0.5f, y + h * 0.5f };
     v[0].color = fc;
     v[0].tex_coord = { 0, 0 };
-    for (std::size_t i = 0; i < pts.size(); ++i) {
+    for (int i = 0; i < kRRPts; ++i) {
         v[i + 1].position = { pts[i].x, pts[i].y };
         v[i + 1].color = fc;
         v[i + 1].tex_coord = { 0, 0 };
     }
-    const int n = static_cast<int>(pts.size());
-    for (int i = 0; i < n; ++i) {
-        idx.push_back(0);
-        idx.push_back(i + 1);
-        idx.push_back((i + 1) % n + 1);
+    for (int i = 0; i < kRRPts; ++i) {
+        idx[i * 3 + 0] = 0;
+        idx[i * 3 + 1] = i + 1;
+        idx[i * 3 + 2] = ((i + 1) % kRRPts) + 1;
     }
-    DrawTriangles(v, idx);
+    SDL_RenderGeometry(r_, nullptr, v, kRRPts + 1, idx, kRRPts * 3);
 }
 
 void Painter::StrokeRoundRect(float x, float y, float w, float h, float r, float t, Color c) {
     if (w <= 0.0f || h <= 0.0f || t <= 0.0f) return;
     if (r < t) r = t;
-    std::vector<Pt> outer, inner;
-    RoundRectPerimeter(x, y, w, h, r, 5, &outer);
-    RoundRectPerimeter(x + t, y + t, w - 2.0f * t, h - 2.0f * t, r - t, 5, &inner);
-    const int n = static_cast<int>(outer.size());
-    if (n != static_cast<int>(inner.size())) return;
-    std::vector<SDL_Vertex> v(static_cast<std::size_t>(n) * 2);
-    std::vector<int> idx;
-    idx.reserve(static_cast<std::size_t>(n) * 6);
+    Pt outer[kRRPts], inner[kRRPts];
+    RoundRectPerimeter(x, y, w, h, r, outer);
+    RoundRectPerimeter(x + t, y + t, w - 2.0f * t, h - 2.0f * t, r - t, inner);
+    SDL_Vertex v[kRRPts * 2];
+    int idx[kRRPts * 6];
     const SDL_FColor fc = FC(c);
-    for (int i = 0; i < n; ++i) {
+    for (int i = 0; i < kRRPts; ++i) {
         v[i * 2].position = { outer[i].x, outer[i].y };
         v[i * 2 + 1].position = { inner[i].x, inner[i].y };
         v[i * 2].color = fc;
@@ -163,25 +167,24 @@ void Painter::StrokeRoundRect(float x, float y, float w, float h, float r, float
         v[i * 2].tex_coord = { 0, 0 };
         v[i * 2 + 1].tex_coord = { 0, 0 };
     }
-    for (int i = 0; i < n; ++i) {
+    for (int i = 0; i < kRRPts; ++i) {
         const int a = i * 2, b = i * 2 + 1;
-        const int a2 = ((i + 1) % n) * 2, b2 = ((i + 1) % n) * 2 + 1;
-        idx.push_back(a);
-        idx.push_back(b);
-        idx.push_back(a2);
-        idx.push_back(a2);
-        idx.push_back(b);
-        idx.push_back(b2);
+        const int a2 = ((i + 1) % kRRPts) * 2, b2 = ((i + 1) % kRRPts) * 2 + 1;
+        idx[i * 6 + 0] = a;
+        idx[i * 6 + 1] = b;
+        idx[i * 6 + 2] = a2;
+        idx[i * 6 + 3] = a2;
+        idx[i * 6 + 4] = b;
+        idx[i * 6 + 5] = b2;
     }
-    DrawTriangles(v, idx);
+    SDL_RenderGeometry(r_, nullptr, v, kRRPts * 2, idx, kRRPts * 6);
 }
 
 void Painter::FillCircle(float cx, float cy, float r, Color c) {
     if (r <= 0.0f) return;
-    const int seg = 28;
-    std::vector<SDL_Vertex> v(seg + 1);
-    std::vector<int> idx;
-    idx.reserve(seg * 3);
+    constexpr int seg = 28;
+    SDL_Vertex v[seg + 1];
+    int idx[seg * 3];
     const SDL_FColor fc = FC(c);
     v[0].position = { cx, cy };
     v[0].color = fc;
@@ -193,20 +196,19 @@ void Painter::FillCircle(float cx, float cy, float r, Color c) {
         v[i + 1].tex_coord = { 0, 0 };
     }
     for (int i = 0; i < seg; ++i) {
-        idx.push_back(0);
-        idx.push_back(i + 1);
-        idx.push_back((i + 1) % seg + 1);
+        idx[i * 3 + 0] = 0;
+        idx[i * 3 + 1] = i + 1;
+        idx[i * 3 + 2] = ((i + 1) % seg) + 1;
     }
-    DrawTriangles(v, idx);
+    SDL_RenderGeometry(r_, nullptr, v, seg + 1, idx, seg * 3);
 }
 
 void Painter::Ring(float cx, float cy, float r, float t, Color c) {
     if (r <= 0.0f || t <= 0.0f) return;
-    const int seg = 28;
+    constexpr int seg = 28;
     const float ri = r - t > 0.0f ? r - t : 0.0f;
-    std::vector<SDL_Vertex> v(static_cast<std::size_t>(seg + 1) * 2);
-    std::vector<int> idx;
-    idx.reserve(static_cast<std::size_t>(seg) * 6);
+    SDL_Vertex v[(seg + 1) * 2];
+    int idx[seg * 6];
     const SDL_FColor fc = FC(c);
     for (int i = 0; i <= seg; ++i) {
         const float a = 2.0f * kPi * static_cast<float>(i) / static_cast<float>(seg);
@@ -219,14 +221,14 @@ void Painter::Ring(float cx, float cy, float r, float t, Color c) {
     }
     for (int i = 0; i < seg; ++i) {
         const int a = i * 2, b = i * 2 + 1, a2 = (i + 1) * 2, b2 = (i + 1) * 2 + 1;
-        idx.push_back(a);
-        idx.push_back(b);
-        idx.push_back(a2);
-        idx.push_back(a2);
-        idx.push_back(b);
-        idx.push_back(b2);
+        idx[i * 6 + 0] = a;
+        idx[i * 6 + 1] = b;
+        idx[i * 6 + 2] = a2;
+        idx[i * 6 + 3] = a2;
+        idx[i * 6 + 4] = b;
+        idx[i * 6 + 5] = b2;
     }
-    DrawTriangles(v, idx);
+    SDL_RenderGeometry(r_, nullptr, v, (seg + 1) * 2, idx, seg * 6);
 }
 
 void Painter::Line(float x1, float y1, float x2, float y2, float t, Color c) {
@@ -274,9 +276,16 @@ void Painter::DrawArea(const float* v, int n, float x, float y, float w, float h
     verts.reserve(static_cast<std::size_t>(n) * 2);
     std::vector<int> idx;
     idx.reserve(static_cast<std::size_t>(n - 1) * 6);
+    // 折线用一个几何批次画完（每段 4 顶点 6 索引），避免每段一次 draw call。
+    std::vector<SDL_Vertex> lv;
+    lv.reserve(static_cast<std::size_t>(n - 1) * 4);
+    std::vector<int> li;
+    li.reserve(static_cast<std::size_t>(n - 1) * 6);
     const SDL_FColor topC = FC(WithA(c, 110));
     const SDL_FColor botC = FC(WithA(c, 0));
-    float prevX = x, prevY = y + h;
+    const SDL_FColor lineC = FC(WithA(c, 255));
+    const float halfT = 0.85f;
+    float prevX = 0.0f, prevY = 0.0f;
     for (int i = 0; i < n; ++i) {
         float val = v[i] / maxV;
         if (val < 0.0f) val = 0.0f;
@@ -301,12 +310,34 @@ void Painter::DrawArea(const float* v, int n, float x, float y, float w, float h
             idx.push_back(c2);
             idx.push_back(b);
             idx.push_back(d);
-            Line(prevX, prevY, px, py, 1.7f, WithA(c, 255));
+            const float sx = px - prevX, sy = py - prevY;
+            const float len = std::sqrt(sx * sx + sy * sy);
+            if (len > 0.0001f) {
+                const float nx = -sy / len * halfT, ny = sx / len * halfT;
+                const int base = static_cast<int>(lv.size());
+                SDL_Vertex p0, p1, p2, p3;
+                p0.position = { prevX + nx, prevY + ny };
+                p1.position = { prevX - nx, prevY - ny };
+                p2.position = { px + nx, py + ny };
+                p3.position = { px - nx, py - ny };
+                p0.color = p1.color = p2.color = p3.color = lineC;
+                p0.tex_coord = p1.tex_coord = p2.tex_coord = p3.tex_coord = { 0, 0 };
+                lv.push_back(p0);
+                lv.push_back(p1);
+                lv.push_back(p2);
+                lv.push_back(p3);
+                const int seg[6] = { base, base + 1, base + 2, base + 2, base + 1, base + 3 };
+                for (int k = 0; k < 6; ++k) li.push_back(seg[k]);
+            }
         }
         prevX = px;
         prevY = py;
     }
     DrawTriangles(verts, idx);
+    if (!lv.empty()) {
+        SDL_RenderGeometry(r_, nullptr, lv.data(), static_cast<int>(lv.size()), li.data(),
+                           static_cast<int>(li.size()));
+    }
 }
 
 void Painter::AreaChart(float x, float y, float w, float h, const float* rx, const float* tx, int n,
@@ -357,17 +388,16 @@ void Painter::PopClip() {
     else SDL_SetRenderClipRect(r_, nullptr);  // 关闭裁剪，而不是设置成空矩形
 }
 
-SDL_Texture* Painter::GetTextTex(Font f, const std::string& s, Color c, float* w, float* h) {
+SDL_Texture* Painter::GetTextTex(Font f, const std::string& s, Color c, TexEnt** out) {
     const int fi = static_cast<int>(f);
-    char hdr[6] = { static_cast<char>('0' + fi), static_cast<char>(c.r), static_cast<char>(c.g),
-                    static_cast<char>(c.b), static_cast<char>(c.a), '\0' };
+    char hdr[5] = { static_cast<char>('0' + fi), static_cast<char>(c.r), static_cast<char>(c.g),
+                    static_cast<char>(c.b), static_cast<char>(c.a) };
     std::string key(hdr, 5);
     key += s;
     auto it = cache_.find(key);
     if (it != cache_.end()) {
         it->second.lastUse = frame_;
-        if (w) *w = it->second.w;
-        if (h) *h = it->second.h;
+        if (out) *out = &it->second;
         return it->second.tex;
     }
     TTF_Font* font = fonts_[fi];
@@ -380,14 +410,15 @@ SDL_Texture* Painter::GetTextTex(Font f, const std::string& s, Color c, float* w
     SDL_DestroySurface(surf);
     if (!tex) return nullptr;
     SDL_SetTextureBlendMode(tex, SDL_BLENDMODE_BLEND);
+    // 文本纹理按 1:1 物理像素贴到对齐后的整数坐标，用最近邻避免任何重采样发虚。
+    SDL_SetTextureScaleMode(tex, SDL_SCALEMODE_NEAREST);
     TexEnt e;
     e.tex = tex;
-    e.w = static_cast<float>(tw) / dpi_;
-    e.h = static_cast<float>(th) / dpi_;
+    e.wPx = tw;
+    e.hPx = th;
     e.lastUse = frame_;
-    cache_.emplace(std::move(key), e);
-    if (w) *w = e.w;
-    if (h) *h = e.h;
+    auto ins = cache_.emplace(std::move(key), e);
+    if (out) *out = &ins.first->second;
     if (cache_.size() > 3000) {
         // 淘汰最久未用的 1/3，避免动态数值字符串无限堆积。
         std::vector<std::pair<std::uint64_t, std::string>> order;
@@ -398,6 +429,7 @@ SDL_Texture* Painter::GetTextTex(Font f, const std::string& s, Color c, float* w
         for (std::size_t i = 0; i < cut; ++i) {
             auto victim = cache_.find(order[i].second);
             if (victim == cache_.end()) continue;
+            if (out && *out == &victim->second) *out = nullptr;
             if (victim->second.tex) SDL_DestroyTexture(victim->second.tex);
             cache_.erase(victim);
         }
@@ -405,12 +437,30 @@ SDL_Texture* Painter::GetTextTex(Font f, const std::string& s, Color c, float* w
     return tex;
 }
 
-float Painter::TextWidth(Font f, const std::string& s) {
+int Painter::TextWidthPx(Font f, const std::string& s) {
     TTF_Font* font = fonts_[static_cast<int>(f)];
-    if (!font || s.empty()) return 0.0f;
+    if (!font || s.empty()) return 0;
+    char hdr[2] = { static_cast<char>('0' + static_cast<int>(f)), '\0' };
+    std::string key(hdr, 1);
+    key += s;
+    auto it = widthCache_.find(key);
+    if (it != widthCache_.end()) return static_cast<int>(it->second);
     int w = 0, h = 0;
-    if (!TTF_GetStringSize(font, s.c_str(), s.size(), &w, &h)) return 0.0f;
-    return static_cast<float>(w) / dpi_;
+    if (!TTF_GetStringSize(font, s.c_str(), s.size(), &w, &h)) w = 0;
+    if (widthCache_.size() > 8000) widthCache_.clear();
+    widthCache_.emplace(std::move(key), static_cast<float>(w));
+    return w;
+}
+
+void Painter::DrawTexPx(const TexEnt& e, int xPx, int yPx) {
+    if (!e.tex) return;
+    const SDL_FRect dst{ static_cast<float>(xPx) / dpi_, static_cast<float>(yPx) / dpi_,
+                         static_cast<float>(e.wPx) / dpi_, static_cast<float>(e.hPx) / dpi_ };
+    SDL_RenderTexture(r_, e.tex, nullptr, &dst);
+}
+
+float Painter::TextWidth(Font f, const std::string& s) {
+    return static_cast<float>(TextWidthPx(f, s)) / dpi_;
 }
 
 float Painter::TextHeight(Font f) const {
@@ -422,24 +472,35 @@ float Painter::TextHeight(Font f) const {
 float Painter::DrawText(Font f, const std::string& s, float x, float y, Color c) {
     if (s.empty()) return 0.0f;
     ++frame_;
-    float w = 0.0f, h = 0.0f;
-    SDL_Texture* tex = GetTextTex(f, s, c, &w, &h);
-    if (!tex) return 0.0f;
-    const SDL_FRect dst{ x, y, w, h };
-    SDL_RenderTexture(r_, tex, nullptr, &dst);
-    return w;
+    TexEnt* e = nullptr;
+    if (!GetTextTex(f, s, c, &e) || !e) return 0.0f;
+    // 对齐到物理像素网格：与 1:1 纹理贴图配合，笔画落在整像素上才清晰。
+    const int xPx = static_cast<int>(std::lround(x * dpi_));
+    const int yPx = static_cast<int>(std::lround(y * dpi_));
+    DrawTexPx(*e, xPx, yPx);
+    return static_cast<float>(e->wPx) / dpi_;
 }
 
 float Painter::DrawTextRight(Font f, const std::string& s, float rightX, float y, Color c) {
-    const float w = TextWidth(f, s);
-    DrawText(f, s, rightX - w, y, c);
-    return w;
+    if (s.empty()) return 0.0f;
+    ++frame_;
+    TexEnt* e = nullptr;
+    if (!GetTextTex(f, s, c, &e) || !e) return 0.0f;
+    const int rightPx = static_cast<int>(std::lround(rightX * dpi_));
+    const int yPx = static_cast<int>(std::lround(y * dpi_));
+    DrawTexPx(*e, rightPx - e->wPx, yPx);
+    return static_cast<float>(e->wPx) / dpi_;
 }
 
 float Painter::DrawTextCenter(Font f, const std::string& s, float cx, float y, Color c) {
-    const float w = TextWidth(f, s);
-    DrawText(f, s, cx - w * 0.5f, y, c);
-    return w;
+    if (s.empty()) return 0.0f;
+    ++frame_;
+    TexEnt* e = nullptr;
+    if (!GetTextTex(f, s, c, &e) || !e) return 0.0f;
+    const int xPx = static_cast<int>(std::lround(cx * dpi_ - static_cast<float>(e->wPx) * 0.5f));
+    const int yPx = static_cast<int>(std::lround(y * dpi_));
+    DrawTexPx(*e, xPx, yPx);
+    return static_cast<float>(e->wPx) / dpi_;
 }
 
 std::string Painter::Fit(Font f, const std::string& s, float maxW) {

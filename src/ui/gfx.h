@@ -82,13 +82,12 @@ public:
 private:
     struct TexEnt {
         SDL_Texture* tex = nullptr;
-        float w = 0.0f, h = 0.0f;
+        int wPx = 0, hPx = 0;
         std::uint64_t lastUse = 0;
     };
-    struct Vtx {
-        SDL_Vertex v;
-    };
-    SDL_Texture* GetTextTex(Font f, const std::string& s, Color c, float* w, float* h);
+    SDL_Texture* GetTextTex(Font f, const std::string& s, Color c, TexEnt** out);
+    int TextWidthPx(Font f, const std::string& s);
+    void DrawTexPx(const TexEnt& e, int xPx, int yPx);
     TTF_Font* F(Font f) const { return fonts_[static_cast<int>(f)]; }
     void DrawTriangles(std::vector<SDL_Vertex>& verts, std::vector<int>& idx);
     void DrawArea(const float* v, int n, float x, float y, float w, float h, float maxV, Color c);
@@ -97,6 +96,7 @@ private:
     float dpi_ = 1.0f;
     TTF_Font* fonts_[6] = { nullptr, nullptr, nullptr, nullptr, nullptr, nullptr };
     std::unordered_map<std::string, TexEnt> cache_;
+    std::unordered_map<std::string, float> widthCache_;
     std::uint64_t frame_ = 0;
     struct ClipState {
         bool enabled = false;

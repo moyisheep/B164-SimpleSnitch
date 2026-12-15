@@ -207,7 +207,7 @@ int main(int argc, char** argv) {
     bool dirty = true;
     Uint64 lastInputMs = SDL_GetTicks();
     Uint64 lastTickMs = 0;
-    int tickCount = 0;
+    Uint64 lastDrawMs = 0;
     SDL_Event ev;
 
     auto handleEvent = [&](const SDL_Event& e) {
@@ -274,10 +274,11 @@ int main(int argc, char** argv) {
         if (nowT - lastTickMs >= 30ull) {
             lastTickMs = nowT;
             app.Tick();
-            ++tickCount;
             const bool visibleNow =
                 (SDL_GetWindowFlags(win) & (SDL_WINDOW_HIDDEN | SDL_WINDOW_MINIMIZED)) == 0;
-            if (visibleNow && (tickCount % 2 == 0 || app.HasPendingPrompt())) dirty = true;
+            // 空闲时最多 4 FPS 重绘（快照 0.5s 一次、光标/倒计时 0.25s 粒度足够），
+            // 鼠标/键盘输入会立即标脏，交互仍然跟手。
+            if (visibleNow && (app.HasPendingPrompt() || nowT - lastDrawMs >= 250ull)) dirty = true;
         }
         if (app.TakeAttention()) {
             SDL_ShowWindow(win);
@@ -308,6 +309,7 @@ int main(int argc, char** argv) {
                 app.Render(&painter, lw, lh);
                 SDL_RenderPresent(ren);
                 SDL_SetCursor(app.HandCursor() ? curHand : curArrow);
+                lastDrawMs = SDL_GetTicks();
                 dirty = false;
             }
         }
