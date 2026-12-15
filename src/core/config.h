@@ -36,6 +36,7 @@ struct Config {
     bool denyLogToFile = false;
     bool dnsSnoopEnabled = false;  // 默认关：WFP 构建下嗅探要开 WinDivert 驱动，会被火绒拦
     bool sniEnabled = false;       // 额外嗅探出站 443 ClientHello 取 SNI
+    bool resolveHostnames = true;  // 解析 IP→域名（轮询系统 DNS 缓存）；关闭后只显示 IP
     std::uint64_t askTimeoutMs = 20000;
     std::uint64_t cacheTtlSec = 300;
     std::size_t pendingCap = 128;

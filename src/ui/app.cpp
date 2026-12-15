@@ -143,6 +143,7 @@ void App::FromSnapshot(const UiSnapshot& s) {
     m.elevated = s.elevated != 0;
     m.serviceMode = s.serviceMode != 0 || remote_;
     m.demo = s.demo != 0;
+    m.resolveHostnames = s.resolveHostnames != 0;
     m.emergencyLeftSec = static_cast<int>(s.emergencyLeftSec);
     m.trafficName = s.trafficName;
     m.trafficError = s.trafficError;
@@ -155,6 +156,14 @@ void App::FromSnapshot(const UiSnapshot& s) {
     m.txRate = s.txRate;
     m.totalRx = s.totalRx;
     m.totalTx = s.totalTx;
+    m.tcpTx = s.tcpTx;
+    m.tcpRx = s.tcpRx;
+    m.udpTx = s.udpTx;
+    m.udpRx = s.udpRx;
+    m.peakRx = s.peakRxRate;
+    m.peakTx = s.peakTxRate;
+    m.trafficDropped = s.trafficDropped;
+    m.dnsHosts = s.dnsHosts;
     const int hn = static_cast<int>(s.histCount < SNAP_HIST ? s.histCount : SNAP_HIST);
     m.histRx.assign(s.histRx, s.histRx + hn);
     m.histTx.assign(s.histTx, s.histTx + hn);
@@ -167,6 +176,10 @@ void App::FromSnapshot(const UiSnapshot& s) {
         r.path = a.path;
         r.pid = a.pid;
         r.live = a.live;
+        r.ips = a.ips;
+        r.flows = a.flows;
+        r.topPort = a.topPort;
+        r.topPort2 = a.topPort2;
         r.tx = a.tx;
         r.rx = a.rx;
         r.txRate = a.txRate;
@@ -182,13 +195,30 @@ void App::FromSnapshot(const UiSnapshot& s) {
         r.ip = a.ip;
         r.host = a.host;
         r.apps = a.apps;
+        r.topPort = a.topPort;
+        r.topPort2 = a.topPort2;
         r.tx = a.tx;
         r.rx = a.rx;
         r.txRate = a.txRate;
         r.rxRate = a.rxRate;
         r.denied = a.denied;
         r.lastTick = a.lastTick;
+        if (!r.host.empty() && !r.ip.empty()) m.ipHost.emplace(r.ip, r.host);
         m.ips.push_back(std::move(r));
+    }
+    m.ports.reserve(s.portCount);
+    for (std::uint32_t i = 0; i < s.portCount && i < SNAP_PORTS; ++i) {
+        const SnapPort& a = s.ports[i];
+        PortRow r;
+        r.port = a.port;
+        r.apps = a.apps;
+        r.tx = a.tx;
+        r.rx = a.rx;
+        r.tcpBytes = a.tcpBytes;
+        r.udpBytes = a.udpBytes;
+        r.denied = a.denied;
+        r.lastTick = a.lastTick;
+        m.ports.push_back(r);
     }
     m.conns.reserve(s.connCount);
     for (std::uint32_t i = 0; i < s.connCount && i < SNAP_CONNS; ++i) {
@@ -199,7 +229,9 @@ void App::FromSnapshot(const UiSnapshot& s) {
         r.rport = c.rport;
         r.lport = c.lport;
         r.raddr = c.raddr;
+        r.laddr = c.laddr;
         r.state = c.state;
+        r.proto = c.proto;
         m.conns.push_back(std::move(r));
     }
     m.prompts.reserve(s.promptCount);
@@ -224,6 +256,15 @@ void App::FromSnapshot(const UiSnapshot& s) {
     SortModel();
 }
 
+namespace {
+
+template <typename T>
+int CmpNum(T a, T b) {
+    return (a < b) ? -1 : (a > b ? 1 : 0);
+}
+
+}  // namespace
+
 void App::SortModel() {
     const int c = appsSortCol_;
     const bool desc = appsSortDesc_;
@@ -231,12 +272,15 @@ void App::SortModel() {
         int cmp = 0;
         switch (c) {
         case 0: cmp = a.name.compare(b.name); break;
-        case 1: cmp = (a.rxRate < b.rxRate) ? -1 : (a.rxRate > b.rxRate ? 1 : 0); break;
-        case 2: cmp = (a.txRate < b.txRate) ? -1 : (a.txRate > b.txRate ? 1 : 0); break;
-        case 4: cmp = (a.tx < b.tx) ? -1 : (a.tx > b.tx ? 1 : 0); break;
-        case 5: cmp = (a.denied < b.denied) ? -1 : (a.denied > b.denied ? 1 : 0); break;
-        case 6: cmp = (a.lastTick < b.lastTick) ? -1 : (a.lastTick > b.lastTick ? 1 : 0); break;
-        default: cmp = (a.rx < b.rx) ? -1 : (a.rx > b.rx ? 1 : 0); break;
+        case 1: cmp = CmpNum(a.live, b.live); break;
+        case 2: cmp = CmpNum(a.ips, b.ips); break;
+        case 3: cmp = CmpNum(a.topPort, b.topPort); break;
+        case 4: cmp = CmpNum(a.rxRate, b.rxRate); break;
+        case 5: cmp = CmpNum(a.txRate, b.txRate); break;
+        case 7: cmp = CmpNum(a.tx, b.tx); break;
+        case 8: cmp = CmpNum(a.denied, b.denied); break;
+        case 9: cmp = CmpNum(a.lastTick, b.lastTick); break;
+        default: cmp = CmpNum(a.rx, b.rx); break;
         }
         return desc ? (cmp > 0) : (cmp < 0);
     });
@@ -252,13 +296,32 @@ void App::SortModel() {
             break;
         }
         case 1: cmp = a.ip.compare(b.ip); break;
-        case 3: cmp = (a.tx < b.tx) ? -1 : (a.tx > b.tx ? 1 : 0); break;
-        case 4: cmp = (a.apps < b.apps) ? -1 : (a.apps > b.apps ? 1 : 0); break;
-        case 5: cmp = (a.denied < b.denied) ? -1 : (a.denied > b.denied ? 1 : 0); break;
-        case 6: cmp = (a.lastTick < b.lastTick) ? -1 : (a.lastTick > b.lastTick ? 1 : 0); break;
-        default: cmp = (a.rx < b.rx) ? -1 : (a.rx > b.rx ? 1 : 0); break;
+        case 2: cmp = CmpNum(a.topPort, b.topPort); break;
+        case 3: cmp = CmpNum(a.apps, b.apps); break;
+        case 4: cmp = CmpNum(a.rxRate, b.rxRate); break;
+        case 5: cmp = CmpNum(a.txRate, b.txRate); break;
+        case 7: cmp = CmpNum(a.tx, b.tx); break;
+        case 8: cmp = CmpNum(a.denied, b.denied); break;
+        case 9: cmp = CmpNum(a.lastTick, b.lastTick); break;
+        default: cmp = CmpNum(a.rx, b.rx); break;
         }
         return idesc ? (cmp > 0) : (cmp < 0);
+    });
+    const int cc = connsSortCol_;
+    const bool cdesc = connsSortDesc_;
+    std::sort(model_.conns.begin(), model_.conns.end(), [cc, cdesc](const ConnItem& a, const ConnItem& b) {
+        int cmp = 0;
+        switch (cc) {
+        case 1: cmp = CmpNum(a.pid, b.pid); break;
+        case 2: cmp = CmpNum(a.proto, b.proto); break;
+        case 3: cmp = a.raddr.compare(b.raddr); break;
+        case 4: cmp = CmpNum(a.rport, b.rport); break;
+        case 5: cmp = CmpNum(a.lport, b.lport); break;
+        case 6: cmp = CmpNum(a.state, b.state); break;
+        default: cmp = a.name.compare(b.name); break;
+        }
+        if (cmp == 0 && cc != 0) cmp = a.name.compare(b.name);
+        return cdesc ? (cmp > 0) : (cmp < 0);
     });
 }
 
@@ -323,6 +386,20 @@ void App::DoReset() {
     if (remote_) SendCmd("{\"cmd\":\"reset\"}");
     else if (runtime_) runtime_->ResetStats();
     Toast("统计已清空");
+}
+
+void App::DoSetResolve(bool on) {
+    if (remote_) {
+        nlohmann::json j;
+        j["cmd"] = "set_resolve";
+        j["on"] = on ? 1 : 0;
+        SendCmd(j.dump());
+    } else if (runtime_) {
+        runtime_->SetResolveHostnames(on);
+    }
+    model_.resolveHostnames = on;
+    if (!on) model_.ipHost.clear();
+    Toast(on ? "已开启域名解析" : "已关闭域名解析，仅显示 IP");
 }
 
 void App::DoAnswer(std::uint64_t token, int action, int kind, std::uint64_t ttl, bool narrow) {
@@ -516,6 +593,45 @@ const char* App::BackendHint(int state) {
     }
 }
 
+const char* App::PortService(std::uint16_t port) {
+    switch (port) {
+    case 20: case 21: return "FTP";
+    case 22: return "SSH";
+    case 23: return "Telnet";
+    case 25: return "SMTP";
+    case 53: return "DNS";
+    case 67: case 68: return "DHCP";
+    case 80: return "HTTP";
+    case 110: return "POP3";
+    case 123: return "NTP";
+    case 135: return "RPC";
+    case 137: case 138: case 139: return "NetBIOS";
+    case 143: return "IMAP";
+    case 161: return "SNMP";
+    case 389: return "LDAP";
+    case 443: return "HTTPS";
+    case 445: return "SMB";
+    case 465: return "SMTPS";
+    case 587: return "SMTP";
+    case 636: return "LDAPS";
+    case 993: return "IMAPS";
+    case 995: return "POP3S";
+    case 1433: return "SQL Server";
+    case 1521: return "Oracle";
+    case 3306: return "MySQL";
+    case 3389: return "RDP";
+    case 5228: case 5229: case 5230: return "GCM";
+    case 5432: return "PostgreSQL";
+    case 6379: return "Redis";
+    case 8080: return "HTTP-Alt";
+    case 8443: return "HTTPS-Alt";
+    case 8888: return "HTTP-Proxy";
+    case 9000: return "QUIC/Alt";
+    case 27015: return "Source";
+    default: return "";
+    }
+}
+
 // ---------------- 小部件 ----------------
 
 bool App::Hover(float x, float y, float w, float h) const {
@@ -635,20 +751,26 @@ void App::DrawIcon(Painter& p, int which, float cx, float cy, Color c) {
         p.FillRoundRect(cx + 1.0f, cy + 1.0f, 6.0f, 6.0f, 1.6f, c);
         break;
     case 1:
+        // 统计：柱状图
+        p.FillRoundRect(cx - 7.5f, cy + 1.0f, 4.0f, 6.5f, 1.2f, c);
+        p.FillRoundRect(cx - 2.0f, cy - 3.5f, 4.0f, 11.0f, 1.2f, c);
+        p.FillRoundRect(cx + 3.5f, cy - 7.0f, 4.0f, 14.5f, 1.2f, c);
+        break;
+    case 2:
         p.StrokeRoundRect(cx - 7.0f, cy - 7.0f, 14.0f, 14.0f, 3.5f, 1.5f, c);
         p.FillRoundRect(cx - 2.4f, cy - 2.4f, 4.8f, 4.8f, 1.4f, c);
         break;
-    case 2:
+    case 3:
         p.Ring(cx, cy, 7.0f, 1.4f, c);
         p.Line(cx - 6.6f, cy, cx + 6.6f, cy, 1.3f, c);
         p.Ring(cx, cy, 3.0f, 1.2f, c);
         break;
-    case 3:
+    case 4:
         p.FillCircle(cx - 5.0f, cy - 3.2f, 2.7f, c);
         p.FillCircle(cx + 5.0f, cy + 3.2f, 2.7f, c);
         p.Line(cx - 3.0f, cy - 1.8f, cx + 3.0f, cy + 1.8f, 1.4f, c);
         break;
-    case 4: {
+    case 5: {
         std::vector<SDL_FPoint> pts = {
             { cx, cy - 8.0f }, { cx + 7.0f, cy - 5.0f }, { cx + 7.0f, cy + 1.0f },
             { cx, cy + 8.0f }, { cx - 7.0f, cy + 1.0f }, { cx - 7.0f, cy - 5.0f },
@@ -681,8 +803,8 @@ void App::RenderSidebar(Painter& p, float w, float h) {
     p.DrawText(Font::Medium, "SimpleSnitch", 60.0f, 22.0f, ui::kText);
     p.DrawText(Font::Small, "流量与连接监视器", 60.0f, 42.0f, ui::kFaint);
 
-    static const char* const kNav[6] = { "概览", "应用", "目标", "连接", "规则", "设置" };
-    for (int i = 0; i < 6; ++i) {
+    static const char* const kNav[7] = { "概览", "统计", "应用", "目标", "连接", "规则", "设置" };
+    for (int i = 0; i < 7; ++i) {
         const float y = 90.0f + i * 44.0f;
         const float x = 12.0f, ww = ui::kSidebarW - 24.0f, hh = 38.0f;
         const bool active = (page_ == i);
@@ -726,14 +848,15 @@ void App::RenderSidebar(Painter& p, float w, float h) {
 
 void App::RenderHeader(Painter& p, float x, float w, float h) {
     (void)h;
-    static const char* const kTitle[6] = { "概览", "应用", "目标", "连接", "规则", "设置" };
-    static const char* const kSub[6] = {
+    static const char* const kTitle[7] = { "概览", "统计", "应用", "目标", "连接", "规则", "设置" };
+    static const char* const kSub[7] = {
         "实时流量、速率与连接概况",
-        "按程序统计的收发流量与速率",
-        "按远程 IP / 域名统计的流量",
+        "协议、端口与流量构成分析",
+        "按程序统计的收发流量、端口与连接",
+        "按远程 IP / 域名统计的流量与端口",
         "系统当前活动 TCP 连接",
         "放行与拦截规则",
-        "后台服务、启动项与规则导入导出",
+        "后台服务、流量解析、启动项与规则导入导出",
     };
     p.DrawText(Font::Title, kTitle[page_], x, 20.0f, ui::kText);
     p.DrawText(Font::Small, kSub[page_], x, 50.0f, ui::kFaint);
@@ -868,10 +991,11 @@ void App::Render(Painter* p, float w, float h) {
 
     switch (page_) {
     case 0: RenderOverview(*p, x0, contentY_, cw, ch); break;
-    case 1: RenderApps(*p, x0, contentY_, cw, ch); break;
-    case 2: RenderTargets(*p, x0, contentY_, cw, ch); break;
-    case 3: RenderConnections(*p, x0, contentY_, cw, ch); break;
-    case 4: RenderRules(*p, x0, contentY_, cw, ch); break;
+    case 1: RenderStats(*p, x0, contentY_, cw, ch); break;
+    case 2: RenderApps(*p, x0, contentY_, cw, ch); break;
+    case 3: RenderTargets(*p, x0, contentY_, cw, ch); break;
+    case 4: RenderConnections(*p, x0, contentY_, cw, ch); break;
+    case 5: RenderRules(*p, x0, contentY_, cw, ch); break;
     default: RenderSettings(*p, x0, contentY_, cw, ch); break;
     }
 

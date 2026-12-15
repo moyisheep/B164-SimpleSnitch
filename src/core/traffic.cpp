@@ -13,8 +13,10 @@ namespace {
 
 constexpr std::size_t kMaxApps = 512;
 constexpr std::size_t kMaxIps = 1024;
+constexpr std::size_t kMaxPorts = 2048;
 constexpr std::size_t kMaxPairs = 4096;
 constexpr std::size_t kMaxProcCache = 2048;
+constexpr std::size_t kPortsPerRow = 8;
 constexpr std::uint64_t kProcTtlMs = 60000ull;
 
 std::string LowerCopy(const std::string& s) {
@@ -68,6 +70,63 @@ std::uint64_t TrafficStore::HashKey(const std::string& s) {
 std::string TrafficStore::BaseName(const std::string& path) {
     const std::size_t pos = path.find_last_of("\\/");
     return (pos == std::string::npos) ? path : path.substr(pos + 1);
+}
+
+void TrafficStore::AddUniqueKey(std::vector<std::uint64_t>& v, std::uint64_t key, std::size_t cap) {
+    for (std::uint64_t k : v) {
+        if (k == key) return;
+    }
+    if (v.size() < cap) v.push_back(key);
+}
+
+void TrafficStore::AddUniqueIp(std::vector<std::uint32_t>& v, std::uint32_t ip, std::size_t cap) {
+    for (std::uint32_t k : v) {
+        if (k == ip) return;
+    }
+    if (v.size() < cap) v.push_back(ip);
+}
+
+void TrafficStore::AddPort(std::vector<PortCount>& v, std::uint16_t port, std::uint64_t bytes) {
+    if (port == 0) return;
+    for (PortCount& pc : v) {
+        if (pc.port == port) {
+            pc.bytes += bytes;
+            return;
+        }
+    }
+    if (v.size() < kPortsPerRow) {
+        v.push_back(PortCount{ port, bytes });
+        return;
+    }
+    // 已满：只有比当前最小项更大时才替换，保持容量有界且只保留热门端口。
+    std::size_t minI = 0;
+    for (std::size_t i = 1; i < v.size(); ++i) {
+        if (v[i].bytes < v[minI].bytes) minI = i;
+    }
+    if (bytes > v[minI].bytes) {
+        v[minI].port = port;
+        v[minI].bytes = bytes;
+    }
+}
+
+void TrafficStore::TopPorts(const std::vector<PortCount>& v, std::uint16_t* first,
+                            std::uint16_t* second) {
+    std::uint16_t p1 = 0, p2 = 0;
+    std::uint64_t b1 = 0, b2 = 0;
+    for (const PortCount& pc : v) {
+        if (pc.port == 0) continue;
+        if (pc.bytes > b1) {
+            b2 = b1;
+            p2 = p1;
+            b1 = pc.bytes;
+            p1 = pc.port;
+        } else if (pc.bytes > b2) {
+            b2 = pc.bytes;
+            p2 = pc.port;
+        }
+    }
+    if (first) *first = p1;
+    if (second) *second = p2;
 }
 
 const TrafficStore::ProcEnt& TrafficStore::ProcOf(std::uint32_t pid, std::uint64_t now) {
@@ -151,36 +210,77 @@ TrafficStore::IpEnt* TrafficStore::EnsureIp(std::uint32_t ip, std::uint64_t now)
     return &e;
 }
 
+TrafficStore::PortEnt* TrafficStore::EnsurePort(std::uint16_t port, std::uint64_t now) {
+    auto it = portIdx_.find(port);
+    if (it != portIdx_.end()) {
+        PortEnt& e = ports_[it->second];
+        e.lastTick = now;
+        return &e;
+    }
+    std::size_t slot = ports_.size();
+    if (slot >= kMaxPorts) {
+        std::uint64_t oldest = ~0ull;
+        for (std::size_t i = 0; i < ports_.size(); ++i) {
+            if (ports_[i].lastTick < oldest) {
+                oldest = ports_[i].lastTick;
+                slot = i;
+            }
+        }
+        portIdx_.erase(ports_[slot].port);
+    } else {
+        ports_.emplace_back();
+    }
+    PortEnt& e = ports_[slot];
+    e = PortEnt();
+    e.port = port;
+    e.lastTick = now;
+    portIdx_[port] = slot;
+    return &e;
+}
+
 void TrafficStore::Record(const TrafficDelta& d, std::uint64_t now) {
     const ProcEnt& pe = ProcOf(d.pid, now);
     AppEnt* a = EnsureApp(pe.path, d.pid, now);
     IpEnt* ip = EnsureIp(d.raddr, now);
-    if (d.dir == 0) {
-        a->tx += d.bytes;
-        a->accTx += d.bytes;
-        ip->tx += d.bytes;
-        ip->accTx += d.bytes;
-        totalTx_ += d.bytes;
-        accTx_ += d.bytes;
-        histAccTx_ += d.bytes;
+    PortEnt* pt = d.rport != 0 ? EnsurePort(d.rport, now) : nullptr;
+    const bool isTx = (d.dir == 0);
+    const std::uint64_t bytes = d.bytes;
+    if (isTx) {
+        a->tx += bytes;
+        a->accTx += bytes;
+        ip->tx += bytes;
+        ip->accTx += bytes;
+        totalTx_ += bytes;
+        accTx_ += bytes;
+        histAccTx_ += bytes;
     } else {
-        a->rx += d.bytes;
-        a->accRx += d.bytes;
-        ip->rx += d.bytes;
-        ip->accRx += d.bytes;
-        totalRx_ += d.bytes;
-        accRx_ += d.bytes;
-        histAccRx_ += d.bytes;
+        a->rx += bytes;
+        a->accRx += bytes;
+        ip->rx += bytes;
+        ip->accRx += bytes;
+        totalRx_ += bytes;
+        accRx_ += bytes;
+        histAccRx_ += bytes;
+    }
+    if (d.proto == 17) {
+        if (isTx) udpTx_ += bytes;
+        else udpRx_ += bytes;
+        if (pt) pt->udpBytes += bytes;
+    } else {
+        if (isTx) tcpTx_ += bytes;
+        else tcpRx_ += bytes;
+        if (pt) pt->tcpBytes += bytes;
+    }
+    if (pt) {
+        if (isTx) pt->tx += bytes;
+        else pt->rx += bytes;
     }
     const std::uint64_t appKey = HashKey(a->key);
-    bool known = false;
-    for (std::uint64_t k : ip->appKeys) {
-        if (k == appKey) {
-            known = true;
-            break;
-        }
-    }
-    if (!known && ip->appKeys.size() < 32) ip->appKeys.push_back(appKey);
+    AddUniqueKey(ip->appKeys, appKey, 32);
+    AddUniqueIp(a->ipList, d.raddr, 64);
+    AddPort(a->ports, d.rport, bytes);
+    AddPort(ip->ports, d.rport, bytes);
+    if (pt) AddUniqueKey(pt->appKeys, appKey, 32);
 
     const std::uint64_t pk = appKey * 0x9E3779B97F4A7C15ull ^ (static_cast<std::uint64_t>(d.raddr) << 1);
     auto pit = pairIdx_.find(pk);
@@ -211,13 +311,14 @@ void TrafficStore::Record(const TrafficDelta& d, std::uint64_t now) {
     }
     PairEnt& pr = pairs_[pit->second];
     pr.lastTick = now;
-    if (d.dir == 0) pr.tx += d.bytes;
-    else pr.rx += d.bytes;
+    if (isTx) pr.tx += bytes;
+    else pr.rx += bytes;
 }
 
 void TrafficStore::NoteFlow(const FlowEvent& ev, const FlowVerdict& v, std::uint64_t now) {
     const bool deny = (v.filter == FilterAction::Deny);
     AppEnt* a = EnsureApp(ev.path, ev.flow.pid, now);
+    a->flows += ev.count;
     if (deny) {
         a->denied += ev.count;
         deniedFlows_ += ev.count;
@@ -225,6 +326,11 @@ void TrafficStore::NoteFlow(const FlowEvent& ev, const FlowVerdict& v, std::uint
     if (ev.flow.raddr == 0) return;
     IpEnt* ip = EnsureIp(ev.flow.raddr, now);
     if (deny) ip->denied += ev.count;
+    if (deny && ev.flow.rport != 0) {
+        PortEnt* pt = EnsurePort(ev.flow.rport, now);
+        pt->denied += ev.count;
+        AddUniqueKey(pt->appKeys, HashKey(a->key), 32);
+    }
     const std::uint64_t appKey = HashKey(a->key);
     const std::uint64_t pk = appKey * 0x9E3779B97F4A7C15ull ^
                              (static_cast<std::uint64_t>(ev.flow.raddr) << 1);
@@ -251,6 +357,8 @@ void TrafficStore::Tick(std::uint64_t now) {
         const std::uint64_t rdt = now - rateMarkMs_;
         txRate_ = accTx_ * 1000ull / rdt;
         rxRate_ = accRx_ * 1000ull / rdt;
+        if (txRate_ > peakTxRate_) peakTxRate_ = txRate_;
+        if (rxRate_ > peakRxRate_) peakRxRate_ = rxRate_;
         accTx_ = 0;
         accRx_ = 0;
         for (AppEnt& a : apps_) {
@@ -296,12 +404,17 @@ void TrafficStore::Reset() {
     appIdx_.clear();
     ips_.clear();
     ipIdx_.clear();
+    ports_.clear();
+    portIdx_.clear();
     pairs_.clear();
     pairIdx_.clear();
     totalTx_ = totalRx_ = 0;
+    tcpTx_ = tcpRx_ = udpTx_ = udpRx_ = 0;
     accTx_ = accRx_ = 0;
     txRate_ = rxRate_ = 0;
+    peakTxRate_ = peakRxRate_ = 0;
     deniedFlows_ = 0;
+    lastTickMs_ = 0;
     histMarkMs_ = 0;
     rateMarkMs_ = 0;
     histAccRx_ = histAccTx_ = 0;
@@ -338,6 +451,9 @@ void TrafficStore::CollectApps(std::vector<TrafficAppRow>* out) const {
         r.rxRate = a->rxRate;
         r.denied = a->denied;
         r.lastTick = a->lastTick;
+        r.ips = static_cast<std::uint32_t>(a->ipList.size());
+        r.flows = static_cast<std::uint32_t>(a->flows);
+        TopPorts(a->ports, &r.topPort, &r.topPort2);
         out->push_back(std::move(r));
     }
 }
@@ -369,7 +485,38 @@ void TrafficStore::CollectIps(std::vector<TrafficIpRow>* out) const {
         r.denied = e->denied;
         r.lastTick = e->lastTick;
         r.apps = static_cast<std::uint32_t>(e->appKeys.size());
+        TopPorts(e->ports, &r.topPort, &r.topPort2);
         out->push_back(std::move(r));
+    }
+}
+
+void TrafficStore::CollectPorts(std::vector<TrafficPortRow>* out) const {
+    if (!out) return;
+    out->clear();
+    std::vector<const PortEnt*> sorted;
+    sorted.reserve(ports_.size());
+    for (const PortEnt& e : ports_) {
+        if (e.tx == 0 && e.rx == 0 && e.denied == 0) continue;
+        sorted.push_back(&e);
+    }
+    std::sort(sorted.begin(), sorted.end(), [](const PortEnt* a, const PortEnt* b) {
+        const std::uint64_t ta = a->tx + a->rx;
+        const std::uint64_t tb = b->tx + b->rx;
+        if (ta != tb) return ta > tb;
+        return a->lastTick > b->lastTick;
+    });
+    out->reserve(sorted.size());
+    for (const PortEnt* e : sorted) {
+        TrafficPortRow r;
+        r.port = e->port;
+        r.apps = static_cast<std::uint32_t>(e->appKeys.size());
+        r.tx = e->tx;
+        r.rx = e->rx;
+        r.tcpBytes = e->tcpBytes;
+        r.udpBytes = e->udpBytes;
+        r.denied = e->denied;
+        r.lastTick = e->lastTick;
+        out->push_back(r);
     }
 }
 

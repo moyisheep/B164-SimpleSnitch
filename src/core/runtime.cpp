@@ -132,6 +132,7 @@ bool Runtime::Init(const std::string& cliHome, bool demo) {
     }
 
     traffic_.SetHostLookup([this](std::uint32_t ip) -> std::string {
+        if (!cfg_.resolveHostnames) return std::string();
         if (demo_) {
             auto it = demoHosts_.find(ip);
             return it == demoHosts_.end() ? std::string() : it->second;
@@ -159,7 +160,7 @@ bool Runtime::Init(const std::string& cliHome, bool demo) {
     });
 
     dnsTick_ = NowMs();
-    dnsIndex_.Poll(dnsTick_);
+    if (cfg_.resolveHostnames) dnsIndex_.Poll(dnsTick_);
     if (!demo_) {
         trafficSrc_ = MakeTrafficSource();
         if (trafficSrc_ && trafficSrc_->Start()) {
@@ -266,7 +267,7 @@ void Runtime::Tick(std::uint64_t now) {
 
     if (now - dnsTick_ >= 3000ull) {
         dnsTick_ = now;
-        if (!demo_) dnsIndex_.Poll(now);
+        if (!demo_ && cfg_.resolveHostnames) dnsIndex_.Poll(now);
     }
     if (now - connTick_ >= 1000ull) {
         connTick_ = now;
@@ -301,6 +302,14 @@ void Runtime::SetMode(AppMode m) {
     engine_.SetMode(m);
     if (backend_) backend_->SetMode(m);
     SSN_LOGI("mode=%s", ToString(m));
+}
+
+void Runtime::SetResolveHostnames(bool on) {
+    if (cfg_.resolveHostnames == on) return;
+    cfg_.resolveHostnames = on;
+    cfgDirty_ = true;
+    if (on && !demo_) dnsTick_ = 0;  // 下一 Tick 立即刷新 DNS 缓存
+    SSN_LOGI("resolve hostnames=%d", on ? 1 : 0);
 }
 
 void Runtime::ToggleEmergency(std::uint64_t now) {
@@ -384,9 +393,10 @@ void Runtime::InjectDemo(std::uint64_t now) {
     const std::uint32_t tx = static_cast<std::uint32_t>(rx / 7.0 + static_cast<double>(rnd() % 9000u));
     TrafficDelta d;
     d.pid = static_cast<std::uint32_t>(kDemoPidBase + ai);
-    d.proto = (rnd() % 6 == 0) ? 17 : 6;
+    static const std::uint16_t kDemoPorts[8] = { 443, 443, 443, 443, 80, 53, 8443, 5228 };
+    d.rport = kDemoPorts[rnd() % 8];
+    d.proto = (d.rport == 53) ? 17 : 6;
     d.raddr = kIps[ii];
-    d.rport = 443;
     d.dir = 1;
     d.bytes = rx;
     traffic_.Record(d, now);
@@ -440,6 +450,16 @@ void Runtime::FillSnapshot(UiSnapshot* s, std::uint64_t now) {
     s->totalRx = traffic_.TotalRx();
     s->totalTx = traffic_.TotalTx();
     s->trafficDropped = trafficSrc_ ? trafficSrc_->Dropped() : 0;
+    s->tcpTx = traffic_.TcpTx();
+    s->tcpRx = traffic_.TcpRx();
+    s->udpTx = traffic_.UdpTx();
+    s->udpRx = traffic_.UdpRx();
+    s->peakTxRate = traffic_.PeakTxRate();
+    s->peakRxRate = traffic_.PeakRxRate();
+    s->resolveHostnames = cfg_.resolveHostnames ? 1u : 0u;
+    s->dnsHosts = !cfg_.resolveHostnames ? 0ull
+                  : (demo_ ? static_cast<std::uint64_t>(demoHosts_.size())
+                           : static_cast<std::uint64_t>(dnsIndex_.Count()));
     CopyStr(s->trafficName, sizeof(s->trafficName),
             demo_ ? "demo" : (trafficSrc_ ? trafficSrc_->Name() : "-"));
     if (!demo_ && trafficSrc_ && !trafficSrc_->Running())
@@ -472,6 +492,11 @@ void Runtime::FillSnapshot(UiSnapshot* s, std::uint64_t now) {
         o.pid = a.pid;
         auto it = live.find(a.pid);
         o.live = (it == live.end()) ? 0u : it->second;
+        if (demo_ && a.pid >= kDemoPidBase && a.pid < kDemoPidBase + 8) o.live = 1u + (a.pid % 4u);
+        o.ips = a.ips;
+        o.flows = a.flows;
+        o.topPort = a.topPort;
+        o.topPort2 = a.topPort2;
         o.tx = a.tx;
         o.rx = a.rx;
         o.txRate = a.txRate;
@@ -490,10 +515,29 @@ void Runtime::FillSnapshot(UiSnapshot* s, std::uint64_t now) {
         CopyStr(o.ip, sizeof(o.ip), r.ip);
         CopyStr(o.host, sizeof(o.host), r.host);
         o.apps = r.apps;
+        o.topPort = r.topPort;
+        o.topPort2 = r.topPort2;
         o.tx = r.tx;
         o.rx = r.rx;
         o.txRate = r.txRate;
         o.rxRate = r.rxRate;
+        o.denied = r.denied;
+        o.lastTick = r.lastTick;
+    }
+
+    std::vector<TrafficPortRow> ports;
+    traffic_.CollectPorts(&ports);
+    const std::size_t npt = ports.size() < SNAP_PORTS ? ports.size() : SNAP_PORTS;
+    s->portCount = static_cast<std::uint32_t>(npt);
+    for (std::size_t i = 0; i < npt; ++i) {
+        const TrafficPortRow& r = ports[i];
+        SnapPort& o = s->ports[i];
+        o.port = r.port;
+        o.apps = r.apps;
+        o.tx = r.tx;
+        o.rx = r.rx;
+        o.tcpBytes = r.tcpBytes;
+        o.udpBytes = r.udpBytes;
         o.denied = r.denied;
         o.lastTick = r.lastTick;
     }
@@ -508,6 +552,7 @@ void Runtime::FillSnapshot(UiSnapshot* s, std::uint64_t now) {
         o.rport = c.rport;
         o.lport = c.lport;
         CopyStr(o.raddr, sizeof(o.raddr), FmtIp(c.raddr));
+        CopyStr(o.laddr, sizeof(o.laddr), FmtIp(c.laddr));
         o.state = c.state;
         o.proto = static_cast<std::uint8_t>(c.proto);
     }

@@ -3,6 +3,7 @@
 #include <cstdint>
 #include <memory>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 #include "config.h"
@@ -56,19 +57,26 @@ public:
 private:
     struct AppRow {
         std::string name, path;
-        std::uint32_t pid = 0, live = 0;
+        std::uint32_t pid = 0, live = 0, ips = 0, flows = 0;
+        std::uint16_t topPort = 0, topPort2 = 0;
         std::uint64_t tx = 0, rx = 0, txRate = 0, rxRate = 0, denied = 0, lastTick = 0;
     };
     struct IpRow {
         std::string ip, host;
         std::uint32_t apps = 0;
+        std::uint16_t topPort = 0, topPort2 = 0;
         std::uint64_t tx = 0, rx = 0, txRate = 0, rxRate = 0, denied = 0, lastTick = 0;
     };
+    struct PortRow {
+        std::uint16_t port = 0;
+        std::uint32_t apps = 0;
+        std::uint64_t tx = 0, rx = 0, tcpBytes = 0, udpBytes = 0, denied = 0, lastTick = 0;
+    };
     struct ConnItem {
-        std::string name, raddr;
+        std::string name, raddr, laddr;
         std::uint32_t pid = 0;
         std::uint16_t rport = 0, lport = 0;
-        std::uint8_t state = 0;
+        std::uint8_t state = 0, proto = 0;
     };
     struct PromptItem {
         std::uint64_t token = 0;
@@ -82,15 +90,20 @@ private:
         std::string backendName, backendError;
         int mode = 0;
         bool paused = false, elevated = false, serviceMode = false, demo = false;
+        bool resolveHostnames = true;
         int emergencyLeftSec = 0;
         std::string trafficName, trafficError;
         std::uint64_t allowed = 0, denied = 0, pending = 0, activeConns = 0, flowsSeen = 0;
         std::uint64_t rxRate = 0, txRate = 0, totalRx = 0, totalTx = 0;
+        std::uint64_t tcpTx = 0, tcpRx = 0, udpTx = 0, udpRx = 0;
+        std::uint64_t peakRx = 0, peakTx = 0, trafficDropped = 0, dnsHosts = 0;
         std::vector<float> histRx, histTx;
         std::vector<AppRow> apps;
         std::vector<IpRow> ips;
+        std::vector<PortRow> ports;
         std::vector<ConnItem> conns;
         std::vector<PromptItem> prompts;
+        std::unordered_map<std::string, std::string> ipHost;  // IP → 域名（连接页复用）
     };
 
     // ---- 数据 ----
@@ -102,6 +115,7 @@ private:
     void DoPause(bool on);
     void DoEmergency();
     void DoReset();
+    void DoSetResolve(bool on);
     void DoAnswer(std::uint64_t token, int action, int kind, std::uint64_t ttl, bool narrow);
     void SendCmd(const std::string& json);
     void SetSilent(bool on);
@@ -115,6 +129,7 @@ private:
     void RenderHeader(Painter& p, float x, float w, float h);
     void RenderModePopup(Painter& p, float x, float y, float w);
     void RenderOverview(Painter& p, float x, float y, float w, float h);
+    void RenderStats(Painter& p, float x, float y, float w, float h);
     void RenderApps(Painter& p, float x, float y, float w, float h);
     void RenderTargets(Painter& p, float x, float y, float w, float h);
     void RenderConnections(Painter& p, float x, float y, float w, float h);
@@ -147,6 +162,7 @@ private:
     static bool Contains(const std::string& hay, const std::string& needle);
     static const char* ModeName(int m);
     static const char* BackendHint(int state);
+    static const char* PortService(std::uint16_t port);
 
     // ---- 状态 ----
     bool remote_ = false;
@@ -190,10 +206,12 @@ private:
     std::string searchApps_, searchIps_, searchConns_;
     float appsScroll_ = 0.0f, ipsScroll_ = 0.0f, connsScroll_ = 0.0f, rulesScroll_ = 0.0f,
           setScroll_ = 0.0f;
-    int appsSortCol_ = 3;
+    int appsSortCol_ = 6;
     bool appsSortDesc_ = true;
-    int ipsSortCol_ = 2;
+    int ipsSortCol_ = 6;
     bool ipsSortDesc_ = true;
+    int connsSortCol_ = 6;
+    bool connsSortDesc_ = false;
 
     std::string ioPath_;
     std::string setMsg_;

@@ -177,6 +177,7 @@ std::string Store::ConfigJson(const Config& c) {
     j["toastEnabled"] = c.toastEnabled; j["privacyEnabled"] = c.privacyEnabled;
     j["denyLogToFile"] = c.denyLogToFile; j["backendName"] = c.backendName;
     j["dnsSnoopEnabled"] = c.dnsSnoopEnabled; j["sniEnabled"] = c.sniEnabled;
+    j["resolveHostnames"] = c.resolveHostnames;
     j["askTimeoutMs"] = c.askTimeoutMs; j["cacheTtlSec"] = c.cacheTtlSec;
     j["pendingCap"] = c.pendingCap; j["cacheBits"] = c.cacheBits;
     j["minLogLevel"] = c.minLogLevel; j["ignorePaths"] = c.ignorePaths;
@@ -201,6 +202,7 @@ bool Store::ConfigFromJson(const std::string& text, Config* c, std::string* err)
     c->privacyEnabled = JGet<bool>(j, "privacyEnabled", c->privacyEnabled);
     c->denyLogToFile = JGet<bool>(j, "denyLogToFile", c->denyLogToFile);
     c->dnsSnoopEnabled = JGet<bool>(j, "dnsSnoopEnabled", c->dnsSnoopEnabled); c->sniEnabled = JGet<bool>(j, "sniEnabled", c->sniEnabled);
+    c->resolveHostnames = JGet<bool>(j, "resolveHostnames", c->resolveHostnames);
     c->askTimeoutMs = JGet<std::uint64_t>(j, "askTimeoutMs", c->askTimeoutMs);
     c->cacheTtlSec = JGet<std::uint64_t>(j, "cacheTtlSec", c->cacheTtlSec);
     c->pendingCap = JGet<std::size_t>(j, "pendingCap", c->pendingCap);

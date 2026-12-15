@@ -41,6 +41,9 @@ public:
     AppMode Mode() const { return engine_.Mode(); }
     void SetPaused(bool p) { paused_ = p; }
     bool Paused() const { return paused_; }
+    // 是否把 IP 解析为域名（轮询系统 DNS 缓存）；关闭后只显示 IP 并停止轮询。
+    void SetResolveHostnames(bool on);
+    bool ResolveHostnames() const { return cfg_.resolveHostnames; }
     void ToggleEmergency(std::uint64_t now);
     int EmergencyLeftSec(std::uint64_t now) const;
     void ResetStats();

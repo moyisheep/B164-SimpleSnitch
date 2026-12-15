@@ -185,6 +185,8 @@ private:
                 rt->ToggleEmergency(NowMs());
             } else if (cmd == "reset") {
                 rt->ResetStats();
+            } else if (cmd == "set_resolve") {
+                rt->SetResolveHostnames(j.value("on", 1) != 0);
             } else if (cmd == "set_rules") {
                 std::string err;
                 if (!rt->ReplaceRulesJson(j.value("json", std::string()), &err))

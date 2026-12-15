@@ -7,10 +7,11 @@
 namespace ssn {
 
 constexpr std::uint32_t kSnapMagic = 0x53534E50u;  // 'SSNP'
-constexpr std::uint32_t kSnapVersion = 3u;
+constexpr std::uint32_t kSnapVersion = 4u;
 
 constexpr int SNAP_APPS = 256;
 constexpr int SNAP_IPS = 256;
+constexpr int SNAP_PORTS = 64;
 constexpr int SNAP_CONNS = 512;
 constexpr int SNAP_PROMPTS = 8;
 constexpr int SNAP_HIST = 120;
@@ -23,7 +24,12 @@ struct SnapApp {
     char name[SNAP_NAME];
     char path[SNAP_PATH];
     std::uint32_t pid;
-    std::uint32_t live;
+    std::uint32_t live;   // 该 PID 当前活动 TCP 连接数
+    std::uint32_t ips;    // 去重后的远端 IP 数
+    std::uint32_t flows;  // 引擎判定过的流数（含放行/拒绝）
+    std::uint16_t topPort;   // 流量最大的远端端口
+    std::uint16_t topPort2;  // 次大远端端口
+    std::uint32_t pad;
     std::uint64_t tx;
     std::uint64_t rx;
     std::uint64_t txRate;
@@ -37,10 +43,24 @@ struct SnapIp {
     char host[SNAP_HOST];
     std::uint32_t apps;
     std::uint32_t pad;
+    std::uint16_t topPort;
+    std::uint16_t topPort2;
     std::uint64_t tx;
     std::uint64_t rx;
     std::uint64_t txRate;
     std::uint64_t rxRate;
+    std::uint64_t denied;
+    std::uint64_t lastTick;
+};
+
+struct SnapPort {
+    std::uint16_t port;
+    std::uint16_t pad;
+    std::uint32_t apps;  // 使用该端口的应用数
+    std::uint64_t tx;
+    std::uint64_t rx;
+    std::uint64_t tcpBytes;
+    std::uint64_t udpBytes;
     std::uint64_t denied;
     std::uint64_t lastTick;
 };
@@ -51,6 +71,7 @@ struct SnapConn {
     std::uint16_t rport;
     std::uint16_t lport;
     char raddr[SNAP_IP];
+    char laddr[SNAP_IP];
     std::uint8_t state;
     std::uint8_t proto;
     std::uint16_t pad;
@@ -80,9 +101,11 @@ struct UiSnapshot {
     std::uint32_t demo;
     std::uint32_t appCount;
     std::uint32_t ipCount;
+    std::uint32_t portCount;
     std::uint32_t connCount;
     std::uint32_t promptCount;
     std::uint32_t histCount;
+    std::uint32_t resolveHostnames;
     std::uint32_t pad0;
     char backendName[32];
     char backendError[SNAP_HOST];
@@ -98,8 +121,16 @@ struct UiSnapshot {
     std::uint64_t totalRx;
     std::uint64_t totalTx;
     std::uint64_t trafficDropped;
+    std::uint64_t tcpTx;
+    std::uint64_t tcpRx;
+    std::uint64_t udpTx;
+    std::uint64_t udpRx;
+    std::uint64_t peakRxRate;
+    std::uint64_t peakTxRate;
+    std::uint64_t dnsHosts;
     std::uint32_t histRx[SNAP_HIST];
     std::uint32_t histTx[SNAP_HIST];
+    SnapPort ports[SNAP_PORTS];
     SnapApp apps[SNAP_APPS];
     SnapIp ips[SNAP_IPS];
     SnapConn conns[SNAP_CONNS];
