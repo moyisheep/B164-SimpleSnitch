@@ -8,6 +8,7 @@
 #include <cstring>
 #include <ctime>
 #include <filesystem>
+#include <fstream>
 #include <memory>
 
 #include "backup.h"
@@ -419,6 +420,13 @@ void Runtime::MaybePerfLog(std::uint64_t now) {
     if (perfLogAt_ == 0) perfLogAt_ = now;
     if (now - perfLogAt_ < kPerfLogIntervalMs) return;
     perfLogAt_ = now;
+    if (!cfg_.perfLog) {
+        // 开关关闭时只清空累计，不写日志（避免之后打开时均值失真）。
+        perfTick_.Reset(); perfSample_.Reset(); perfConns_.Reset(); perfPacing_.Reset(); perfSnap_.Reset();
+        perfQApp_.Reset(); perfQTarget_.Reset(); perfQPort_.Reset(); perfQHour_.Reset(); perfQSummary_.Reset();
+        history_.TakePerf();
+        return;
+    }
     const HistoryPerf hp = history_.TakePerf();
     const double flushAvgMs = hp.flushCount
                                   ? static_cast<double>(hp.flushSumUs) /
@@ -462,12 +470,30 @@ void Runtime::MaybeSave(std::uint64_t now) {
     }
 }
 
+// 审计日志：规则/限速/模式/恢复等管理操作追加写入 <root>/audit.log（失败忽略）。
+void AppendAudit(const Paths& paths, const char* action, const std::string& detail) {
+    std::ofstream f((std::filesystem::path(paths.root) / "audit.log").string(),
+                    std::ios::app | std::ios::binary);
+    if (!f) return;
+    std::time_t t = std::time(nullptr);
+    std::tm tm{};
+#ifdef _WIN32
+    localtime_s(&tm, &t);
+#else
+    localtime_r(&t, &tm);
+#endif
+    char buf[32];
+    std::strftime(buf, sizeof(buf), "%Y-%m-%d %H:%M:%S", &tm);
+    f << buf << " | " << action << " | " << detail << "\n";
+}
+
 void Runtime::SetMode(AppMode m) {
     cfg_.mode = m;
     cfgDirty_ = true;
     engine_.SetMode(m);
     SyncBackendPolicy();
     PushDenyRules();
+    AppendAudit(paths_, "mode", ToString(m));
     SSN_LOGI("mode=%s", ToString(m));
 }
 
@@ -477,6 +503,7 @@ void Runtime::SetObserveOnly(bool on) {
     cfgDirty_ = true;
     set_.SetObserveOnly(on);
     PublishRules();
+    AppendAudit(paths_, "observe", on ? "on" : "off");
     SSN_LOGI("observeOnly=%d", on ? 1 : 0);
 }
 
@@ -542,6 +569,7 @@ bool Runtime::ReplaceRulesJson(const std::string& json, std::string* err) {
     set_.SetDefaultFilter(cfg_.defaultFilter);
     set_.SetObserveOnly(cfg_.observeOnly);
     PublishRules();
+    AppendAudit(paths_, "rules", "replace count=" + std::to_string(set_.Rules().size()));
     SSN_LOGI("rules replaced: %zu", set_.Rules().size());
     return true;
 }

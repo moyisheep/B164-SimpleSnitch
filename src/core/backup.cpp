@@ -304,6 +304,12 @@ bool Backup::Restore(const Paths& paths, const std::string& inFile, std::string*
             if (err) *err = "备份包含不允许的路径：" + rel;
             return false;
         }
+        // 历史库校验 SQLite 文件头：拒绝被替换成任意内容的伪 .db。
+        if (rel == "history.db" &&
+            (size < 100 || std::memcmp(buf.data() + off, "SQLite format 3\0", 16) != 0)) {
+            if (err) *err = "备份中的 history.db 不是有效的 SQLite 数据库";
+            return false;
+        }
         const std::uint32_t actual = Crc32(buf.data() + off, static_cast<std::size_t>(size)) ^ 0xFFFFFFFFu;
         if (actual != crc) {
             if (err) *err = "校验失败：" + rel;

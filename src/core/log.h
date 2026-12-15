@@ -3,6 +3,7 @@
 #include <cstdarg>
 #include <cstdint>
 #include <mutex>
+#include <string>
 
 #include "types.h"
 
@@ -21,6 +22,8 @@ public:
 
     void SetLevel(LogLevel min);
     void SetFile(const char* path);  // 诊断用：日志同时落到文件（--log 参数）
+    // 日志文件超过上限时轮转到 <path>.old（只保留一份旧文件）。
+    void SetMaxFileBytes(std::size_t bytes) { maxFileBytes_ = bytes ? bytes : (4u << 20); }
 
 private:
     Log();
@@ -32,6 +35,9 @@ private:
     mutable std::mutex mu_;
     LogLevel minLevel_;
     void* file_ = nullptr;
+    std::string filePath_;
+    std::size_t fileBytes_ = 0;
+    std::size_t maxFileBytes_ = 4u << 20;  // 4 MB
 };
 
 }  // namespace ssn

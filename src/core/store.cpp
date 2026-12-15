@@ -167,6 +167,8 @@ LoadReport Store::RulesFromJson(const std::string& text, RuleSet* set) {
             g.id = JGet<std::uint32_t>(gj, "id", 0u);  // 保真：规则按 groupId 引用
             g.name = JStr(gj, "name"); g.enabled = JGet<bool>(gj, "enabled", true);
             g.subscribeUrl = JStr(gj, "subscribeUrl");
+            // 订阅地址只允许 https 且限制长度，防止明文/超大 URL 被写入规则集。
+            if (g.subscribeUrl.size() > 512 || g.subscribeUrl.rfind("https://", 0) != 0) g.subscribeUrl.clear();
             set->AddGroup(g);
             ++rep.groupsLoaded;
         }
@@ -211,7 +213,9 @@ std::string Store::ConfigJson(const Config& c) {
     json j;
     j["format"] = 1; j["mode"] = ToString(c.mode);
     j["defaultFilter"] = ToString(c.defaultFilter);
+    j["version"] = 2;
     j["observeOnly"] = c.observeOnly; j["autoStartBackend"] = c.autoStartBackend;
+    j["perfLog"] = c.perfLog;
     j["resolveHostnames"] = c.resolveHostnames;
     j["askTimeoutMs"] = c.askTimeoutMs; j["cacheTtlSec"] = c.cacheTtlSec;
     j["pendingCap"] = c.pendingCap;
@@ -260,6 +264,7 @@ bool Store::ConfigFromJson(const std::string& text, Config* c, std::string* err)
     c->mode = ParseEnum(JStr(j, "mode"), c->mode, 5);
     c->defaultFilter = ParseEnum(JStr(j, "defaultFilter"), c->defaultFilter, 3);
     c->observeOnly = JGet<bool>(j, "observeOnly", c->observeOnly);
+    c->perfLog = JGet<bool>(j, "perfLog", c->perfLog);
     c->autoStartBackend = JGet<bool>(j, "autoStartBackend", c->autoStartBackend);
     c->resolveHostnames = JGet<bool>(j, "resolveHostnames", c->resolveHostnames);
     c->dbAutoCompress = JGet<bool>(j, "dbAutoCompress", c->dbAutoCompress);
@@ -309,6 +314,12 @@ bool Store::SaveConfig(const Config& c, const Paths& paths, std::string* err) {
     std::string text;
     try { text = ConfigJson(c); }
     catch (const std::exception& e) { if (err) *err = std::string("dump: ") + e.what(); return false; }
+    // 保存前把上一份配置留作 .bak（配置损坏/写坏时可从备份恢复）。
+    std::error_code ec;
+    if (std::filesystem::exists(paths.configFile, ec)) {
+        std::filesystem::copy_file(paths.configFile, paths.configFile + ".bak",
+                                   std::filesystem::copy_options::overwrite_existing, ec);
+    }
     return AtomicWrite(paths.configFile, text, err);
 }
 
@@ -318,7 +329,16 @@ bool Store::LoadConfig(Config* c, const Paths& paths, std::string* err) {
         if (err && rd != "not found") *err = rd;
         return false;
     }
-    return ConfigFromJson(text, c, err);
+    std::string perr;
+    if (ConfigFromJson(text, c, &perr)) return true;
+    // 主配置损坏：回退到 .bak 副本（保留错误提示）。
+    std::string bakText, brd;
+    if (ReadText(paths.configFile + ".bak", &bakText, &brd) && ConfigFromJson(bakText, c, &brd)) {
+        if (err) *err = "config.json 无法解析，已从 config.json.bak 恢复";
+        return true;
+    }
+    if (err) *err = perr;
+    return false;
 }
 
 bool Store::AtomicWrite(const std::string& file, const std::string& text, std::string* err) {
