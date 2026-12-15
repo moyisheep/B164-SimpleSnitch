@@ -81,6 +81,10 @@ public:
     virtual void SyncDenies(const std::vector<std::string>& /*paths*/) {}
     // 黑名单制后端：把可落成 filter 的 Deny 规则（程序 / 远端 IP / 远端端口，可组合）下发。
     virtual void SyncDenyFilters(const std::vector<DenySpec>& /*specs*/) {}
+    // 兜底拦截（对“未被显式放行”的连接一律先拦，再交给引擎按规则/模式默认决定）。
+    virtual void SetDefaultBlock(bool /*on*/) {}
+    // 规则集变化后通知后端：之前按旧规则被拒的程序需要被重新评估。
+    virtual void OnRulesChanged() {}
     // 限速节流：暂时 BLOCK 指定条件（与黑名单独立，不记账），为空表示全部解除。
     virtual void SyncPacing(const std::vector<PaceSpec>& /*specs*/) {}
 };

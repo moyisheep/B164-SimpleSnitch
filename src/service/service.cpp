@@ -285,6 +285,8 @@ private:
                 rt->ResetStats();
             } else if (cmd == "set_resolve") {
                 rt->SetResolveHostnames(j.value("on", 1) != 0);
+            } else if (cmd == "set_observe") {
+                rt->SetObserveOnly(j.value("on", 0) != 0);
             } else if (cmd == "period") {
                 const int pv = j.value("period", 4);
                 rt->SetPeriod(static_cast<Period>(pv >= 0 && pv < kPeriodCount ? pv : 4));
@@ -330,6 +332,14 @@ private:
                 const int pv = j.value("period", static_cast<int>(rt->GetPeriod()));
                 const Period p = (pv >= 0 && pv < kPeriodCount) ? static_cast<Period>(pv) : Period::All;
                 replyJson(rt->IpDetailJson(j.value("ip", std::string()), p));
+            } else if (cmd == "port_detail") {
+                const int pv = j.value("period", static_cast<int>(rt->GetPeriod()));
+                const Period p = (pv >= 0 && pv < kPeriodCount) ? static_cast<Period>(pv) : Period::All;
+                const int port = j.value("port", 0);
+                replyJson(rt->PortDetailJson(
+                    static_cast<std::uint16_t>(port > 0 && port <= 65535 ? port : 0), p));
+            } else if (cmd == "brief") {
+                replyJson(rt->BriefJson(j.value("kind", 0), j.value("key", std::string())));
             } else if (cmd == "history") {
                 replyJson(rt->HistorySummaryJson());
             } else if (cmd == "set_data_dir") {

@@ -91,6 +91,8 @@ public:
     // 黑名单制：默认放行（不挂兜底块），把可落成 filter 的 Deny 规则（程序/IP/端口，可组合）挂成 BLOCK filter。
     void SyncDenies(const std::vector<std::string>& paths) override;
     void SyncDenyFilters(const std::vector<DenySpec>& specs) override;
+    void SetDefaultBlock(bool on) override;
+    void OnRulesChanged() override;
     // 应用 / 目标 / 端口限速节流：按条件集合增量挂/摘 BLOCK filter（事件只丢弃不记账）。
     void SyncPacing(const std::vector<PaceSpec>& specs) override;
     void ClearPacingLocked();

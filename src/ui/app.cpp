@@ -9,6 +9,7 @@
 #include <ctime>
 #include <filesystem>
 #include <fstream>
+#include <unordered_set>
 
 #include "conntab.h"
 #include "i18n.h"
@@ -191,6 +192,8 @@ void App::Tick() {
                         if (req != 0 && req == detailReq_) {
                             detailReq_ = 0;
                             ApplyDetailReply(reply);
+                        } else if (kind == "brief") {
+                            ApplyBriefJson(reply);
                         } else if (kind == "hello") {
                             serviceProto_ = j.value("proto", 0);
                             serviceVersion_ = j.value("version", std::string());
@@ -258,18 +261,27 @@ void App::Tick() {
         if (remote_) {
             if (detailReq_ == 0 && client_.Connected()) {
                 nlohmann::json j;
-                j["cmd"] = detailKind_ == 1 ? "app_detail" : "ip_detail";
-                if (detailKind_ == 1) j["ident"] = detailKey_;
-                else j["ip"] = detailKey_;
+                if (detailKind_ == 1) {
+                    j["cmd"] = "app_detail";
+                    j["ident"] = detailKey_;
+                } else if (detailKind_ == 2) {
+                    j["cmd"] = "ip_detail";
+                    j["ip"] = detailKey_;
+                } else {
+                    j["cmd"] = "port_detail";
+                    j["port"] = std::atoi(detailKey_.c_str());
+                }
                 j["period"] = period_;
                 j["req"] = ++reqSeq_;
                 detailReq_ = reqSeq_;
                 SendCmd(j.dump());
             }
         } else if (runtime_) {
-            ApplyDetailReply(detailKind_ == 1
-                                 ? runtime_->AppDetailJson(detailKey_, static_cast<Period>(period_))
-                                 : runtime_->IpDetailJson(detailKey_, static_cast<Period>(period_)));
+            const Period pp = static_cast<Period>(period_);
+            if (detailKind_ == 1) ApplyDetailReply(runtime_->AppDetailJson(detailKey_, pp));
+            else if (detailKind_ == 2) ApplyDetailReply(runtime_->IpDetailJson(detailKey_, pp));
+            else ApplyDetailReply(runtime_->PortDetailJson(
+                     static_cast<std::uint16_t>(std::atoi(detailKey_.c_str())), pp));
         }
     }
     // 规则页停留时定期同步命中计数。
@@ -291,6 +303,11 @@ void App::Tick() {
     if (page_ == 7 && now_ - svcTick_ >= 2000ull) {
         svcTick_ = now_;
         svcState_ = QueryServiceState();
+    }
+    if (!fadingConns_.empty()) {
+        fadingConns_.erase(std::remove_if(fadingConns_.begin(), fadingConns_.end(),
+                                          [this](const FadingConn& f) { return now_ - f.goneAt >= 900ull; }),
+                           fadingConns_.end());
     }
     HandleTray();
     // 托盘提示动态显示实时上下行速率（约 1.5 秒刷新一次；文本未变化不发 Shell_NotifyIcon）。
@@ -395,6 +412,7 @@ void App::FromSnapshot(const UiSnapshot& s) {
         r.live = a.live;
         r.ips = a.ips;
         r.flows = a.flows;
+        r.ports = a.ports;
         r.topPort = a.topPort;
         r.topPort2 = a.topPort2;
         r.tx = a.tx;
@@ -419,6 +437,8 @@ void App::FromSnapshot(const UiSnapshot& s) {
         r.ip = a.ip;
         r.host = a.host;
         r.apps = a.apps;
+        r.live = a.live;
+        r.portCount = a.portCount;
         r.topPort = a.topPort;
         r.topPort2 = a.topPort2;
         r.tx = a.tx;
@@ -451,6 +471,8 @@ void App::FromSnapshot(const UiSnapshot& s) {
         PortRow r;
         r.port = a.port;
         r.apps = a.apps;
+        r.ips = a.ips;
+        r.live = a.live;
         r.tx = a.tx;
         r.rx = a.rx;
         r.tcpBytes = a.tcpBytes;
@@ -491,8 +513,51 @@ void App::FromSnapshot(const UiSnapshot& s) {
     const bool hasPrompts = !m.prompts.empty();
     if (hasPrompts && !hadPrompts_ && !silent_) attention_ = true;
     hadPrompts_ = hasPrompts;
+
+    // 连接淡出：上一帧还在、本帧消失的连接保留最多 900ms（线性淡出），重新出现则取消淡出。
+    {
+        std::unordered_set<std::uint64_t> nowSet;
+        nowSet.reserve(m.conns.size() * 2 + 8);
+        for (const ConnItem& c : m.conns) nowSet.insert(ConnIdent(c));
+        for (const ConnItem& c : model_.conns) {
+            const std::uint64_t id = ConnIdent(c);
+            if (nowSet.count(id) != 0) continue;
+            bool already = false;
+            for (const FadingConn& f : fadingConns_) {
+                if (ConnIdent(f.item) == id) {
+                    already = true;
+                    break;
+                }
+            }
+            if (!already && fadingConns_.size() < 128) fadingConns_.push_back(FadingConn{ c, now_ });
+        }
+        fadingConns_.erase(std::remove_if(fadingConns_.begin(), fadingConns_.end(),
+                                          [&](const FadingConn& f) {
+                                              return nowSet.count(ConnIdent(f.item)) != 0 ||
+                                                     now_ - f.goneAt >= 900ull;
+                                          }),
+                           fadingConns_.end());
+    }
     model_ = std::move(m);
     SortModel();
+}
+
+std::uint64_t App::ConnIdent(const ConnItem& c) {
+    std::uint64_t h = 1469598103934665603ull;
+    auto mix = [&h](std::uint64_t v) {
+        for (int i = 0; i < 8; ++i) {
+            h ^= (v >> (i * 8)) & 0xFFull;
+            h *= 1099511628211ull;
+        }
+    };
+    mix(c.pid);
+    mix(c.proto);
+    mix(c.rport);
+    mix(c.lport);
+    for (unsigned char ch : c.raddr) mix(ch);
+    for (unsigned char ch : c.laddr) mix(ch);
+    for (unsigned char ch : c.name) mix(ch);
+    return h == 0 ? 1ull : h;
 }
 
 namespace {
@@ -513,7 +578,7 @@ void App::SortModel() {
         case 0: cmp = a.name.compare(b.name); break;
         case 1: cmp = CmpNum(a.live, b.live); break;
         case 2: cmp = CmpNum(a.ips, b.ips); break;
-        case 3: cmp = CmpNum(a.topPort, b.topPort); break;
+        case 3: cmp = CmpNum(a.ports, b.ports); break;
         case 4: cmp = CmpNum(a.rxRate, b.rxRate); break;
         case 5: cmp = CmpNum(a.txRate, b.txRate); break;
         case 7: cmp = CmpNum(a.tx, b.tx); break;
@@ -543,6 +608,8 @@ void App::SortModel() {
         case 7: cmp = CmpNum(a.tx, b.tx); break;
         case 8: cmp = CmpNum(a.denied, b.denied); break;
         case 9: cmp = CmpNum(a.lastTick, b.lastTick); break;
+        case 10: cmp = CmpNum(a.live, b.live); break;
+        case 11: cmp = CmpNum(a.portCount, b.portCount); break;
         default: cmp = CmpNum(a.rx, b.rx); break;
         }
         return idesc ? (cmp > 0) : (cmp < 0);
@@ -605,10 +672,10 @@ void App::DoSetMode(int mode) {
     model_.mode = mode;
     // 切换模式后明确告知影响范围，避免“以为在拦截其实只放行”的误解。
     static const char* const kDesc[5] = {
-        "拦截所有新连接并弹窗询问",
-        "默认放行，只拦截拒绝规则命中的连接",
-        "默认拦截，只放行允许规则命中的连接",
-        "只统计不拦截，拒绝规则仅记录不生效",
+        "未命中规则的连接弹窗询问；命中的规则按规则执行",
+        "未命中规则的连接默认放行；命中的规则按规则执行",
+        "未命中规则的连接默认拒绝；命中的规则按规则执行",
+        "只统计不拦截，所有连接按放行处理",
         "不拦截任何连接，仅保留流量统计",
     };
     if (mode >= 0 && mode < 5) Toast(ModeName(mode) + " · " + TR(kDesc[mode]));
@@ -651,6 +718,18 @@ void App::DoSetResolve(bool on) {
     Toast(on ? TR("已开启域名解析") : TR("已关闭域名解析，仅显示 IP"));
 }
 
+void App::DoSetObserve(bool on) {
+    if (remote_) {
+        nlohmann::json j;
+        j["cmd"] = "set_observe";
+        j["on"] = on ? 1 : 0;
+        SendCmd(j.dump());
+    } else if (runtime_) {
+        runtime_->SetObserveOnly(on);
+    }
+    Toast(on ? TR("已开启只观察（拒绝降级为放行）") : TR("已关闭只观察"));
+}
+
 void App::LoadUiPrefs() {
     std::string text, err;
     // 界面偏好固定保存在默认根目录的 ui.json，数据目录切换后依然能读到。
@@ -680,11 +759,11 @@ void App::LoadUiPrefs() {
             searchConns_ = j.value("searchConns", std::string());
             appsSortCol_ = std::clamp(j.value("appsSortCol", appsSortCol_), 0, 10);
             appsSortDesc_ = j.value("appsSortDesc", appsSortDesc_);
-            ipsSortCol_ = std::clamp(j.value("ipsSortCol", ipsSortCol_), 0, 9);
+            ipsSortCol_ = std::clamp(j.value("ipsSortCol", ipsSortCol_), 0, 11);
             ipsSortDesc_ = j.value("ipsSortDesc", ipsSortDesc_);
             connsSortCol_ = std::clamp(j.value("connsSortCol", connsSortCol_), 0, 6);
             connsSortDesc_ = j.value("connsSortDesc", connsSortDesc_);
-            portsSortCol_ = std::clamp(j.value("portsSortCol", portsSortCol_), 0, 5);
+            portsSortCol_ = std::clamp(j.value("portsSortCol", portsSortCol_), 0, 8);
             portsSortDesc_ = j.value("portsSortDesc", portsSortDesc_);
         } catch (...) {
         }
@@ -1361,6 +1440,18 @@ void App::OpenIpDetail(const std::string& ip) {
     RequestDetail(true);
 }
 
+void App::OpenPortDetail(int port) {
+    detailBackKind_ = 0;
+    page_ = 4;
+    detailKind_ = 3;
+    detailKey_ = std::to_string(port);
+    detailReq_ = 0;
+    detailTick_ = 0;
+    portDetail_ = PortDetailData();
+    portDetailScroll_ = 0.0f;
+    RequestDetail(true);
+}
+
 void App::GoBackDetail() {
     if (detailBackKind_ != 0) {
         page_ = detailBackPage_;
@@ -1382,18 +1473,27 @@ void App::RequestDetail(bool force) {
     if (remote_) {
         if (detailReq_ == 0 && client_.Connected()) {
             nlohmann::json j;
-            j["cmd"] = detailKind_ == 1 ? "app_detail" : "ip_detail";
-            if (detailKind_ == 1) j["ident"] = detailKey_;
-            else j["ip"] = detailKey_;
+            if (detailKind_ == 1) {
+                j["cmd"] = "app_detail";
+                j["ident"] = detailKey_;
+            } else if (detailKind_ == 2) {
+                j["cmd"] = "ip_detail";
+                j["ip"] = detailKey_;
+            } else {
+                j["cmd"] = "port_detail";
+                j["port"] = std::atoi(detailKey_.c_str());
+            }
             j["period"] = period_;
             j["req"] = ++reqSeq_;
             detailReq_ = reqSeq_;
             SendCmd(j.dump());
         }
     } else if (runtime_) {
-        ApplyDetailReply(detailKind_ == 1
-                             ? runtime_->AppDetailJson(detailKey_, static_cast<Period>(period_))
-                             : runtime_->IpDetailJson(detailKey_, static_cast<Period>(period_)));
+        const Period pp = static_cast<Period>(period_);
+        if (detailKind_ == 1) ApplyDetailReply(runtime_->AppDetailJson(detailKey_, pp));
+        else if (detailKind_ == 2) ApplyDetailReply(runtime_->IpDetailJson(detailKey_, pp));
+        else ApplyDetailReply(runtime_->PortDetailJson(
+                 static_cast<std::uint16_t>(std::atoi(detailKey_.c_str())), pp));
     }
 }
 
@@ -1535,6 +1635,51 @@ void App::ApplyDetailReply(const std::string& json) {
                 }
             }
             ipDetail_ = std::move(d);
+        } else if (kind == "port_detail") {
+            PortDetailData d;
+            d.ok = j.value("ok", false);
+            d.port = static_cast<std::uint16_t>(j.value("port", 0));
+            d.rx = j.value("rx", 0ull);
+            d.tx = j.value("tx", 0ull);
+            d.denied = j.value("denied", 0ull);
+            d.rxRate = j.value("rxRate", 0ull);
+            d.txRate = j.value("txRate", 0ull);
+            d.active = j.value("active", false);
+            d.limitRx = j.value("limitRx", 0u);
+            d.limitTx = j.value("limitTx", 0u);
+            d.limitHits = j.value("limitHits", 0u);
+            if (j.contains("apps") && j.at("apps").is_array()) {
+                for (const auto& x : j.at("apps")) {
+                    PortDetailData::AppRef a;
+                    a.name = x.value("name", std::string());
+                    a.path = x.value("path", std::string());
+                    a.bytes = x.value("bytes", 0ull);
+                    d.apps.push_back(std::move(a));
+                }
+            }
+            if (j.contains("ips") && j.at("ips").is_array()) {
+                for (const auto& x : j.at("ips")) {
+                    PortDetailData::IpRef p2;
+                    p2.ip = x.value("ip", std::string());
+                    p2.bytes = x.value("bytes", 0ull);
+                    d.ips.push_back(std::move(p2));
+                }
+            }
+            if (j.contains("conns") && j.at("conns").is_array()) {
+                for (const auto& x : j.at("conns")) {
+                    PortDetailData::Conn c;
+                    c.name = x.value("name", std::string());
+                    c.pid = x.value("pid", 0u);
+                    c.raddr = x.value("raddr", std::string());
+                    c.laddr = x.value("laddr", std::string());
+                    c.rport = static_cast<std::uint16_t>(x.value("rport", 0));
+                    c.lport = static_cast<std::uint16_t>(x.value("lport", 0));
+                    c.proto = static_cast<std::uint8_t>(x.value("proto", 0));
+                    c.state = static_cast<std::uint8_t>(x.value("state", 0));
+                    d.conns.push_back(std::move(c));
+                }
+            }
+            portDetail_ = std::move(d);
         }
     } catch (...) {
     }
@@ -1732,7 +1877,7 @@ void App::OnKey(int sdlKey, bool ctrl, bool shift) {
         if (page_ == 1) sc = &statsScroll_;
         else if (page_ == 2) sc = (detailKind_ == 1) ? &appDetailScroll_ : &appsScroll_;
         else if (page_ == 3) sc = (detailKind_ == 2) ? &ipDetailScroll_ : &ipsScroll_;
-        else if (page_ == 4) sc = &portsScroll_;
+        else if (page_ == 4) sc = (detailKind_ == 3) ? &portDetailScroll_ : &portsScroll_;
         else if (page_ == 5) sc = &connsScroll_;
         else if (page_ == 6) sc = &rulesScroll_;
         else if (page_ == 7) sc = &setScroll_;
@@ -2128,7 +2273,7 @@ void App::RenderSidebar(Painter& p, float w, float h) {
     p.DrawText(Font::Medium, "SimpleSnitch", 60.0f, 22.0f, kText);
     p.DrawText(Font::Small, p.Fit(Font::Small, TR("流量与连接监视器"), ui::kSidebarW - 68.0f), 60.0f, 42.0f, kFaint);
 
-    static const char* const kNav[8] = { "概览", "统计", "应用", "目标", "端口", "连接", "规则", "设置" };
+    static const char* const kNav[8] = { "概览", "统计", "应用", "IP", "端口", "连接", "规则", "设置" };
     for (int i = 0; i < 8; ++i) {
         const float y = 90.0f + i * 44.0f;
         const float x = 12.0f, ww = ui::kSidebarW - 24.0f, hh = 38.0f;
@@ -2178,7 +2323,7 @@ void App::RenderSidebar(Painter& p, float w, float h) {
 
 void App::RenderHeader(Painter& p, float x, float w, float h) {
     (void)h;
-    static const char* const kTitle[8] = { "概览", "统计", "应用", "目标", "端口", "连接", "规则", "设置" };
+    static const char* const kTitle[8] = { "概览", "统计", "应用", "IP", "端口", "连接", "规则", "设置" };
     static const char* const kSub[8] = {
         "实时流量、速率与连接概况",
         "协议、端口与流量构成分析",
@@ -2247,10 +2392,10 @@ void App::RenderModePopup(Painter& p, float x, float y, float w) {
     const float rowH = 48.0f;
     const float h = n * rowH + 12.0f;
     static const char* const kDesc[5] = {
-        "拦截所有新连接并弹窗询问",
-        "默认放行，只拦截拒绝规则命中的连接（黑名单）",
-        "默认拦截，只放行允许规则命中的连接",
-        "只统计不拦截，拒绝规则仅记录不生效",
+        "未命中规则的连接弹窗询问；命中的规则按规则执行",
+        "未命中规则的连接默认放行；命中的规则按规则执行（黑名单）",
+        "未命中规则的连接默认拒绝；命中的规则按规则执行",
+        "只统计不拦截，所有连接按放行处理",
         "不拦截任何连接，仅保留流量统计",
     };
     const bool inside = Hover(x, y, w, h) || Hover(modeBtnX_, modeBtnY_, modeBtnW_, modeBtnH_);
@@ -2334,6 +2479,7 @@ void App::Render(Painter* p, float w, float h) {
     }
     const float ch = h - contentY_ - 18.0f;
 
+    tipKind_ = 0;  // 每帧由列表页的悬浮单元格重新设置
     switch (page_) {
     case 0: RenderOverview(*p, x0, contentY_, cw, ch); break;
     case 1: RenderStats(*p, x0, contentY_, cw, ch); break;
@@ -2345,12 +2491,16 @@ void App::Render(Painter* p, float w, float h) {
         if (detailKind_ == 2) RenderIpDetail(*p, x0, contentY_, cw - 16.0f, ch);
         else RenderTargets(*p, x0, contentY_, cw, ch);
         break;
-    case 4: RenderPorts(*p, x0, contentY_, cw, ch); break;
+    case 4:
+        if (detailKind_ == 3) RenderPortDetail(*p, x0, contentY_, cw - 16.0f, ch);
+        else RenderPorts(*p, x0, contentY_, cw, ch);
+        break;
     case 5: RenderConnections(*p, x0, contentY_, cw, ch); break;
     case 6: RenderRules(*p, x0, contentY_, cw, ch); break;
     default: RenderSettings(*p, x0, contentY_, cw, ch); break;
     }
 
+    RenderHoverTip(*p);
     if (modeOpen_) RenderModePopup(*p, modeBtnX_, modeBtnY_ + modeBtnH_ + 6.0f, modeBtnW_);
     RenderLimitModal(*p, w, h);
     RenderContextMenu(*p, w, h);
@@ -2646,8 +2796,7 @@ void App::RunPaletteItem(const PaletteItem& it) {
         return;
     }
     if (it.kind == 3) {
-        SwitchPage(4);
-        searchPorts_ = it.key;
+        OpenPortDetail(std::atoi(it.key.c_str()));
         return;
     }
     if (it.kind == 4) {
@@ -2691,7 +2840,7 @@ void App::RenderPalette(Painter& p, float w, float h) {
         p.DrawTextCenter(Font::Body, TR("没有匹配的结果"), px + pw * 0.5f, listY + 40.0f, kFaint);
     }
     p.PushClip(px + 8.0f, listY, pw - 16.0f, maxRows * rowH);
-    static const char* const kTag[5] = { "命令", "应用", "目标", "端口", "规则" };
+    static const char* const kTag[5] = { "命令", "应用", "IP", "端口", "规则" };
     const Color tagCol[5] = { kAccent, kText, kText, kText, kText };
     for (int i = 0; i < n && i < maxRows; ++i) {
         const PaletteItem& it = items[static_cast<std::size_t>(i)];
@@ -2718,6 +2867,113 @@ void App::RenderPalette(Painter& p, float w, float h) {
     }
     p.PopClip();
     p.DrawText(Font::Small, TR("↑↓ 选择 · Enter 执行 · Esc 关闭"), px + 18.0f, py + ph - 24.0f, kFaint);
+}
+
+void App::NoteHoverBrief(int kind, int metric, const std::string& key, const std::string& title) {
+    tipKind_ = kind;
+    tipMetric_ = metric;
+    tipKey_ = key;
+    tipTitle_ = title;
+    RequestBrief(kind, key);
+}
+
+void App::RequestBrief(int kind, const std::string& key) {
+    if (kind == 0 || key.empty()) return;
+    const std::string ck = std::to_string(kind) + "|" + key;
+    BriefCache& bc = briefCache_[ck];
+    if ((bc.ready && now_ - bc.tick < 4000ull) || bc.loading) return;
+    if (remote_) {
+        if (!client_.Connected() || briefReq_ != 0) return;  // 同时只挂一个请求，避免刷屏
+        nlohmann::json j;
+        j["cmd"] = "brief";
+        j["kind"] = kind;
+        j["key"] = key;
+        j["req"] = ++reqSeq_;
+        briefReq_ = reqSeq_;
+        briefPendingKey_ = ck;
+        bc.loading = true;
+        SendCmd(j.dump());
+    } else if (runtime_) {
+        bc.loading = true;
+        ApplyBriefJson(runtime_->BriefJson(kind, key));
+    }
+}
+
+void App::ApplyBriefJson(const std::string& raw) {
+    try {
+        const nlohmann::json j = nlohmann::json::parse(raw);
+        const int kind = j.value("hoverKind", 0);
+        const std::string key = j.value("hoverKey", std::string());
+        if (kind == 0 || key.empty()) return;
+        const std::string ck = std::to_string(kind) + "|" + key;
+        BriefCache& bc = briefCache_[ck];
+        auto readList = [&j](const char* name, std::vector<std::string>* out) {
+            out->clear();
+            if (j.contains(name) && j.at(name).is_array()) {
+                for (const auto& x : j.at(name)) out->push_back(x.get<std::string>());
+            }
+        };
+        readList("ips", &bc.ips);
+        readList("ports", &bc.ports);
+        readList("apps", &bc.apps);
+        readList("conns", &bc.conns);
+        bc.ready = true;
+        bc.loading = false;
+        bc.tick = now_;
+        if (briefPendingKey_ == ck) {
+            briefReq_ = 0;
+            briefPendingKey_.clear();
+        }
+        if (briefCache_.size() > 96) {
+            for (auto it = briefCache_.begin(); it != briefCache_.end();) {
+                if (it->first != ck && (it->second.tick == 0 || now_ - it->second.tick > 60000ull))
+                    it = briefCache_.erase(it);
+                else
+                    ++it;
+            }
+            if (briefCache_.size() > 96) briefCache_.clear();
+        }
+    } catch (...) {
+    }
+}
+
+void App::RenderHoverTip(Painter& p) {
+    if (tipKind_ == 0) return;
+    const std::string ck = std::to_string(tipKind_) + "|" + tipKey_;
+    const auto it = briefCache_.find(ck);
+    std::vector<std::string> shown;
+    if (it != briefCache_.end() && it->second.ready && now_ - it->second.tick < 4000ull) {
+        const BriefCache& bc = it->second;
+        const std::vector<std::string>* src = &bc.conns;
+        if (tipMetric_ == 1) src = &bc.ips;
+        else if (tipMetric_ == 2) src = &bc.ports;
+        else if (tipMetric_ == 3) src = &bc.apps;
+        const int n = std::min<int>(static_cast<int>(src->size()), 8);
+        for (int i = 0; i < n; ++i) shown.push_back((*src)[static_cast<std::size_t>(i)]);
+        if (src->empty()) shown.push_back(TR("暂无明细"));
+        else if (static_cast<int>(src->size()) > n)
+            shown.push_back(std::string("… +") + std::to_string(static_cast<int>(src->size()) - n));
+    } else {
+        shown.push_back(TR("加载中…"));
+    }
+    const float maxW = 360.0f;
+    const float pad = 12.0f, lineH = 20.0f, headH = 26.0f;
+    const float bw = maxW;
+    const float bh = pad * 2.0f + headH + static_cast<float>(shown.size()) * lineH;
+    float bx = in_.mx + 18.0f;
+    float by = in_.my + 16.0f;
+    if (bx + bw > w_ - 8.0f) bx = w_ - bw - 8.0f;
+    if (by + bh > h_ - 8.0f) by = h_ - bh - 8.0f;
+    if (bx < 8.0f) bx = 8.0f;
+    if (by < 8.0f) by = 8.0f;
+    p.FillRoundRect(bx, by + 3.0f, bw, bh, 10.0f, kShadow);
+    p.FillRoundRect(bx, by, bw, bh, 10.0f, kCard);
+    p.StrokeRoundRect(bx, by, bw, bh, 10.0f, 1.0f, kBorderHi);
+    p.DrawText(Font::Small, p.Fit(Font::Small, tipTitle_, bw - pad * 2.0f), bx + pad, by + pad, kDim);
+    for (std::size_t i = 0; i < shown.size(); ++i) {
+        p.DrawText(Font::Small, p.Fit(Font::Small, shown[i], bw - pad * 2.0f), bx + pad,
+                   by + pad + headH + static_cast<float>(i) * lineH, kText);
+    }
 }
 
 void App::RenderPromptModal(Painter& p, float w, float h) {

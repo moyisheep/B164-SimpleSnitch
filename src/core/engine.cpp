@@ -118,7 +118,7 @@ std::uint32_t Engine::Pump(std::uint32_t maxEvents, std::uint64_t nowTick) {
         const std::uint64_t key = FlowKey(ev.flow);
         FilterAction cached = FilterAction::Ask;
         std::uint64_t cachedRule = SSN_INVALID_ID;
-        if (mode_ == AppMode::Alert && cache_.Lookup(key, nowTick, &cached, &cachedRule)) {
+        if (cache_.Lookup(key, nowTick, &cached, &cachedRule)) {
             if (cachedRule != SSN_INVALID_ID && set_) set_->BumpHit(cachedRule, nowTick);
             FlowVerdict v;
             v.filter = cached;
@@ -205,16 +205,30 @@ bool Engine::Answer(std::uint64_t token, const Decision& d, std::uint64_t nowTic
 FlowVerdict Engine::Decide(const FlowEvent& ev) {
     FlowVerdict v;
     std::shared_ptr<const CompiledRules> snap = table_ ? table_->Read() : nullptr;
-    if (!snap || snap->Empty()) {
-        v.filter = set_ ? set_->DefaultFilter() : FilterAction::Ask;
-        v.needsAsk = (v.filter == FilterAction::Ask);
-        return v;
+    if (snap && !snap->Empty()) {
+        ProcRef p = MakeProc(ev);
+        MatchCtx ctx;
+        ctx.profileTag = set_ ? set_->Profile() : kProfileAny;
+        ctx.hasHostName = !ev.flow.host.empty();
+        v = snap->Match(ev.flow, p, ctx);
     }
-    ProcRef p = MakeProc(ev);
-    MatchCtx ctx;
-    ctx.profileTag = set_ ? set_->Profile() : kProfileAny;
-    ctx.hasHostName = !ev.flow.host.empty();
-    v = snap->Match(ev.flow, p, ctx);
+    if (!v.matched) {
+        // 模式只决定“未命中任何规则”的流量默认怎么处理；已命中的规则一律按规则自身的动作执行。
+        const FilterAction def = (mode_ == AppMode::Alert)       ? FilterAction::Ask
+                                 : (mode_ == AppMode::SilentDeny) ? FilterAction::Deny
+                                                                  : FilterAction::Allow;
+        v.filter = def;
+        v.filterRuleId = SSN_INVALID_ID;
+        v.needsAsk = (def == FilterAction::Ask);
+    }
+    // 只观察 / 关闭：不拦截、不弹窗（拒绝与询问都降级为放行）。
+    if (mode_ == AppMode::Observe || mode_ == AppMode::Off) {
+        if (v.filter == FilterAction::Deny || v.needsAsk) {
+            v.filter = FilterAction::Allow;
+            v.needsAsk = false;
+            v.degraded = true;
+        }
+    }
     if (set_ && set_->ObserveOnly() && v.filter == FilterAction::Deny) {
         v.filter = FilterAction::Allow;
         v.degraded = true;
@@ -229,15 +243,14 @@ bool Engine::PendingAt(std::size_t i, PromptReq* out) const {
 }
 
 void Engine::AutoDecide(FlowVerdict* v) {
-    if (mode_ == AppMode::SilentAllow || mode_ == AppMode::Observe ||
-        mode_ == AppMode::Off) {
+    if (!v || !v->needsAsk) return;
+    // 只有只观察/关闭模式会把询问降级为放行；其余模式下询问（无论是规则里的“询问”还是
+    // Alert 模式的默认询问）都应弹窗，规则动作优先于模式默认。
+    if (mode_ == AppMode::Observe || mode_ == AppMode::Off) {
         v->filter = FilterAction::Allow;
-    } else if (mode_ == AppMode::SilentDeny) {
-        v->filter = FilterAction::Deny;
-    } else {
-        return;
+        v->needsAsk = false;
+        v->degraded = true;
     }
-    v->needsAsk = false;
 }
 
 void Engine::Ask(const FlowEvent& ev, std::uint64_t nowTick) {

@@ -121,26 +121,55 @@ void WfpBackend::PushEventLocked(AppEnt& e, std::uint64_t key, const void* hdrv,
     flows_->TryPush(ev);
 }
 
-// Alert/SilentDeny 挂兜底块，其余模式摘除。SilentAllow 下已允许程序保留
-// PERMIT filter（无害，且重开 Alert 时免重复询问）。
+// 记录当前模式；兜底块的有无由装配层按“模式 + 规则里是否有询问规则”通过 SetDefaultBlock 控制。
+// SilentAllow 下已允许程序保留 PERMIT filter（无害，且切换模式时免重复询问）。
 void WfpBackend::SetMode(AppMode mode) {
     mode_.store(mode, std::memory_order_relaxed);
+}
+
+void WfpBackend::SetDefaultBlock(bool on) {
     std::lock_guard<std::mutex> lk(mu_);
     if (engine_ == nullptr) return;
-    const bool block = strict_ && (mode == AppMode::Alert || mode == AppMode::SilentDeny) &&
-                       observeOnly_.load(std::memory_order_relaxed) == 0;
-    if (block && !blockOn_) {
-        InstallDefaultBlockLocked();
-    } else if (!block && blockOn_) {
+    if (on && !blockOn_) {
+        if (!InstallDefaultBlockLocked()) SSN_LOGW("wfp install default block failed");
+    } else if (!on && blockOn_) {
         RemoveDefaultBlockLocked();
     }
 }
 
-// 引擎判定 → PERMIT filter。Answer 路径里 Resolve 已把 state 置 1、计数已清，
-// 这里只补 filter；规则/缓存直接 Allow 的路径（无 Resolve）在此完成全部记账。
-void WfpBackend::OnVerdict(const FlowEvent& ev, const FlowVerdict& v) {
-    if (v.filter != FilterAction::Allow || ev.flow.pathHash == 0) return;
+void WfpBackend::OnRulesChanged() {
     std::lock_guard<std::mutex> lk(mu_);
+    // 规则变化后，之前按旧规则/默认动作被拒的程序需要重新评估：清掉 state=2 的表项，
+    // 下次被兜底块拦下时会再次走引擎判定（引擎缓存也在 PublishRules 里失效了）。
+    for (std::unordered_map<std::uint64_t, AppEnt>::iterator it = apps_.begin(); it != apps_.end();) {
+        AppEnt& e = it->second;
+        if (e.state == 2) {
+            DelFilterLocked(e.id4);
+            DelFilterLocked(e.id6);
+            FreeBlobLocked(e);
+            it = apps_.erase(it);
+        } else {
+            ++it;
+        }
+    }
+}
+
+// 引擎判定 → PERMIT filter（Deny 判定则把待决表项收尾为拒绝，不放行）。
+// Answer 路径里 Resolve 已把 state 置 1、计数已清，这里只补 filter；规则/缓存直接
+// Allow 的路径（无 Resolve）在此完成全部记账。
+void WfpBackend::OnVerdict(const FlowEvent& ev, const FlowVerdict& v) {
+    if (ev.flow.pathHash == 0) return;
+    std::lock_guard<std::mutex> lk(mu_);
+    if (v.filter != FilterAction::Allow) {
+        std::unordered_map<std::uint64_t, AppEnt>::iterator it = apps_.find(ev.flow.pathHash);
+        if (it != apps_.end() && it->second.state == 0) {
+            it->second.state = 2;
+            it->second.sinceMs = NowMs();
+            blockedApps_.fetch_sub(1, std::memory_order_relaxed);
+            ++dropApps_;
+        }
+        return;
+    }
     AppEnt& e = apps_[ev.flow.pathHash];
     if (e.blob == nullptr) {
         if (e.pathUtf8.empty()) e.pathUtf8 = ev.path;
@@ -183,9 +212,10 @@ void WfpBackend::HandleEvent(const void* evv) {
     const std::uint64_t key = ntPath.empty() ? 0 : HashPathLower(ntPath);
     if (key == 0) { ++noBlob_; return; }
     const AppMode m = mode_.load(std::memory_order_relaxed);
+    const bool observeOnly = observeOnly_.load(std::memory_order_relaxed) != 0;
     std::lock_guard<std::mutex> lk(mu_);
     const std::uint64_t fid = ev->classifyDrop->filterId;
-    // 兜底块产生的事件走"询问/放行"流程；黑名单 BLOCK 产生的只记账。
+    // 兜底块产生的事件走“规则/默认动作 + 询问”流程；黑名单 BLOCK 产生的只记账。
     const bool ownDefault = blockOn_ && (fid == g4_ || fid == g6_);
     if (paceByFilter_.count(fid) != 0) return;  // 限速节流造成的丢弃：不记账不询问
     if (!ownDefault) {
@@ -199,7 +229,9 @@ void WfpBackend::HandleEvent(const void* evv) {
         const std::uint64_t now = NowMs();
         const bool reask = (e.state == 2 || (e.state == 0 && e.token == 0)) &&
                            now - e.sinceMs >= kAskCooloffMs;
-        if (!reask || m != AppMode::Alert) return;  // 冷却内/非 Alert：静默保持阻断
+        // 默认放行/默认拒绝下，已拒绝的程序保持阻断；只有 Alert（默认询问）或
+        // SilentAllow 下存在询问规则时，冷却到期后才重新交给引擎评估。
+        if (!reask || (m != AppMode::Alert && m != AppMode::SilentAllow)) return;
         e.state = 0;
         e.sinceMs = now;
         ++blockedApps_;
@@ -211,23 +243,21 @@ void WfpBackend::HandleEvent(const void* evv) {
     CopyBlobLocked(e, &h.appId);
     FillProcInfoLocked(e, &h);
     e.sinceMs = NowMs();
-    if (m == AppMode::Alert && observeOnly_.load(std::memory_order_relaxed) == 0) {
+    const bool observe = observeOnly || m == AppMode::Observe || m == AppMode::Off;
+    if (blockOn_ && !observe) {
+        // 兜底块在位（Alert / SilentDeny / 有询问规则的 SilentAllow）：新程序交给引擎，
+        // 由“已设规则优先、未命中按模式默认”决定放行、拒绝或弹窗询问。
         e.state = 0;
         ++blockedApps_;
         PushEventLocked(e, key, &h, true);
-    } else if (m == AppMode::SilentDeny) {
-        e.state = 2;
-        ++dropApps_;
+    } else if (AddFilterLocked(e, true, true, &e.id4)) {
+        // 兜底块不在位（Observe/Off/无规则默认放行）仍收到 drop = 模式切换竞态：放行收尾。
+        AddFilterLocked(e, false, true, &e.id6);
+        e.state = 1;
+        ++permittedApps_;
     } else {
-        // SilentAllow/Observe/Off 下仍收到兜底块 drop = 模式切换竞态：放行收尾。
-        if (AddFilterLocked(e, true, true, &e.id4)) {
-            AddFilterLocked(e, false, true, &e.id6);
-            e.state = 1;
-            ++permittedApps_;
-        } else {
-            e.state = 2;  // 造不出 permit：保守记为拒绝，避免刷屏
-            ++dropApps_;
-        }
+        e.state = 2;  // 造不出 permit：保守记为拒绝，避免刷屏
+        ++dropApps_;
     }
     apps_[key] = std::move(e);
     EvictLocked();

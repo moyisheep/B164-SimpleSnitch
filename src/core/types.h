@@ -183,6 +183,8 @@ struct FlowVerdict {
     std::uint64_t notifyRuleId = SSN_INVALID_ID;
     bool needsAsk = false;
     bool degraded = false;
+    // 是否有规则命中；未命中时由当前模式决定默认动作（询问/放行/拒绝）。
+    bool matched = false;
 };
 
 struct Decision {

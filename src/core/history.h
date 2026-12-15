@@ -154,6 +154,10 @@ public:
     bool QueryAppTotals(int limit, Period period, std::vector<HistoryAppTotal>* out);
     bool QueryTargetTotals(int limit, Period period, std::vector<HistoryTargetTotal>* out);
     bool QueryPortTotals(int limit, Period period, std::vector<HistoryPortTotal>* out);
+    // 端口详情：单个端口在周期内的汇总（含未落盘增量）与使用该端口的应用排行。
+    bool QueryPortTotal(std::uint16_t port, Period period, HistoryPortTotal* out);
+    bool QueryPortApps(std::uint16_t port, int limit, Period period,
+                       std::vector<HistoryAppRefTotal>* out);
     bool QueryAppTotal(const std::string& ident, Period period, HistoryAppTotal* out);
     bool QueryTargetTotal(const std::string& ip, Period period, HistoryTargetTotal* out);
 

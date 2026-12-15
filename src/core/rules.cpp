@@ -173,6 +173,7 @@ FlowVerdict CompiledRules::Match(const Flow& f, const ProcRef& p, const MatchCtx
             best[2] = cr.score; v.notifyRuleId = cr.rule.id;
         }
     }
+    v.matched = (best[0] >= 0);
     v.needsAsk = (v.filter == FilterAction::Ask);
     return v;
 }

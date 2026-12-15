@@ -58,7 +58,7 @@ public:
 private:
     struct AppRow {
         std::string name, path;
-        std::uint32_t pid = 0, live = 0, ips = 0, flows = 0;
+        std::uint32_t pid = 0, live = 0, ips = 0, flows = 0, ports = 0;
         std::uint16_t topPort = 0, topPort2 = 0;
         std::uint64_t tx = 0, rx = 0, txRate = 0, rxRate = 0, denied = 0, lastTick = 0;
         std::uint32_t limitRx = 0, limitTx = 0, limitHits = 0;  // KB/s（0 不限）与触发次数
@@ -69,12 +69,14 @@ private:
         std::string ip, host;
         std::uint32_t apps = 0;
         std::uint32_t limitHits = 0;
+        std::uint32_t live = 0, portCount = 0;
         std::uint16_t topPort = 0, topPort2 = 0;
         std::uint64_t tx = 0, rx = 0, txRate = 0, rxRate = 0, denied = 0, lastTick = 0;
     };
     struct PortRow {
         std::uint16_t port = 0;
         std::uint32_t apps = 0;
+        std::uint32_t ips = 0, live = 0;
         std::uint64_t tx = 0, rx = 0, tcpBytes = 0, udpBytes = 0, denied = 0, lastTick = 0;
     };
     struct ConnItem {
@@ -82,6 +84,10 @@ private:
         std::uint32_t pid = 0;
         std::uint16_t rport = 0, lport = 0;
         std::uint8_t state = 0, proto = 0;
+    };
+    struct FadingConn {
+        ConnItem item;
+        std::uint64_t goneAt = 0;
     };
     struct PromptItem {
         std::uint64_t token = 0;
@@ -178,6 +184,25 @@ private:
         std::vector<DetailRecent> recent;
     };
 
+    struct PortDetailData {
+        bool ok = false, active = false;
+        std::uint16_t port = 0;
+        std::uint64_t rx = 0, tx = 0, denied = 0, rxRate = 0, txRate = 0;
+        std::uint32_t limitRx = 0, limitTx = 0, limitHits = 0;
+        struct AppRef { std::string name, path; std::uint64_t bytes = 0; };
+        struct IpRef { std::string ip; std::uint64_t bytes = 0; };
+        struct Conn { std::string name, raddr, laddr; std::uint32_t pid = 0; std::uint16_t rport = 0, lport = 0; std::uint8_t proto = 0, state = 0; };
+        std::vector<AppRef> apps;
+        std::vector<IpRef> ips;
+        std::vector<Conn> conns;
+    };
+    // 悬浮明细缓存（按 应用/IP/端口 按需查询）
+    struct BriefCache {
+        std::uint64_t tick = 0;
+        bool ready = false, loading = false;
+        std::vector<std::string> ips, ports, apps, conns;
+    };
+
     struct LimitRow {
         int kind = 0;  // 0 应用 1 目标 2 端口
         std::string key;
@@ -193,6 +218,7 @@ private:
     // ---- 数据 ----
     void FromSnapshot(const UiSnapshot& s);
     void SortModel();
+    static std::uint64_t ConnIdent(const ConnItem& c);
     void ApplyRulesText(const std::string& json);
     void PushRules();
     void DoSetMode(int mode);
@@ -200,6 +226,7 @@ private:
     void DoEmergency();
     void DoReset();
     void DoSetResolve(bool on);
+    void DoSetObserve(bool on);
     void DoSetPeriod(int p);
     void DoSetScale(int pref);
     void DoSetDbCompress(bool on);
@@ -225,7 +252,13 @@ private:
     void SaveUiPrefs();
     void OpenAppDetail(const std::string& ident);
     void OpenIpDetail(const std::string& ip);
+    void OpenPortDetail(int port);
     void GoBackDetail();
+    // 悬浮明细：metric 0=连接 1=IP 2=端口 3=应用
+    void NoteHoverBrief(int kind, int metric, const std::string& key, const std::string& title);
+    void RequestBrief(int kind, const std::string& key);
+    void ApplyBriefJson(const std::string& raw);
+    void RenderHoverTip(Painter& p);
     void RequestDetail(bool force);
     void ApplyDetailReply(const std::string& json);
     void DoAnswer(std::uint64_t token, int action, int kind, std::uint64_t ttl, bool narrow);
@@ -248,6 +281,7 @@ private:
     void RenderTargets(Painter& p, float x, float y, float w, float h);
     void RenderIpDetail(Painter& p, float x, float y, float w, float h);
     void RenderPorts(Painter& p, float x, float y, float w, float h);
+    void RenderPortDetail(Painter& p, float x, float y, float w, float h);
     void RenderConnections(Painter& p, float x, float y, float w, float h);
     void RenderRules(Painter& p, float x, float y, float w, float h);
     void RenderSettings(Painter& p, float x, float y, float w, float h);
@@ -438,6 +472,22 @@ private:
     std::string detailBackKey_;
     AppDetailData appDetail_;
     IpDetailData ipDetail_;
+    PortDetailData portDetail_;
+    float portDetailScroll_ = 0.0f;
+    int portDetAppCol_ = 1;
+    bool portDetAppDesc_ = true;
+    int portDetIpCol_ = 1;
+    bool portDetIpDesc_ = true;
+    int portDetConnCol_ = 1;
+    bool portDetConnDesc_ = true;
+    // 刚消失的连接保留短时间做淡出（线性衰减，最多 128 条）
+    std::vector<FadingConn> fadingConns_;
+    // 悬浮明细状态
+    std::unordered_map<std::string, BriefCache> briefCache_;
+    int tipKind_ = 0, tipMetric_ = 0;
+    std::string tipKey_, tipTitle_;
+    int briefReq_ = 0;
+    std::string briefPendingKey_;
 };
 
 }  // namespace ssn

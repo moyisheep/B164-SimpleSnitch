@@ -1465,6 +1465,97 @@ bool HistoryDb::QueryPortTotals(int limit, Period period, std::vector<HistoryPor
     return true;
 }
 
+bool HistoryDb::QueryPortTotal(std::uint16_t port, Period period, HistoryPortTotal* out) {
+    if (!out) return false;
+    *out = HistoryPortTotal();
+    out->port = port;
+    if (!db_ || !schemaOk_) return false;
+    const std::int64_t sec = static_cast<std::int64_t>(std::time(nullptr));
+    const std::int64_t fromDay = PeriodStartDay(period, sec);
+    const std::int64_t today = LocalDayKey(sec);
+    Stmt q(db_,
+           "SELECT COALESCE(SUM(rx),0), COALESCE(SUM(tx),0), COALESCE(SUM(denied),0), COALESCE(MAX(day),0),"
+           " COALESCE((SELECT COUNT(DISTINCT p.app_id) FROM app_port_day p"
+           " WHERE p.port=port_day.port AND p.day>=?2),0)"
+           " FROM port_day WHERE port=?1 AND day>=?2");
+    q.BindI64(1, static_cast<std::int64_t>(port));
+    q.BindI64(2, fromDay);
+    if (q.Step()) {
+        out->rx = static_cast<std::uint64_t>(q.ColI64(0));
+        out->tx = static_cast<std::uint64_t>(q.ColI64(1));
+        out->denied = static_cast<std::uint64_t>(q.ColI64(2));
+        out->lastDay = q.ColI64(3);
+        out->apps = static_cast<std::uint32_t>(q.ColI64(4));
+    }
+    const auto pit = pendingPorts_.find(port);
+    if (pit != pendingPorts_.end()) {
+        out->rx += pit->second.rx;
+        out->tx += pit->second.tx;
+        out->denied += pit->second.denied;
+        if (out->lastDay < today) out->lastDay = today;
+    }
+    return true;
+}
+
+bool HistoryDb::QueryPortApps(std::uint16_t port, int limit, Period period,
+                              std::vector<HistoryAppRefTotal>* out) {
+    if (!out) return false;
+    out->clear();
+    if (!db_ || !schemaOk_) return false;
+    if (limit < 1) limit = 1;
+    if (limit > 64) limit = 64;
+    const std::int64_t sec = static_cast<std::int64_t>(std::time(nullptr));
+    const std::int64_t fromDay = PeriodStartDay(period, sec);
+    const std::int64_t today = LocalDayKey(sec);
+    {
+        Stmt q(db_,
+               "SELECT a.name, a.path, COALESCE(SUM(d.rx+d.tx),0), COALESCE(MAX(d.day),0)"
+               " FROM app_port_day d JOIN app a ON a.id=d.app_id"
+               " WHERE d.port=?1 AND d.day>=?2 GROUP BY d.app_id"
+               " ORDER BY SUM(d.rx+d.tx) DESC LIMIT ?3");
+        q.BindI64(1, static_cast<std::int64_t>(port));
+        q.BindI64(2, fromDay);
+        q.BindI64(3, limit);
+        while (q.Step()) {
+            HistoryAppRefTotal t;
+            t.name = q.ColText(0);
+            t.path = q.ColText(1);
+            t.rx = static_cast<std::uint64_t>(q.ColI64(2));
+            t.lastDay = q.ColI64(3);
+            out->push_back(std::move(t));
+        }
+    }
+    // 合并当前分钟未落盘增量（app_port_day 的字节累计记在 rx 列）。
+    for (const auto& kv : pendingAppPorts_) {
+        const AppPortDelta& e = kv.second;
+        if (e.port != port) continue;
+        const std::string low = LowerCopy(e.appPath.empty() ? e.appName : e.appPath);
+        bool found = false;
+        for (HistoryAppRefTotal& t : *out) {
+            if (LowerCopy(t.path.empty() ? t.name : t.path) != low) continue;
+            t.rx += e.rx + e.tx;
+            t.denied += e.denied;
+            if (t.lastDay < today) t.lastDay = today;
+            found = true;
+            break;
+        }
+        if (!found) {
+            HistoryAppRefTotal t;
+            t.name = e.appName;
+            t.path = e.appPath;
+            t.rx = e.rx + e.tx;
+            t.denied = e.denied;
+            t.lastDay = today;
+            out->push_back(std::move(t));
+        }
+    }
+    std::sort(out->begin(), out->end(), [](const HistoryAppRefTotal& a, const HistoryAppRefTotal& b) {
+        return (a.rx + a.tx) > (b.rx + b.tx);
+    });
+    if (static_cast<int>(out->size()) > limit) out->resize(static_cast<std::size_t>(limit));
+    return true;
+}
+
 bool HistoryDb::QueryAppTargets(const std::string& ident, int limit, Period period,
                                 std::vector<HistoryPairTotal>* out) {
     if (!out) return false;

@@ -475,7 +475,14 @@ void TrafficStore::Record(const TrafficDelta& d, std::uint64_t now) {
     AddUniqueIp(a->ipList, d.raddr, 64);
     AddPort(a->ports, d.rport, bytes);
     AddPort(ip->ports, d.rport, bytes);
-    if (pt) AddUniqueKey(pt->appKeys, appKey, 32);
+    if (d.rport != 0) {
+        a->portSet.insert(d.rport);
+        ip->portSet.insert(d.rport);
+    }
+    if (pt) {
+        AddUniqueKey(pt->appKeys, appKey, 32);
+        pt->ipSet.insert(d.raddr);
+    }
 
     const std::uint64_t pk = PairKey(appKey, d.raddr);
     auto pit = pairIdx_.find(pk);
@@ -672,6 +679,7 @@ void TrafficStore::CollectApps(std::vector<TrafficAppRow>* out) const {
         r.lastTick = a->lastTick;
         r.ips = static_cast<std::uint32_t>(a->ipList.size());
         r.flows = static_cast<std::uint32_t>(a->flows);
+        r.ports = static_cast<std::uint32_t>(a->portSet.size());
         TopPorts(a->ports, &r.topPort, &r.topPort2);
         // 最近 60 秒下采样到 kAppSparkPoints 个桶（每桶取均值）。
         const int n = a->histCount;
@@ -721,6 +729,7 @@ void TrafficStore::CollectIps(std::vector<TrafficIpRow>* out) const {
         r.denied = e->denied;
         r.lastTick = e->lastTick;
         r.apps = static_cast<std::uint32_t>(e->appKeys.size());
+        r.portCount = static_cast<std::uint32_t>(e->portSet.size());
         TopPorts(e->ports, &r.topPort, &r.topPort2);
         out->push_back(std::move(r));
     }
@@ -746,6 +755,7 @@ void TrafficStore::CollectPorts(std::vector<TrafficPortRow>* out) const {
         TrafficPortRow r;
         r.port = e->port;
         r.apps = static_cast<std::uint32_t>(e->appKeys.size());
+        r.ips = static_cast<std::uint32_t>(e->ipSet.size());
         r.tx = e->tx;
         r.rx = e->rx;
         r.tcpBytes = e->tcpBytes;
@@ -889,6 +899,28 @@ void TrafficStore::CollectAppPorts(std::vector<TrafficAppPortFlat>* out) const {
             out->push_back(std::move(r));
         }
     }
+}
+
+void TrafficStore::PortIps(std::uint16_t port,
+                           std::vector<std::pair<std::string, std::uint64_t>>* out) const {
+    if (!out) return;
+    out->clear();
+    for (const PairEnt& p : pairs_) {
+        if (p.rport != port) continue;
+        const std::uint64_t bytes = p.tx + p.rx;
+        bool found = false;
+        for (auto& kv : *out) {
+            if (kv.first == p.ipStr) {
+                kv.second += bytes;
+                found = true;
+                break;
+            }
+        }
+        if (!found) out->emplace_back(p.ipStr, bytes);
+    }
+    std::sort(out->begin(), out->end(),
+              [](const std::pair<std::string, std::uint64_t>& a,
+                 const std::pair<std::string, std::uint64_t>& b) { return a.second > b.second; });
 }
 
 void TrafficStore::HistCopy(float* rx, float* tx, std::size_t cap) const {

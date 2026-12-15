@@ -9,6 +9,7 @@
 #include <memory>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 #include "backend.h"
@@ -56,6 +57,7 @@ struct TrafficAppRow {
     std::uint64_t lastTick = 0;
     std::uint32_t ips = 0;    // 去重远端 IP 数
     std::uint32_t flows = 0;  // 判定流数
+    std::uint32_t ports = 0;  // 去重远端端口数
     std::uint16_t topPort = 0;
     std::uint16_t topPort2 = 0;
     std::uint32_t sparkRx[kAppSparkPoints] = {};
@@ -72,6 +74,7 @@ struct TrafficIpRow {
     std::uint64_t denied = 0;
     std::uint64_t lastTick = 0;
     std::uint32_t apps = 0;
+    std::uint32_t portCount = 0;  // 去重远端端口数
     std::uint16_t topPort = 0;
     std::uint16_t topPort2 = 0;
 };
@@ -79,6 +82,7 @@ struct TrafficIpRow {
 struct TrafficPortRow {
     std::uint16_t port = 0;
     std::uint32_t apps = 0;
+    std::uint32_t ips = 0;  // 去重远端 IP 数
     std::uint64_t tx = 0;
     std::uint64_t rx = 0;
     std::uint64_t txRate = 0;
@@ -181,6 +185,8 @@ public:
     // ident 可为应用完整路径（不区分大小写）、exe 名称或内部 key。
     bool AppDetail(const std::string& ident, TrafficAppDetail* out) const;
     bool IpDetail(const std::string& ipText, TrafficIpDetail* out) const;
+    // 某远端端口在本次会话里访问过的去重 IP 与累计字节（降序）。
+    void PortIps(std::uint16_t port, std::vector<std::pair<std::string, std::uint64_t>>* out) const;
 
     std::uint64_t TxRate() const { return txRate_; }
     std::uint64_t RxRate() const { return rxRate_; }
@@ -218,6 +224,7 @@ private:
         std::uint64_t lastTick = 0;
         std::vector<IpAddr> ipList;     // 去重远端 IP（上限 64）
         std::vector<PortCount> ports;   // 端口字节排行（上限 8）
+        std::unordered_set<std::uint16_t> portSet;  // 去重远端端口（精确计数）
         float histRx[kAppHistSec] = { 0 };
         float histTx[kAppHistSec] = { 0 };
         std::uint8_t histHead = 0;
@@ -233,6 +240,7 @@ private:
         std::uint64_t lastTick = 0;
         std::vector<std::uint64_t> appKeys;
         std::vector<PortCount> ports;
+        std::unordered_set<std::uint16_t> portSet;  // 去重远端端口（精确计数）
         mutable std::string host;             // DNS 命中缓存（带 TTL，避免每次采集都加锁查询）
         mutable std::uint64_t hostExpireMs = 0;
     };
@@ -245,6 +253,7 @@ private:
         std::uint64_t denied = 0;
         std::uint64_t lastTick = 0;
         std::vector<std::uint64_t> appKeys;
+        std::unordered_set<IpAddr, IpAddrHash> ipSet;  // 去重远端 IP（精确计数）
     };
     struct PairEnt {
         std::uint64_t appKey = 0;

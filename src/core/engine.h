@@ -75,7 +75,11 @@ public:
     void Attach(RuleSet* set, RuleTable* table, IFirewallBackend* backend,
                 Ring<FlowEvent>* flows, Ring<PromptReq>* prompts);
     void SetHooks(const EngineHooks& h) { hooks_ = h; }
-    void SetMode(AppMode m) { mode_ = m; }
+    void SetMode(AppMode m) {
+        if (m == mode_) return;
+        mode_ = m;
+        cache_.Clear();  // 默认动作随模式变化：清掉按旧模式缓存的判定
+    }
     AppMode Mode() const { return mode_; }
     void SetAskTimeoutMs(std::uint64_t ms) { askTimeoutMs_ = ms ? ms : 1; }
     void SetCacheTtlSec(std::uint64_t s) { cacheTtlSec_ = s ? s : 1; }

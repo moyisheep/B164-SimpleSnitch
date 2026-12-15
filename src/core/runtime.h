@@ -39,6 +39,8 @@ public:
 
     void SetMode(AppMode m);
     AppMode Mode() const { return engine_.Mode(); }
+    // 只观察开关（配置项）：拒绝/询问规则降级为放行，同时撤回拒绝与限速 filter。
+    void SetObserveOnly(bool on);
     void SetPaused(bool p) { paused_ = p; }
     // 是否把 IP 解析为域名（轮询系统 DNS 缓存）；关闭后只显示 IP 并停止轮询。
     void SetResolveHostnames(bool on);
@@ -88,6 +90,9 @@ public:
     // 详情查询（JSON），供界面详情页使用；period 为统计周期。
     std::string AppDetailJson(const std::string& ident, Period period);
     std::string IpDetailJson(const std::string& ip, Period period);
+    std::string PortDetailJson(std::uint16_t port, Period period);
+    // 悬浮明细（kind: 1 应用 2 IP 3 端口）：按需返回连接/IP/端口/应用的短列表。
+    std::string BriefJson(int kind, const std::string& key);
     std::string HistorySummaryJson();
 
     const Paths& PathsRef() const { return paths_; }
@@ -97,6 +102,11 @@ public:
 private:
     bool StartBackend();
     void ApplyConfig();
+    // 观礼/关闭模式：不拦截、不下发拒绝/限速 filter。
+    bool ObserveMode() const;
+    bool HasAskRules() const;
+    // 把“当前模式 + 规则集”折算成后端策略：是否挂兜底块（决定默认放行/拒绝/询问怎么落地）。
+    void SyncBackendPolicy();
     void BindTokenToFlow(std::uint64_t token, const Flow& flow);
     void PublishRules();
     void PushDenyRules();
