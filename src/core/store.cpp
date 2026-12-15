@@ -225,6 +225,24 @@ std::string Store::ConfigJson(const Config& c) {
         lim.push_back(x);
     }
     j["limits"] = lim;
+    json tlim = json::array();
+    for (const TargetLimit& l : c.targetLimits) {
+        json x;
+        x["ip"] = l.ip;
+        x["rxKBps"] = l.rxKBps;
+        x["txKBps"] = l.txKBps;
+        tlim.push_back(x);
+    }
+    j["targetLimits"] = tlim;
+    json plim = json::array();
+    for (const PortLimit& l : c.portLimits) {
+        json x;
+        x["port"] = l.port;
+        x["rxKBps"] = l.rxKBps;
+        x["txKBps"] = l.txKBps;
+        plim.push_back(x);
+    }
+    j["portLimits"] = plim;
     return j.dump(2);
 }
 
@@ -256,6 +274,29 @@ bool Store::ConfigFromJson(const std::string& text, Config* c, std::string* err)
             l.rxKBps = static_cast<std::uint32_t>(JGet<std::uint64_t>(x, "rxKBps", 0ull));
             l.txKBps = static_cast<std::uint32_t>(JGet<std::uint64_t>(x, "txKBps", 0ull));
             if (!l.path.empty() && (l.rxKBps != 0 || l.txKBps != 0)) c->limits.push_back(l);
+        }
+    }
+    c->targetLimits.clear();
+    if (j.contains("targetLimits") && j["targetLimits"].is_array()) {
+        for (const auto& x : j["targetLimits"]) {
+            if (!x.is_object()) continue;
+            TargetLimit l;
+            l.ip = JStr(x, "ip");
+            l.rxKBps = static_cast<std::uint32_t>(JGet<std::uint64_t>(x, "rxKBps", 0ull));
+            l.txKBps = static_cast<std::uint32_t>(JGet<std::uint64_t>(x, "txKBps", 0ull));
+            if (!l.ip.empty() && (l.rxKBps != 0 || l.txKBps != 0)) c->targetLimits.push_back(l);
+        }
+    }
+    c->portLimits.clear();
+    if (j.contains("portLimits") && j["portLimits"].is_array()) {
+        for (const auto& x : j["portLimits"]) {
+            if (!x.is_object()) continue;
+            PortLimit l;
+            const int pv = static_cast<int>(JGet<std::uint64_t>(x, "port", 0ull));
+            l.port = (pv > 0 && pv <= 65535) ? static_cast<std::uint16_t>(pv) : 0;
+            l.rxKBps = static_cast<std::uint32_t>(JGet<std::uint64_t>(x, "rxKBps", 0ull));
+            l.txKBps = static_cast<std::uint32_t>(JGet<std::uint64_t>(x, "txKBps", 0ull));
+            if (l.port != 0 && (l.rxKBps != 0 || l.txKBps != 0)) c->portLimits.push_back(l);
         }
     }
     c->Clamp();

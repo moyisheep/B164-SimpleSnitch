@@ -5,6 +5,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <ctime>
 #include <string>
 #include <vector>
 
@@ -137,6 +138,21 @@ void DrawActiveDot(Painter& p, float cx, float cy, bool active) {
 template <typename T>
 int CmpVal(T a, T b) {
     return (a < b) ? -1 : (a > b ? 1 : 0);
+}
+
+// 最近连接记录的时间文本（本地时间 MM-DD HH:MM）。
+std::string FmtRecentTime(std::int64_t ts) {
+    if (ts <= 0) return "-";
+    const std::time_t t = static_cast<std::time_t>(ts);
+    std::tm tm;
+#ifdef _WIN32
+    localtime_s(&tm, &t);
+#else
+    localtime_r(&t, &tm);
+#endif
+    char buf[32];
+    std::strftime(buf, sizeof(buf), "%m-%d %H:%M", &tm);
+    return std::string(buf);
 }
 
 void OpenFolderInExplorer(const std::string& path) {
@@ -322,9 +338,11 @@ void App::RenderStats(Painter& p, float x, float y, float w, float h) {
     const float cardW = (cw - gap * 3.0f) / 4.0f;
     const float hRow2 = 182.0f;
     const float hRow3 = 190.0f;
+    const float hRow4 = 190.0f;
+    const float hTrend = 196.0f;
     const float hApps = 50.0f + 8.0f * 32.0f + 14.0f;
     const float barH = 44.0f;
-    const float total = barH + cardH + hRow2 + hRow3 + hApps + gap * 3.0f;
+    const float total = barH + cardH + hRow2 + hRow3 + hRow4 + hTrend + hApps + gap * 5.0f;
 
     // 最近 120 秒均值
     double sumRx = 0.0, sumTx = 0.0;
@@ -348,7 +366,7 @@ void App::RenderStats(Painter& p, float x, float y, float w, float h) {
     p.DrawText(Font::Small,
                p.Fit(Font::Small,
                      std::string(TR("周期筛选：")) + PeriodLabel(period_) +
-                         TR("（影响热门端口与应用流量构成）"),
+                         TR("（影响热门端口、热门目标与应用流量构成）"),
                      w - 5.0f * 56.0f - 20.0f),
                x + 5.0f * 56.0f + 8.0f, cyTop - barH + 9.0f, kFaint);
 
@@ -476,7 +494,7 @@ void App::RenderStats(Painter& p, float x, float y, float w, float h) {
     const float h3 = hRow3;
     Card(p, x, y3, w2, h3);
     p.DrawText(Font::Medium, TR("热门端口"), x + pad, y3 + 13.0f, kText);
-    p.DrawTextRight(Font::Small, std::string(TR("按远端端口 · ")) + PeriodLabel(period_), x + w2 - pad, y3 + 16.0f,
+    p.DrawTextRight(Font::Small, std::string(TR("按端口 · ")) + PeriodLabel(period_), x + w2 - pad, y3 + 16.0f,
                     kFaint);
     if (model_.ports.empty()) {
         p.DrawTextCenter(Font::Small, TR("暂无端口数据"), x + w2 * 0.5f, y3 + h3 * 0.52f, kFaint);
@@ -503,10 +521,46 @@ void App::RenderStats(Painter& p, float x, float y, float w, float h) {
         }
     }
 
-    // ---- 会话实时 ----
+    // ---- 热门目标 ----
     Card(p, px0, y3, w2, h3);
-    p.DrawText(Font::Medium, TR("会话实时"), px0 + pad, y3 + 13.0f, kText);
-    p.DrawTextRight(Font::Small, TR("会话累计"), px0 + w2 - pad, y3 + 16.0f, kFaint);
+    p.DrawText(Font::Medium, TR("热门目标"), px0 + pad, y3 + 13.0f, kText);
+    p.DrawTextRight(Font::Small, std::string(TR("按目标 · ")) + PeriodLabel(period_), px0 + w2 - pad, y3 + 16.0f,
+                    kFaint);
+    {
+        std::vector<const IpRow*> topIps;
+        topIps.reserve(model_.ips.size());
+        for (const IpRow& a : model_.ips)
+            if (a.rx + a.tx > 0) topIps.push_back(&a);
+        std::sort(topIps.begin(), topIps.end(), [](const IpRow* a, const IpRow* b) {
+            return (a->rx + a->tx) > (b->rx + b->tx);
+        });
+        if (topIps.empty()) {
+            p.DrawTextCenter(Font::Small, TR("暂无目标数据"), px0 + w2 * 0.5f, y3 + h3 * 0.52f, kFaint);
+        } else {
+            const std::uint64_t maxB = std::max<std::uint64_t>(1, topIps[0]->rx + topIps[0]->tx);
+            const float bx = px0 + pad;
+            const float barX = bx + 150.0f, barW = std::max(50.0f, w2 - pad - 150.0f - 92.0f);
+            const int rows = std::min<int>(5, static_cast<int>(topIps.size()));
+            for (int i = 0; i < rows; ++i) {
+                const IpRow& r = *topIps[static_cast<std::size_t>(i)];
+                const float ry = y3 + 44.0f + static_cast<float>(i) * 27.0f;
+                const std::string nm = r.host.empty() ? r.ip : r.host;
+                p.DrawText(Font::Body, p.Fit(Font::Body, nm, 140.0f), bx, ry, kText);
+                p.FillRoundRect(barX, ry + 6.0f, barW, 7.0f, 3.5f, WithA(kBorder, 170));
+                const std::uint64_t bytes = r.rx + r.tx;
+                const float frac = static_cast<float>(bytes) / static_cast<float>(maxB);
+                if (frac > 0.0f) p.FillRoundRect(barX, ry + 6.0f, std::max(5.0f, barW * frac), 7.0f, 3.5f, kTeal);
+                p.DrawTextRight(Font::Small, FmtBytes(bytes), px0 + w2 - pad, ry + 3.0f, kText);
+            }
+        }
+    }
+
+    // ---- 会话实时 + 活跃时段 ----
+    const float y4 = y3 + h3 + gap;
+    const float h4 = hRow4;
+    Card(p, x, y4, w2, h4);
+    p.DrawText(Font::Medium, TR("会话实时"), x + pad, y4 + 13.0f, kText);
+    p.DrawTextRight(Font::Small, TR("本次运行"), x + w2 - pad, y4 + 16.0f, kFaint);
     {
         struct Line {
             const char* label;
@@ -522,25 +576,91 @@ void App::RenderStats(Painter& p, float x, float y, float w, float h) {
             { "会话累计", FmtBytes(model_.totalRx + model_.totalTx), kText },
             { "拦截 / 放行", denAcc, kDeny },
         };
-        const float bx = px0 + pad, bw = w2 - pad * 2.0f;
+        const float bx = x + pad, bw = w2 - pad * 2.0f;
         for (int i = 0; i < 6; ++i) {
-            const float ry = y3 + 42.0f + static_cast<float>(i) * 21.0f;
+            const float ry = y4 + 42.0f + static_cast<float>(i) * 21.0f;
             p.DrawText(Font::Small, TR(lines[i].label), bx, ry, kDim);
             p.DrawTextRight(Font::Body, p.Fit(Font::Body, lines[i].val, bw - 90.0f), bx + bw, ry - 3.0f, lines[i].c);
         }
-        const std::string foot = std::string(TR("待处理 ")) + FmtNum(model_.pending) + TR(" · 活动连接 ") +
+        const std::string foot = std::string(TR("待处理 ")) + FmtNum(model_.pending) + TR(" · 当前连接 ") +
                                  FmtNum(model_.activeConns);
-        p.DrawText(Font::Small, p.Fit(Font::Small, foot, bw), bx, y3 + h3 - 24.0f, kFaint);
+        p.DrawText(Font::Small, p.Fit(Font::Small, foot, bw), bx, y4 + h4 - 24.0f, kFaint);    }
+
+    // ---- 活跃时段（24 小时分布） ----
+    Card(p, px0, y4, w2, h4);
+    p.DrawText(Font::Medium, TR("活跃时段"), px0 + pad, y4 + 13.0f, kText);
+    p.DrawTextRight(Font::Small, std::string(TR("按小时 · ")) + PeriodLabel(period_), px0 + w2 - pad, y4 + 16.0f,
+                    kFaint);
+    {
+        std::uint64_t peak = 0;
+        for (int h = 0; h < 24; ++h) {
+            const std::uint64_t rx = h < static_cast<int>(model_.hourRx.size()) ? model_.hourRx[static_cast<std::size_t>(h)] : 0;
+            const std::uint64_t tx = h < static_cast<int>(model_.hourTx.size()) ? model_.hourTx[static_cast<std::size_t>(h)] : 0;
+            peak = std::max(peak, rx + tx);
+        }
+        const float gx = px0 + pad, gy = y4 + 44.0f, gw = w2 - pad * 2.0f, gh = h4 - 44.0f - 30.0f;
+        if (peak == 0) {
+            p.DrawTextCenter(Font::Small, TR("暂无小时数据"), gx + gw * 0.5f, gy + gh * 0.5f - 8.0f, kFaint);
+        } else {
+            const float slot = gw / 24.0f;
+            const float bw2 = std::max(3.0f, slot - 2.5f);
+            for (int h = 0; h < 24; ++h) {
+                const std::uint64_t rx = h < static_cast<int>(model_.hourRx.size()) ? model_.hourRx[static_cast<std::size_t>(h)] : 0;
+                const std::uint64_t tx = h < static_cast<int>(model_.hourTx.size()) ? model_.hourTx[static_cast<std::size_t>(h)] : 0;
+                const std::uint64_t tot = rx + tx;
+                const float bh2 = tot == 0 ? 0.0f
+                                           : std::max(2.0f, gh * static_cast<float>(tot) / static_cast<float>(peak));
+                const float bx = gx + static_cast<float>(h) * slot;
+                p.FillRoundRect(bx, gy + gh - bh2, bw2, bh2, 2.0f, tot == 0 ? WithA(kBorder, 120) : kAccent);
+            }
+            p.FillRect(gx, gy + gh, gw, 1.0f, WithA(kBorder, 160));
+            for (int h = 0; h < 24; h += 6) {
+                char lab[8];
+                std::snprintf(lab, sizeof(lab), "%d", h);
+                p.DrawText(Font::Small, lab, gx + static_cast<float>(h) * slot, gy + gh + 5.0f, kFaint);
+            }
+            p.DrawTextRight(Font::Small, "23", gx + gw, gy + gh + 5.0f, kFaint);
+        }
+    }
+
+    // ---- 近 30 天流量趋势 ----
+    const float y5 = y4 + h4 + gap;
+    const float h5 = hTrend;
+    Card(p, x, y5, cw, h5);
+    p.DrawText(Font::Medium, TR("近 30 天流量趋势"), x + pad, y5 + 13.0f, kText);
+    p.DrawTextRight(Font::Small, TR("每日下行 / 上行"), x + cw - pad, y5 + 16.0f, kFaint);
+    {
+        const int hn = static_cast<int>(std::min(model_.histDailyRx.size(), model_.histDailyTx.size()));
+        const float gx = x + pad, gy = y5 + 46.0f, gw = cw - pad * 2.0f, gh = h5 - 46.0f - 22.0f;
+        if (hn <= 0) {
+            p.DrawTextCenter(Font::Small, TR("正在积累历史数据…"), gx + gw * 0.5f, gy + gh * 0.5f - 8.0f, kFaint);
+        } else {
+            std::vector<float> rx, tx;
+            float peak = 0.0f;
+            for (int i = 0; i < hn; ++i) {
+                rx.push_back(static_cast<float>(model_.histDailyRx[static_cast<std::size_t>(i)]));
+                tx.push_back(static_cast<float>(model_.histDailyTx[static_cast<std::size_t>(i)]));
+                peak = std::max(peak, rx.back());
+                peak = std::max(peak, tx.back());
+            }
+            if (peak > 0.0f) {
+                p.AreaChart(gx, gy, gw, gh, rx.data(), tx.data(), hn, peak * 1.1f, kAccent, kTeal);
+                p.DrawText(Font::Small, TR("30 天前"), gx, gy + gh + 3.0f, kFaint);
+                p.DrawTextRight(Font::Small, TR("今天"), gx + gw, gy + gh + 3.0f, kFaint);
+            } else {
+                p.DrawTextCenter(Font::Small, TR("暂无历史数据"), gx + gw * 0.5f, gy + gh * 0.5f - 8.0f, kFaint);
+            }
+        }
     }
 
     // ---- 应用流量构成 ----
-    const float y4 = y3 + h3 + gap;
-    const float h4 = hApps;
-    Card(p, x, y4, cw, h4);
-    p.DrawText(Font::Medium, TR("应用流量构成"), x + pad, y4 + 13.0f, kText);
+    const float y6 = y5 + h5 + gap;
+    const float h6 = hApps;
+    Card(p, x, y6, cw, h6);
+    p.DrawText(Font::Medium, TR("应用流量构成"), x + pad, y6 + 13.0f, kText);
     p.DrawTextRight(Font::Small, std::string(PeriodLabel(period_)) + TR(" · 前 8 名"), x + cw - 118.0f,
-                    y4 + 16.0f, kFaint);
-    if (Button(p, 4100, x + cw - 104.0f, y4 + 8.0f, 86.0f, 28.0f, TR("清空统计"), kDeny, kDeny, true)) {
+                    y6 + 16.0f, kFaint);
+    if (Button(p, 4100, x + cw - 104.0f, y6 + 8.0f, 86.0f, 28.0f, TR("清空统计"), kDeny, kDeny, true)) {
         DoReset();
     }
 
@@ -553,7 +673,7 @@ void App::RenderStats(Painter& p, float x, float y, float w, float h) {
         return (a->rx + a->tx) > (b->rx + b->tx);
     });
     if (top.empty()) {
-        p.DrawTextCenter(Font::Body, TR("暂无流量数据"), x + cw * 0.5f, y4 + h4 * 0.55f, kFaint);
+        p.DrawTextCenter(Font::Body, TR("暂无流量数据"), x + cw * 0.5f, y6 + h6 * 0.55f, kFaint);
     } else {
         std::uint64_t totalAll = 0;
         for (const AppRow& a : model_.apps) totalAll += a.rx + a.tx;
@@ -563,7 +683,7 @@ void App::RenderStats(Painter& p, float x, float y, float w, float h) {
         const float barX = x + 206.0f, barW = std::max(80.0f, cw - 206.0f - 176.0f);
         for (int i = 0; i < rows; ++i) {
             const AppRow& a = *top[static_cast<std::size_t>(i)];
-            const float ry = y4 + 46.0f + static_cast<float>(i) * 32.0f;
+            const float ry = y6 + 46.0f + static_cast<float>(i) * 32.0f;
             char rk[8];
             std::snprintf(rk, sizeof(rk), "%d", i + 1);
             p.DrawText(Font::Small, rk, x + pad, ry + 7.0f, i < 3 ? kAccent : kFaint);
@@ -592,7 +712,7 @@ void App::RenderStats(Painter& p, float x, float y, float w, float h) {
 
 void App::RenderApps(Painter& p, float x, float y, float w, float h) {
     const float fieldW = 280.0f, fieldH = 36.0f;
-    TextField(p, ui::kIdSearchApps, x, y, fieldW, fieldH, &searchApps_, TR("搜索程序名、路径或端口"), true);
+    TextField(p, ui::kIdSearchApps, x, y, fieldW, fieldH, &searchApps_, TR("搜索应用名称、路径或端口"), true);
     PeriodBar(p, ui::kIdPeriodApps, x + fieldW + 12.0f, y + 3.0f);
     std::size_t shown = 0;
     std::uint64_t liveSum = 0;
@@ -603,8 +723,8 @@ void App::RenderApps(Painter& p, float x, float y, float w, float h) {
             liveSum += a.live;
         }
     }
-    const std::string sumTxt = std::to_string(shown) + TR(" 个程序 · 活动连接 ") + FmtNum(liveSum) +
-                               TR(" · 点击行查看详情 · 限速在详情页设置");
+    const std::string sumTxt = std::to_string(shown) + TR(" 个应用 · 当前连接 ") + FmtNum(liveSum) +
+                               TR(" · 点击行查看详情");
     p.DrawTextRight(Font::Small,
                     p.Fit(Font::Small, sumTxt, w - fieldW - 12.0f - 5.0f * 56.0f - 16.0f),
                     x + w, y + 10.0f, kFaint);
@@ -654,7 +774,7 @@ void App::RenderApps(Painter& p, float x, float y, float w, float h) {
     // 表头：程序列 + 动态列
     {
         const bool active = (appsSortCol_ == 0);
-        std::string lab = TR("程序");
+        std::string lab = TR("应用");
         if (active) lab += appsSortDesc_ ? " ↓" : " ↑";
         if (Clickable(ui::kIdAppHdr, colX[0], ty + 4.0f, cw[0], headerH - 8.0f)) {
             if (appsSortCol_ == 0) appsSortDesc_ = !appsSortDesc_;
@@ -724,6 +844,7 @@ void App::RenderApps(Painter& p, float x, float y, float w, float h) {
                 sub += std::string(" · ") + TR("限速") + " ↓" +
                        (a.limitRx > 0 ? std::to_string(a.limitRx) : std::string("∞")) + " ↑" +
                        (a.limitTx > 0 ? std::to_string(a.limitTx) : std::string("∞")) + " KB/s";
+                if (a.limitHits > 0) sub += " (" + std::to_string(a.limitHits) + ")";
             }
             if (!a.path.empty()) sub += " · " + a.path;
             p.DrawText(Font::Small, p.Fit(Font::Small, sub, nameW - 46.0f), colX[0] + 38.0f, ry + 25.0f,
@@ -788,8 +909,8 @@ void App::RenderAppDetail(Painter& p, float x, float y, float w, float h) {
     }
     p.DrawText(Font::Small,
                p.Fit(Font::Small,
-                     std::string(TR("应用详情 · 周期：")) + PeriodLabel(period_) + TR(" · 点击表头排序 · 点击目标查看详情"),
-                     w - 240.0f),
+                     std::string(TR("应用详情 · 周期：")) + PeriodLabel(period_) + TR(" · 点击表头排序 · 点击行跳转"),
+                     w - 260.0f),
                x + 100.0f, y + 8.0f, kFaint);
 
     const float topY = y + 44.0f;
@@ -799,21 +920,26 @@ void App::RenderAppDetail(Painter& p, float x, float y, float w, float h) {
 
     if (!appDetail_.ok) {
         Card(p, x, topY, w, viewH);
-        p.DrawTextCenter(Font::Medium, TR("正在加载应用详情…"), x + w * 0.5f, topY + viewH * 0.4f, kDim);
+        p.DrawTextCenter(Font::Medium, TR("加载中…"), x + w * 0.5f, topY + viewH * 0.4f, kDim);
         p.DrawTextCenter(Font::Small, detailKey_, x + w * 0.5f, topY + viewH * 0.4f + 26.0f, kFaint);
         return;
     }
     const AppDetailData& d = appDetail_;
     {
         const bool hasLim = d.limitRx > 0 || d.limitTx > 0;
-        std::string limLabel = hasLim ? (std::string(TR("限速中")) + " ↓" +
-                                         (d.limitRx > 0 ? std::to_string(d.limitRx) : std::string("∞")) + " ↑" +
-                                         (d.limitTx > 0 ? std::to_string(d.limitTx) : std::string("∞")))
-                                      : TR("限速设置");
-        if (Button(p, 4560, x + w - 140.0f, y, 140.0f, 32.0f, limLabel, hasLim ? kAccent : kSurface2,
+        std::string limLabel;
+        if (hasLim) {
+            limLabel = std::string(TR("限速中")) + " ↓" +
+                       (d.limitRx > 0 ? std::to_string(d.limitRx) : std::string("∞")) + " ↑" +
+                       (d.limitTx > 0 ? std::to_string(d.limitTx) : std::string("∞"));
+            if (d.limitHits > 0) limLabel += " · " + std::to_string(d.limitHits) + TR(" 次");
+        } else {
+            limLabel = TR("限速设置");
+        }
+        if (Button(p, 4560, x + w - 176.0f, y, 176.0f, 32.0f, limLabel, hasLim ? kAccent : kSurface2,
                    hasLim ? kOnAccent : kText)) {
             const std::string key = d.path.empty() ? d.name : d.path;
-            OpenLimitDialog(key, d.name.empty() ? key : d.name, d.limitRx, d.limitTx);
+            OpenLimitDialog(0, key, d.name.empty() ? key : d.name, d.limitRx, d.limitTx, d.limitHits);
         }
     }
     const float hHead = 94.0f, hStats = 86.0f, hChart = 168.0f;
@@ -821,7 +947,8 @@ void App::RenderAppDetail(Painter& p, float x, float y, float w, float h) {
     const float hIps = 64.0f + static_cast<float>(std::max<std::size_t>(1, d.ips.size())) * 38.0f + 10.0f;
     const float hPorts = 58.0f + static_cast<float>(std::max<std::size_t>(1, d.ports.size())) * 30.0f + 12.0f;
     const float hConns = 64.0f + static_cast<float>(std::max<std::size_t>(1, d.conns.size())) * 34.0f + 10.0f;
-    const float total = hHead + hStats + hChart + hIps + hPorts + hConns + gap * 5.0f;
+    const float hRecent = 58.0f + static_cast<float>(std::max<std::size_t>(1, d.recent.size())) * 32.0f + 12.0f;
+    const float total = hHead + hStats + hChart + hIps + hPorts + hConns + hRecent + gap * 6.0f;
 
     if (Hover(x, topY, w, viewH)) appDetailScroll_ -= in_.wheel * 52.0f;
     const float maxScroll = std::max(0.0f, total - viewH);
@@ -839,11 +966,11 @@ void App::RenderAppDetail(Painter& p, float x, float y, float w, float h) {
             p.Fit(Font::Title, d.name.empty() ? detailKey_ : d.name, w - 330.0f);
         p.DrawText(Font::Title, titleStr, x + pad + 60.0f, cy + 16.0f, kText);
         const float tw = p.TextWidth(Font::Title, titleStr);
-        const std::string st = d.active ? TR("正在活动") : TR("历史记录");
+        const std::string st = d.active ? TR("活动中") : TR("历史");
         const Color sc = d.active ? kAllow : kFaint;
         const float sw = p.TextWidth(Font::Small, st) + 30.0f;
         const float sx = x + pad + 60.0f + tw + 12.0f;
-        if (sx + sw < x + w - 112.0f) {
+        if (sx + sw < x + w - 160.0f) {
             p.FillRoundRect(sx, cy + 20.0f, sw, 22.0f, 11.0f, WithA(sc, d.active ? 32 : 20));
             p.FillCircle(sx + 12.0f, cy + 31.0f, 3.0f, sc);
             p.DrawText(Font::Small, st, sx + 20.0f, cy + 25.0f, sc);
@@ -863,7 +990,7 @@ void App::RenderAppDetail(Painter& p, float x, float y, float w, float h) {
         StatCard(p, x + cw4 + gap, cy, cw4, hStats, TR("发送"), FmtBytes(d.tx), FmtRate(d.txRate), kTeal);
         StatCard(p, x + (cw4 + gap) * 2.0f, cy, cw4, hStats, TR("已拦截"), FmtNum(d.denied),
                  TR("被规则拒绝的连接"), kDeny);
-        StatCard(p, x + (cw4 + gap) * 3.0f, cy, cw4, hStats, TR("活动连接"), FmtNum(d.live),
+        StatCard(p, x + (cw4 + gap) * 3.0f, cy, cw4, hStats, TR("当前连接"), FmtNum(d.live),
                  std::string(TR("累计流 ")) + FmtNum(d.flows), kAllow);
     }
     cy += hStats + gap;
@@ -915,9 +1042,9 @@ void App::RenderAppDetail(Painter& p, float x, float y, float w, float h) {
     }
     cy += hChart + gap;
 
-    // 目标 IP（点击表头排序，点击行跳转目标详情）
+    // 目标（点击表头排序，点击行跳转目标详情）
     Card(p, x, cy, w, hIps);
-    p.DrawText(Font::Medium, TR("目标 IP / 域名"), x + pad, cy + 13.0f, kText);
+    p.DrawText(Font::Medium, TR("目标"), x + pad, cy + 13.0f, kText);
     p.DrawTextRight(Font::Small,
                     std::to_string(d.ips.size()) + TR(" 个目标 · 点击表头排序 · 点击行跳转"),
                     x + w - pad, cy + 16.0f, kFaint);
@@ -1001,7 +1128,7 @@ void App::RenderAppDetail(Painter& p, float x, float y, float w, float h) {
     }
     cy += hIps + gap;
 
-    // 端口（点击表头或标题排序）
+    // 端口（点击表头或标题排序，点击端口设置限速）
     Card(p, x, cy, w, hPorts);
     if (Clickable(ui::kIdAppDetPortHdr + 3, x + pad, cy + 8.0f, 110.0f, 28.0f)) {
         if (appDetPortCol_ == 2) appDetPortDesc_ = !appDetPortDesc_;
@@ -1011,12 +1138,13 @@ void App::RenderAppDetail(Painter& p, float x, float y, float w, float h) {
         }
     }
     {
-        std::string tlab = TR("远端端口");
+        std::string tlab = TR("端口");
         if (appDetPortCol_ == 2) tlab += appDetPortDesc_ ? " ↓" : " ↑";
         p.DrawText(Font::Medium, tlab, x + pad, cy + 13.0f, kText);
     }
-    p.DrawTextRight(Font::Small, std::to_string(d.ports.size()) + TR(" 个端口 · 点击表头排序"), x + w - pad,
-                    cy + 16.0f, kFaint);
+    p.DrawTextRight(Font::Small,
+                    std::to_string(d.ports.size()) + TR(" 个端口 · 点击表头排序 · 点击端口设置限速"),
+                    x + w - pad, cy + 16.0f, kFaint);
     if (d.ports.empty()) {
         p.DrawTextCenter(Font::Small, TR("暂无端口数据"), x + w * 0.5f, cy + 50.0f + 16.0f, kFaint);
     } else {
@@ -1047,37 +1175,52 @@ void App::RenderAppDetail(Painter& p, float x, float y, float w, float h) {
             if (right) p.DrawTextRight(Font::Small, lab, hx, cy + 39.0f, c);
             else p.DrawText(Font::Small, lab, hx, cy + 39.0f, c);
         };
-        hdr(0, x + pad, 48.0f, "状态", false);
-        hdr(1, x + pad + 50.0f, 44.0f, "端口", false);
+        hdr(0, x + pad, 56.0f, "状态", false);
+        hdr(1, x + pad + 58.0f, 42.0f, "端口", false);
         hdr(2, x + w - pad, 90.0f, "流量", true);
         std::uint64_t maxB = 1;
         for (const DetailPort& e : ports) maxB = std::max(maxB, e.bytes);
-        const float barX = x + pad + 150.0f;
-        const float barW = std::max(60.0f, w - pad * 2.0f - 150.0f - 96.0f);
+        const float barX = x + pad + 154.0f;
+        const float barW = std::max(60.0f, w - pad * 2.0f - 154.0f - 96.0f);
         for (std::size_t i = 0; i < ports.size(); ++i) {
             const DetailPort& e = ports[i];
             const float ry = cy + 58.0f + static_cast<float>(i) * 30.0f;
+            const bool hit = Hover(x + 6.0f, ry, w - 12.0f, 28.0f);
+            if (hit) p.FillRoundRect(x + 6.0f, ry, w - 12.0f, 28.0f, 8.0f, kCardHover);
             DrawActiveDot(p, x + pad + 6.0f, ry + 10.0f, e.active);
             p.DrawText(Font::Small, e.active ? TR("活动中") : TR("历史"), x + pad + 15.0f, ry + 4.0f,
                        e.active ? kAllow : kFaint);
-            p.DrawText(Font::Medium, std::to_string(e.port), x + pad + 50.0f, ry, kText);
-            const char* svc = PortService(e.port);
-            if (svc && *svc) p.DrawText(Font::Small, svc, x + pad + 98.0f, ry + 4.0f, kFaint);
+            const bool hasLim = e.limitRx > 0 || e.limitTx > 0;
+            p.DrawText(Font::Medium, std::to_string(e.port), x + pad + 58.0f, ry, hasLim ? kWarn : kText);
+            if (hasLim) {
+                std::string ls = std::string(TR("限")) + " ↓" +
+                                 (e.limitRx > 0 ? std::to_string(e.limitRx) : std::string("∞")) + " ↑" +
+                                 (e.limitTx > 0 ? std::to_string(e.limitTx) : std::string("∞"));
+                p.DrawText(Font::Small, p.Fit(Font::Small, ls, 92.0f), x + pad + 104.0f, ry + 4.0f, kWarn);
+            } else {
+                const char* svc = PortService(e.port);
+                if (svc && *svc) p.DrawText(Font::Small, p.Fit(Font::Small, svc, 46.0f), x + pad + 104.0f, ry + 4.0f,
+                                            kFaint);
+            }
             p.FillRoundRect(barX, ry + 7.0f, barW, 7.0f, 3.5f, WithA(kBorder, 160));
             const float frac = static_cast<float>(e.bytes) / static_cast<float>(maxB);
             if (frac > 0.0f)
                 p.FillRoundRect(barX, ry + 7.0f, std::max(5.0f, barW * frac), 7.0f, 3.5f, kAccent);
             p.DrawTextRight(Font::Small, FmtBytes(e.bytes), x + w - pad, ry + 3.0f, kText);
+            if (Clickable(5800 + static_cast<int>(i), x + 6.0f, ry, w - 12.0f, 28.0f)) {
+                const std::string pstr = std::to_string(e.port);
+                OpenLimitDialog(2, pstr, std::string(TR("端口 ")) + pstr, e.limitRx, e.limitTx, e.limitHits);
+            }
         }
     }
     cy += hPorts + gap;
 
-    // 活动连接
+    // 当前连接
     Card(p, x, cy, w, hConns);
-    p.DrawText(Font::Medium, TR("活动连接"), x + pad, cy + 13.0f, kText);
+    p.DrawText(Font::Medium, TR("当前连接"), x + pad, cy + 13.0f, kText);
     p.DrawTextRight(Font::Small, std::to_string(d.conns.size()) + TR(" 条"), x + w - pad, cy + 16.0f, kFaint);
     if (d.conns.empty()) {
-        p.DrawTextCenter(Font::Small, TR("没有活动连接"), x + w * 0.5f, cy + 50.0f + 18.0f, kFaint);
+        p.DrawTextCenter(Font::Small, TR("暂无连接"), x + w * 0.5f, cy + 50.0f + 18.0f, kFaint);
     } else {
         const float colR = 88.0f, colL = 88.0f, colP = 60.0f, colS = 84.0f;
         const float addrW = w - pad * 2.0f - colR - colL - colP - colS;
@@ -1091,6 +1234,8 @@ void App::RenderAppDetail(Painter& p, float x, float y, float w, float h) {
         for (std::size_t i = 0; i < d.conns.size(); ++i) {
             const DetailConn& c = d.conns[i];
             const float ry = cy + 64.0f + static_cast<float>(i) * 34.0f;
+            const bool hit = Hover(x + 6.0f, ry, w - 12.0f, 32.0f);
+            if (hit) p.FillRoundRect(x + 6.0f, ry, w - 12.0f, 32.0f, 8.0f, kCardHover);
             const float ty2 = ry + (34.0f - p.TextHeight(Font::Body)) * 0.5f - 1.0f;
             p.DrawText(Font::Body, p.Fit(Font::Body, c.raddr, addrW - 12.0f), hx, ty2, kText);
             p.DrawTextRight(Font::Body, std::to_string(c.rport), hx + addrW + colR - 8.0f, ty2, kText);
@@ -1100,6 +1245,50 @@ void App::RenderAppDetail(Painter& p, float x, float y, float w, float h) {
             const bool isEst = (c.state == 5u);
             const Color sc = isEst ? kAllow : kWarn;
             p.DrawText(Font::Small, TcpStateText(c.state), hx + addrW + colR + colL + colP + 8.0f, ty2 + 3.0f, sc);
+            if (Clickable(6000 + static_cast<int>(i), x + 6.0f, ry, w - 12.0f, 32.0f)) {
+                p.PopClip();
+                OpenIpDetail(c.raddr);
+                return;
+            }
+        }
+    }
+    cy += hConns + gap;
+
+    // 最近连接（来自历史库，按分钟聚合，保留 30 天）
+    Card(p, x, cy, w, hRecent);
+    p.DrawText(Font::Medium, TR("最近连接"), x + pad, cy + 13.0f, kText);
+    p.DrawTextRight(Font::Small, std::to_string(d.recent.size()) + TR(" 条 · 保留 30 天"), x + w - pad,
+                    cy + 16.0f, kFaint);
+    if (d.recent.empty()) {
+        p.DrawTextCenter(Font::Small, TR("暂无最近连接记录"), x + w * 0.5f, cy + 50.0f + 16.0f, kFaint);
+    } else {
+        const float colTime = 128.0f, colPort = 68.0f, colProto = 56.0f, colCnt = 60.0f;
+        const float tgtW = w - pad * 2.0f - colTime - colPort - colProto - colCnt;
+        const float t0 = x + pad;
+        const float tgtX = t0 + colTime;
+        p.DrawText(Font::Small, TR("时间"), t0, cy + 40.0f, kDim);
+        p.DrawText(Font::Small, TR("目标"), tgtX, cy + 40.0f, kDim);
+        p.DrawTextRight(Font::Small, TR("端口"), tgtX + tgtW + colPort - 8.0f, cy + 40.0f, kDim);
+        p.DrawText(Font::Small, TR("协议"), tgtX + tgtW + colPort + 8.0f, cy + 40.0f, kDim);
+        p.DrawTextRight(Font::Small, TR("次数"), x + w - pad, cy + 40.0f, kDim);
+        p.FillRect(x + pad, cy + 58.0f, w - pad * 2.0f, 1.0f, WithA(kBorder, 160));
+        for (std::size_t i = 0; i < d.recent.size(); ++i) {
+            const DetailRecent& r = d.recent[i];
+            const float ry = cy + 60.0f + static_cast<float>(i) * 32.0f;
+            const bool hit = Hover(x + 6.0f, ry, w - 12.0f, 30.0f);
+            if (hit) p.FillRoundRect(x + 6.0f, ry, w - 12.0f, 30.0f, 8.0f, kCardHover);
+            const float ty2 = ry + (30.0f - p.TextHeight(Font::Body)) * 0.5f - 1.0f;
+            p.DrawText(Font::Small, FmtRecentTime(r.ts), t0, ty2 + 3.0f, kDim);
+            const std::string nm = r.host.empty() ? r.ip : r.host;
+            p.DrawText(Font::Body, p.Fit(Font::Body, nm, tgtW - 12.0f), tgtX, ty2, kText);
+            p.DrawTextRight(Font::Body, std::to_string(r.port), tgtX + tgtW + colPort - 8.0f, ty2, kText);
+            p.DrawText(Font::Small, r.proto == 17 ? "UDP" : "TCP", tgtX + tgtW + colPort + 8.0f, ty2 + 3.0f, kDim);
+            p.DrawTextRight(Font::Small, std::to_string(r.count), x + w - pad, ty2 + 3.0f, kFaint);
+            if (Clickable(6100 + static_cast<int>(i), x + 6.0f, ry, w - 12.0f, 30.0f)) {
+                p.PopClip();
+                OpenIpDetail(r.ip);
+                return;
+            }
         }
     }
 
@@ -1293,9 +1482,8 @@ void App::RenderIpDetail(Painter& p, float x, float y, float w, float h) {
     }
     p.DrawText(Font::Small,
                p.Fit(Font::Small,
-                     std::string(TR("目标详情 · 周期：")) + PeriodLabel(period_) +
-                         TR(" · 点击表头排序 · 点击应用查看详情"),
-                     w - 20.0f),
+                     std::string(TR("目标详情 · 周期：")) + PeriodLabel(period_) + TR(" · 点击表头排序 · 点击行跳转"),
+                     w - 260.0f),
                x + 100.0f, y + 8.0f, kFaint);
 
     const float topY = y + 44.0f;
@@ -1305,16 +1493,33 @@ void App::RenderIpDetail(Painter& p, float x, float y, float w, float h) {
 
     if (!ipDetail_.ok) {
         Card(p, x, topY, w, viewH);
-        p.DrawTextCenter(Font::Medium, TR("正在加载目标详情…"), x + w * 0.5f, topY + viewH * 0.4f, kDim);
+        p.DrawTextCenter(Font::Medium, TR("加载中…"), x + w * 0.5f, topY + viewH * 0.4f, kDim);
         p.DrawTextCenter(Font::Small, detailKey_, x + w * 0.5f, topY + viewH * 0.4f + 26.0f, kFaint);
         return;
     }
     const IpDetailData& d = ipDetail_;
+    {
+        const bool hasLim = d.limitRx > 0 || d.limitTx > 0;
+        std::string limLabel;
+        if (hasLim) {
+            limLabel = std::string(TR("限速中")) + " ↓" +
+                       (d.limitRx > 0 ? std::to_string(d.limitRx) : std::string("∞")) + " ↑" +
+                       (d.limitTx > 0 ? std::to_string(d.limitTx) : std::string("∞"));
+            if (d.limitHits > 0) limLabel += " · " + std::to_string(d.limitHits) + TR(" 次");
+        } else {
+            limLabel = TR("限速设置");
+        }
+        if (Button(p, 4561, x + w - 176.0f, y, 176.0f, 32.0f, limLabel, hasLim ? kAccent : kSurface2,
+                   hasLim ? kOnAccent : kText)) {
+            OpenLimitDialog(1, d.ip, d.host.empty() ? d.ip : d.host, d.limitRx, d.limitTx, d.limitHits);
+        }
+    }
     const float hHead = 94.0f, hStats = 86.0f;
     const float hApps = 64.0f + static_cast<float>(std::max<std::size_t>(1, d.apps.size())) * 40.0f + 10.0f;
     const float hPorts = 58.0f + static_cast<float>(std::max<std::size_t>(1, d.ports.size())) * 30.0f + 12.0f;
     const float hConns = 64.0f + static_cast<float>(std::max<std::size_t>(1, d.conns.size())) * 34.0f + 10.0f;
-    const float total = hHead + hStats + hApps + hPorts + hConns + gap * 4.0f;
+    const float hRecent = 58.0f + static_cast<float>(std::max<std::size_t>(1, d.recent.size())) * 32.0f + 12.0f;
+    const float total = hHead + hStats + hApps + hPorts + hConns + hRecent + gap * 5.0f;
 
     if (Hover(x, topY, w, viewH)) ipDetailScroll_ -= in_.wheel * 52.0f;
     const float maxScroll = std::max(0.0f, total - viewH);
@@ -1335,11 +1540,11 @@ void App::RenderIpDetail(Painter& p, float x, float y, float w, float h) {
         const std::string titleStr = p.Fit(Font::Title, title, w - 330.0f);
         p.DrawText(Font::Title, titleStr, x + pad + 54.0f, cy + 16.0f, kText);
         const float tw = p.TextWidth(Font::Title, titleStr);
-        const std::string st = d.active ? TR("正在活动") : TR("历史记录");
+        const std::string st = d.active ? TR("活动中") : TR("历史");
         const Color sc = d.active ? kAllow : kFaint;
         const float sw = p.TextWidth(Font::Small, st) + 30.0f;
         const float sx = x + pad + 54.0f + tw + 12.0f;
-        if (sx + sw < x + w - 112.0f) {
+        if (sx + sw < x + w - 160.0f) {
             p.FillRoundRect(sx, cy + 20.0f, sw, 22.0f, 11.0f, WithA(sc, d.active ? 32 : 20));
             p.FillCircle(sx + 12.0f, cy + 31.0f, 3.0f, sc);
             p.DrawText(Font::Small, st, sx + 20.0f, cy + 25.0f, sc);
@@ -1359,15 +1564,15 @@ void App::RenderIpDetail(Painter& p, float x, float y, float w, float h) {
         StatCard(p, x + cw4 + gap, cy, cw4, hStats, TR("发送"), FmtBytes(d.tx), FmtRate(d.txRate), kTeal);
         StatCard(p, x + (cw4 + gap) * 2.0f, cy, cw4, hStats, TR("已拦截"), FmtNum(d.denied),
                  TR("被规则拒绝的连接"), kDeny);
-        StatCard(p, x + (cw4 + gap) * 3.0f, cy, cw4, hStats, TR("关联程序"), FmtNum(d.apps.size()),
+        StatCard(p, x + (cw4 + gap) * 3.0f, cy, cw4, hStats, TR("关联应用"), FmtNum(d.apps.size()),
                  std::to_string(d.ports.size()) + TR(" 个端口"), kAllow);
     }
     cy += hStats + gap;
 
-    // 访问该目标的程序（点击表头排序，点击行跳转应用详情）
+    // 关联应用（点击表头排序，点击行跳转应用详情）
     Card(p, x, cy, w, hApps);
-    p.DrawText(Font::Medium, TR("访问该目标的程序"), x + pad, cy + 13.0f, kText);
-    p.DrawTextRight(Font::Small, std::to_string(d.apps.size()) + TR(" 个程序 · 点击表头排序 · 点击行跳转"),
+    p.DrawText(Font::Medium, TR("关联应用"), x + pad, cy + 13.0f, kText);
+    p.DrawTextRight(Font::Small, std::to_string(d.apps.size()) + TR(" 个应用 · 点击表头排序 · 点击行跳转"),
                     x + w - pad, cy + 16.0f, kFaint);
     if (d.apps.empty()) {
         p.DrawTextCenter(Font::Small, TR("暂无应用数据"), x + w * 0.5f, cy + 50.0f + 20.0f, kFaint);
@@ -1411,7 +1616,7 @@ void App::RenderIpDetail(Painter& p, float x, float y, float w, float h) {
             else p.DrawText(Font::Small, lab, hx, cy + 40.0f, c);
         };
         hdr(0, stX, colSt, "状态", false);
-        hdr(1, nx, nameW - 8.0f, "程序", false);
+        hdr(1, nx, nameW - 8.0f, "应用", false);
         hdr(2, rxR, colRx, "接收", true);
         hdr(3, txR, colTx, "发送", true);
         hdr(4, denyR, colDeny, "拒绝", true);
@@ -1455,12 +1660,13 @@ void App::RenderIpDetail(Painter& p, float x, float y, float w, float h) {
         }
     }
     {
-        std::string tlab = TR("远端端口");
+        std::string tlab = TR("端口");
         if (ipDetPortCol_ == 2) tlab += ipDetPortDesc_ ? " ↓" : " ↑";
         p.DrawText(Font::Medium, tlab, x + pad, cy + 13.0f, kText);
     }
-    p.DrawTextRight(Font::Small, std::to_string(d.ports.size()) + TR(" 个端口 · 点击表头排序"), x + w - pad,
-                    cy + 16.0f, kFaint);
+    p.DrawTextRight(Font::Small,
+                    std::to_string(d.ports.size()) + TR(" 个端口 · 点击表头排序 · 点击端口设置限速"),
+                    x + w - pad, cy + 16.0f, kFaint);
     if (d.ports.empty()) {
         p.DrawTextCenter(Font::Small, TR("暂无端口数据"), x + w * 0.5f, cy + 50.0f + 16.0f, kFaint);
     } else {
@@ -1491,42 +1697,57 @@ void App::RenderIpDetail(Painter& p, float x, float y, float w, float h) {
             if (right) p.DrawTextRight(Font::Small, lab, hx, cy + 39.0f, c);
             else p.DrawText(Font::Small, lab, hx, cy + 39.0f, c);
         };
-        hdr(0, x + pad, 48.0f, "状态", false);
-        hdr(1, x + pad + 50.0f, 44.0f, "端口", false);
+        hdr(0, x + pad, 56.0f, "状态", false);
+        hdr(1, x + pad + 58.0f, 42.0f, "端口", false);
         hdr(2, x + w - pad, 90.0f, "流量", true);
         std::uint64_t maxB = 1;
         for (const DetailPort& e : ports) maxB = std::max(maxB, e.bytes);
-        const float barX = x + pad + 150.0f;
-        const float barW = std::max(60.0f, w - pad * 2.0f - 150.0f - 96.0f);
+        const float barX = x + pad + 154.0f;
+        const float barW = std::max(60.0f, w - pad * 2.0f - 154.0f - 96.0f);
         for (std::size_t i = 0; i < ports.size(); ++i) {
             const DetailPort& e = ports[i];
             const float ry = cy + 58.0f + static_cast<float>(i) * 30.0f;
+            const bool hit = Hover(x + 6.0f, ry, w - 12.0f, 28.0f);
+            if (hit) p.FillRoundRect(x + 6.0f, ry, w - 12.0f, 28.0f, 8.0f, kCardHover);
             DrawActiveDot(p, x + pad + 6.0f, ry + 10.0f, e.active);
             p.DrawText(Font::Small, e.active ? TR("活动中") : TR("历史"), x + pad + 15.0f, ry + 4.0f,
                        e.active ? kAllow : kFaint);
-            p.DrawText(Font::Medium, std::to_string(e.port), x + pad + 50.0f, ry, kText);
-            const char* svc = PortService(e.port);
-            if (svc && *svc) p.DrawText(Font::Small, svc, x + pad + 98.0f, ry + 4.0f, kFaint);
+            const bool hasLim = e.limitRx > 0 || e.limitTx > 0;
+            p.DrawText(Font::Medium, std::to_string(e.port), x + pad + 58.0f, ry, hasLim ? kWarn : kText);
+            if (hasLim) {
+                std::string ls = std::string(TR("限")) + " ↓" +
+                                 (e.limitRx > 0 ? std::to_string(e.limitRx) : std::string("∞")) + " ↑" +
+                                 (e.limitTx > 0 ? std::to_string(e.limitTx) : std::string("∞"));
+                p.DrawText(Font::Small, p.Fit(Font::Small, ls, 92.0f), x + pad + 104.0f, ry + 4.0f, kWarn);
+            } else {
+                const char* svc = PortService(e.port);
+                if (svc && *svc) p.DrawText(Font::Small, p.Fit(Font::Small, svc, 46.0f), x + pad + 104.0f, ry + 4.0f,
+                                            kFaint);
+            }
             p.FillRoundRect(barX, ry + 7.0f, barW, 7.0f, 3.5f, WithA(kBorder, 160));
             const float frac = static_cast<float>(e.bytes) / static_cast<float>(maxB);
             if (frac > 0.0f)
                 p.FillRoundRect(barX, ry + 7.0f, std::max(5.0f, barW * frac), 7.0f, 3.5f, kTeal);
             p.DrawTextRight(Font::Small, FmtBytes(e.bytes), x + w - pad, ry + 3.0f, kText);
+            if (Clickable(6800 + static_cast<int>(i), x + 6.0f, ry, w - 12.0f, 28.0f)) {
+                const std::string pstr = std::to_string(e.port);
+                OpenLimitDialog(2, pstr, std::string(TR("端口 ")) + pstr, e.limitRx, e.limitTx, e.limitHits);
+            }
         }
     }
     cy += hPorts + gap;
 
-    // 活动连接
+    // 当前连接
     Card(p, x, cy, w, hConns);
-    p.DrawText(Font::Medium, TR("活动连接"), x + pad, cy + 13.0f, kText);
+    p.DrawText(Font::Medium, TR("当前连接"), x + pad, cy + 13.0f, kText);
     p.DrawTextRight(Font::Small, std::to_string(d.conns.size()) + TR(" 条"), x + w - pad, cy + 16.0f, kFaint);
     if (d.conns.empty()) {
-        p.DrawTextCenter(Font::Small, TR("没有活动连接"), x + w * 0.5f, cy + 50.0f + 18.0f, kFaint);
+        p.DrawTextCenter(Font::Small, TR("暂无连接"), x + w * 0.5f, cy + 50.0f + 18.0f, kFaint);
     } else {
         const float colPid = 64.0f, colR = 88.0f, colL = 88.0f, colP = 56.0f, colS = 80.0f;
         const float nameW = w - pad * 2.0f - colPid - colR - colL - colP - colS;
         float hx = x + pad;
-        p.DrawText(Font::Small, TR("程序"), hx, cy + 42.0f, kDim);
+        p.DrawText(Font::Small, TR("应用"), hx, cy + 42.0f, kDim);
         p.DrawText(Font::Small, "PID", hx + nameW + 4.0f, cy + 42.0f, kDim);
         p.DrawTextRight(Font::Small, TR("远程端口"), hx + nameW + colPid + colR - 8.0f, cy + 42.0f, kDim);
         p.DrawTextRight(Font::Small, TR("本地端口"), hx + nameW + colPid + colR + colL - 8.0f, cy + 42.0f, kDim);
@@ -1560,6 +1781,48 @@ void App::RenderIpDetail(Painter& p, float x, float y, float w, float h) {
             }
         }
     }
+    cy += hConns + gap;
+
+    // 最近连接（来自历史库，按分钟聚合，保留 30 天）
+    Card(p, x, cy, w, hRecent);
+    p.DrawText(Font::Medium, TR("最近连接"), x + pad, cy + 13.0f, kText);
+    p.DrawTextRight(Font::Small, std::to_string(d.recent.size()) + TR(" 条 · 保留 30 天"), x + w - pad,
+                    cy + 16.0f, kFaint);
+    if (d.recent.empty()) {
+        p.DrawTextCenter(Font::Small, TR("暂无最近连接记录"), x + w * 0.5f, cy + 50.0f + 16.0f, kFaint);
+    } else {
+        const float colTime = 128.0f, colPort = 68.0f, colProto = 56.0f, colCnt = 60.0f;
+        const float appW = w - pad * 2.0f - colTime - colPort - colProto - colCnt;
+        const float t0 = x + pad;
+        const float appX = t0 + colTime;
+        p.DrawText(Font::Small, TR("时间"), t0, cy + 40.0f, kDim);
+        p.DrawText(Font::Small, TR("应用"), appX, cy + 40.0f, kDim);
+        p.DrawTextRight(Font::Small, TR("端口"), appX + appW + colPort - 8.0f, cy + 40.0f, kDim);
+        p.DrawText(Font::Small, TR("协议"), appX + appW + colPort + 8.0f, cy + 40.0f, kDim);
+        p.DrawTextRight(Font::Small, TR("次数"), x + w - pad, cy + 40.0f, kDim);
+        p.FillRect(x + pad, cy + 58.0f, w - pad * 2.0f, 1.0f, WithA(kBorder, 160));
+        for (std::size_t i = 0; i < d.recent.size(); ++i) {
+            const DetailRecent& r = d.recent[i];
+            const float ry = cy + 60.0f + static_cast<float>(i) * 32.0f;
+            const bool hit = Hover(x + 6.0f, ry, w - 12.0f, 30.0f);
+            if (hit) p.FillRoundRect(x + 6.0f, ry, w - 12.0f, 30.0f, 8.0f, kCardHover);
+            const float ty2 = ry + (30.0f - p.TextHeight(Font::Body)) * 0.5f - 1.0f;
+            p.DrawText(Font::Small, FmtRecentTime(r.ts), t0, ty2 + 3.0f, kDim);
+            const std::string nm = r.name.empty() ? r.path : r.name;
+            p.DrawText(Font::Body, p.Fit(Font::Body, nm, appW - 12.0f), appX, ty2, kText);
+            p.DrawTextRight(Font::Body, std::to_string(r.port), appX + appW + colPort - 8.0f, ty2, kText);
+            p.DrawText(Font::Small, r.proto == 17 ? "UDP" : "TCP", appX + appW + colPort + 8.0f, ty2 + 3.0f, kDim);
+            p.DrawTextRight(Font::Small, std::to_string(r.count), x + w - pad, ty2 + 3.0f, kFaint);
+            if (Clickable(6900 + static_cast<int>(i), x + 6.0f, ry, w - 12.0f, 30.0f)) {
+                const std::string ident = r.path.empty() ? r.name : r.path;
+                if (!ident.empty()) {
+                    p.PopClip();
+                    OpenAppDetail(ident);
+                    return;
+                }
+            }
+        }
+    }
 
     p.PopClip();
     Scrollbar(p, x + w + 7.0f, topY, viewH, total, viewH, ipDetailScroll_);
@@ -1569,7 +1832,7 @@ void App::RenderIpDetail(Painter& p, float x, float y, float w, float h) {
 
 void App::RenderConnections(Painter& p, float x, float y, float w, float h) {
     const float fieldW = 280.0f, fieldH = 36.0f;
-    TextField(p, ui::kIdSearchConns, x, y, fieldW, fieldH, &searchConns_, TR("搜索程序、地址或端口"), true);
+    TextField(p, ui::kIdSearchConns, x, y, fieldW, fieldH, &searchConns_, TR("搜索应用、地址或端口"), true);
     std::size_t shown = 0, est = 0;
     for (const ConnItem& c : model_.conns) {
         const bool hit = Contains(c.name, searchConns_) || Contains(c.raddr, searchConns_) ||
@@ -1580,8 +1843,8 @@ void App::RenderConnections(Painter& p, float x, float y, float w, float h) {
         }
     }
     p.DrawTextRight(Font::Small,
-                    std::to_string(shown) + TR(" 条活动连接 · 已建立 ") + std::to_string(est) +
-                        TR(" · 每秒刷新 · 点击程序或地址查看详情"),
+                    std::to_string(shown) + TR(" 条连接 · 已建立 ") + std::to_string(est) +
+                        TR(" · 每秒刷新 · 点击应用或地址查看详情"),
                     x + w, y + 10.0f, kFaint);
 
     const float ty = y + fieldH + 12.0f;
@@ -1599,7 +1862,7 @@ void App::RenderConnections(Painter& p, float x, float y, float w, float h) {
     colX[0] = x + padX;
     for (int i = 0; i < 7; ++i) colX[i + 1] = colX[i] + cw[i];
 
-    static const char* const kHead[7] = { "程序", "PID", "协议", "远程地址", "远程端口", "本地端口", "状态" };
+    static const char* const kHead[7] = { "应用", "PID", "协议", "远程地址", "远程端口", "本地端口", "状态" };
     const float headerH = 38.0f;
     for (int i = 0; i < 7; ++i) {
         if (Clickable(3030 + i, colX[i], ty + 4.0f, cw[i], headerH - 8.0f)) {
@@ -1860,7 +2123,7 @@ void App::RenderSettings(Painter& p, float x, float y, float wOut, float h) {
     float cy = y - setScroll_;
 
     const float hApp = 142.0f, hData = 164.0f, hSvc = 158.0f, hStart = 118.0f, hTraffic = 122.0f,
-                hBackup = 158.0f, hExport = 132.0f, hHist = 214.0f, hRules = 124.0f, hAbout = 104.0f,
+                hBackup = 158.0f, hExport = 132.0f, hHist = 268.0f, hRules = 124.0f, hAbout = 104.0f,
                 gap = 14.0f;
     const float total = hApp + hData + hSvc + hStart + hTraffic + hBackup + hExport + hHist + hRules +
                         hAbout + gap * 9.0f;
@@ -2115,6 +2378,15 @@ void App::RenderSettings(Painter& p, float x, float y, float wOut, float h) {
         } else {
             p.DrawTextCenter(Font::Small, TR("正在积累历史数据…"), gx + gw * 0.5f, gy + gh * 0.5f - 8.0f, kFaint);
         }
+        const float hy = cy + 210.0f;
+        if (Button(p, 4055, x + w - pad - 132.0f, hy, 132.0f, 32.0f, TR("导出历史 CSV"), kSurface2, kText)) {
+            DoExportHistory();
+        }
+        const std::string hm = histExportMsg_.empty()
+                                   ? TR("导出 daily / apps / targets / ports / recent_conns 到数据目录 history_csv")
+                                   : histExportMsg_;
+        p.DrawText(Font::Small, p.Fit(Font::Small, hm, innerW - 148.0f), x + pad, hy + 8.0f,
+                   histExportMsg_.empty() ? kFaint : kDim);
     }
     cy += hHist + gap;
 

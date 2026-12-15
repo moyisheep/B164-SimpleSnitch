@@ -49,11 +49,24 @@ public:
     // 统计周期（应用页/目标页/详情页）：默认全部。
     void SetPeriod(Period p) { period_ = p; }
     Period GetPeriod() const { return period_; }
-    // 应用限速（KB/s，0=不限；两者都为 0 表示移除）。按路径小写匹配。
+    // 限速（KB/s，0=不限；两者都为 0 表示移除）。kind: 0=应用 1=目标 IP 2=远端端口。
     bool SetAppLimit(const std::string& path, std::uint32_t rxKBps, std::uint32_t txKBps,
                      std::string* msg);
+    bool SetTargetLimit(const std::string& ip, std::uint32_t rxKBps, std::uint32_t txKBps,
+                        std::string* msg);
+    bool SetPortLimit(std::uint16_t port, std::uint32_t rxKBps, std::uint32_t txKBps,
+                      std::string* msg);
+    bool SetLimit(int kind, const std::string& key, std::uint32_t rxKBps, std::uint32_t txKBps,
+                  std::string* msg);
     std::uint32_t AppLimitRxKBps(const std::string& path) const;
     std::uint32_t AppLimitTxKBps(const std::string& path) const;
+    std::uint32_t TargetLimitRxKBps(const std::string& ip) const;
+    std::uint32_t TargetLimitTxKBps(const std::string& ip) const;
+    std::uint32_t PortLimitRxKBps(std::uint16_t port) const;
+    std::uint32_t PortLimitTxKBps(std::uint16_t port) const;
+    std::uint32_t LimitHits(int kind, const std::string& key) const;
+    // 导出长期历史为 CSV 到指定目录。
+    bool ExportHistoryCsv(const std::string& dir, std::string* msg);
 
     // 整表替换规则（UI 编辑后整包下发）；JSON 为 Store::RulesJson 格式。
     bool ReplaceRulesJson(const std::string& json, std::string* err);
@@ -102,8 +115,10 @@ private:
     std::vector<TrafficDelta> deltaScratch_;
     Period period_ = Period::All;
     std::unordered_map<std::string, std::uint64_t> paceUntil_;
+    std::unordered_map<std::string, std::uint32_t> paceHits_;  // 限速触发次数
     std::uint64_t paceTick_ = 0;
     std::string paceApplied_;
+    std::unordered_map<std::string, std::uint64_t> seenConns_;  // 最近连接去重（记录新连接）
 
     bool demo_ = false;
     bool paused_ = false;

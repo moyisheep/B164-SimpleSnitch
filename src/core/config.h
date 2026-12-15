@@ -34,6 +34,19 @@ struct AppLimit {
     std::uint32_t txKBps = 0;  // 上传限速
 };
 
+// 目标 IP / 远端端口限速（KB/s；0 表示不限）。
+struct TargetLimit {
+    std::string ip;
+    std::uint32_t rxKBps = 0;
+    std::uint32_t txKBps = 0;
+};
+
+struct PortLimit {
+    std::uint16_t port = 0;
+    std::uint32_t rxKBps = 0;
+    std::uint32_t txKBps = 0;
+};
+
 struct Config {
     AppMode mode = AppMode::SilentAllow;  // 黑名单制：默认放行，只拦 Deny 规则
     FilterAction defaultFilter = FilterAction::Ask;
@@ -44,7 +57,9 @@ struct Config {
     std::uint64_t cacheTtlSec = 300;
     std::size_t pendingCap = 128;
     int minLogLevel = 1;  // 0=trace 1=info 2=warn 3=error
-    std::vector<AppLimit> limits;  // 应用限速表（最多 64 条）
+    std::vector<AppLimit> limits;        // 应用限速表（最多 64 条）
+    std::vector<TargetLimit> targetLimits;  // 目标 IP 限速表（最多 64 条）
+    std::vector<PortLimit> portLimits;      // 远端端口限速表（最多 64 条）
 
     // 越界值夹紧，避免配置文件被手改后把引擎调死。
     void Clamp() {
@@ -62,6 +77,16 @@ struct Config {
         defaultFilter = (f >= 0 && f < 3) ? defaultFilter : FilterAction::Ask;
         if (limits.size() > 64) limits.resize(64);
         for (AppLimit& l : limits) {
+            if (l.rxKBps > 1048576u) l.rxKBps = 1048576u;
+            if (l.txKBps > 1048576u) l.txKBps = 1048576u;
+        }
+        if (targetLimits.size() > 64) targetLimits.resize(64);
+        for (TargetLimit& l : targetLimits) {
+            if (l.rxKBps > 1048576u) l.rxKBps = 1048576u;
+            if (l.txKBps > 1048576u) l.txKBps = 1048576u;
+        }
+        if (portLimits.size() > 64) portLimits.resize(64);
+        for (PortLimit& l : portLimits) {
             if (l.rxKBps > 1048576u) l.rxKBps = 1048576u;
             if (l.txKBps > 1048576u) l.txKBps = 1048576u;
         }

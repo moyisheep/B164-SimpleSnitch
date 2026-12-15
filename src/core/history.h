@@ -96,6 +96,23 @@ struct HistoryPortBytes {
     std::uint64_t rx = 0, tx = 0, denied = 0;
 };
 
+// 最近连接记录（按分钟聚合，保留 30 天）。
+struct HistoryRecentConn {
+    std::int64_t ts = 0;
+    std::string ip, host;
+    std::uint16_t port = 0;
+    std::uint8_t proto = 6;
+    std::uint32_t count = 0;
+};
+
+struct HistoryRecentAppConn {
+    std::int64_t ts = 0;
+    std::string name, path;
+    std::uint16_t port = 0;
+    std::uint8_t proto = 6;
+    std::uint32_t count = 0;
+};
+
 class HistoryDb {
 public:
     HistoryDb();
@@ -142,6 +159,23 @@ public:
     // 用 SQLite 在线备份 API 导出一致性快照（备份用）。
     bool SnapshotTo(const std::string& file, std::string* err) const;
 
+    // 周期总量（全局 day 表 + 未落盘增量）。
+    bool PeriodTotals(Period p, std::uint64_t* rx, std::uint64_t* tx, std::uint64_t* denied) const;
+    // 周期内 24 小时活跃分布（本地时间 0~23 时）。
+    bool QueryHourly(Period p, std::uint64_t rx[24], std::uint64_t tx[24]) const;
+
+    // 最近连接记录：运行时发现新连接时调用；查询返回最近 limit 条（按时间倒序）。
+    void NoteConnection(std::int64_t unixSec, const std::string& appName, const std::string& appPath,
+                        const std::string& ip, const std::string& host, std::uint16_t port,
+                        std::uint8_t proto);
+    bool QueryAppRecentConns(const std::string& ident, int limit,
+                             std::vector<HistoryRecentConn>* out) const;
+    bool QueryTargetRecentConns(const std::string& ip, int limit,
+                                std::vector<HistoryRecentAppConn>* out) const;
+
+    // 导出历史库为 CSV 文件（daily / apps / targets / ports / recent_conns）。
+    bool ExportCsv(const std::string& dir, std::string* msg);
+
     static std::int64_t LocalDayKey(std::int64_t unixSec);
 
 private:
@@ -170,6 +204,18 @@ private:
         std::string appPath;
         std::uint16_t port = 0;
         std::uint64_t rx = 0, tx = 0, denied = 0;
+    };
+    struct ConnDelta {
+        std::int64_t minute = 0;
+        std::string appKey;
+        std::string appName;
+        std::string appPath;
+        std::string ip;
+        std::string host;
+        std::uint16_t port = 0;
+        std::uint8_t proto = 6;
+        std::uint32_t count = 0;
+        std::int64_t lastTs = 0;
     };
 
     bool Exec(const char* sql);
@@ -203,6 +249,7 @@ private:
     std::unordered_map<std::uint16_t, EntDelta> pendingPorts_;
     std::unordered_map<std::string, PairDelta> pendingPairs_;
     std::unordered_map<std::string, AppPortDelta> pendingAppPorts_;
+    std::unordered_map<std::string, ConnDelta> pendingConns_;
 
     // 上一次看到的累计值（用于计算增量）
     struct LastEnt {

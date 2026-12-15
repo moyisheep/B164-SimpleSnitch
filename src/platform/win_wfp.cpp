@@ -46,6 +46,12 @@ const GUID kLayerV6 = {0x4a72393b, 0x319f, 0x44bc,
 // FWPM_CONDITION_ALE_APP_ID = d78e1e87-8644-4ea5-9437-d809ecefc971
 const GUID kCondAppId = {0xd78e1e87, 0x8644, 0x4ea5,
                          {0x94, 0x37, 0xd8, 0x09, 0xec, 0xef, 0xc9, 0x71}};
+// FWPM_CONDITION_IP_REMOTE_PORT = c35a604d-d22b-4e1a-91b4-68f674ee674b
+const GUID kCondRemotePort = {0xc35a604d, 0xd22b, 0x4e1a,
+                              {0x91, 0xb4, 0x68, 0xf6, 0x74, 0xee, 0x67, 0x4b}};
+// FWPM_CONDITION_IP_REMOTE_ADDRESS = b235ae9a-1d64-49b8-a44c-5ff3d9095045
+const GUID kCondRemoteAddr = {0xb235ae9a, 0x1d64, 0x49b8,
+                              {0xa4, 0x4c, 0x5f, 0xf3, 0xd9, 0x09, 0x50, 0x45}};
 
 typedef DWORD (*FnEngineOpen)(HANDLE*, DWORD, PSECURITY_DESCRIPTOR, const FWPM_SESSION0*, HANDLE*);
 typedef DWORD (*FnEngineClose)(HANDLE);
@@ -134,6 +140,8 @@ const _GUID& WfpBlockSubLayerGuid() { return kBlockSub; }
 const _GUID& WfpLayerConnectV4() { return kLayerV4; }
 const _GUID& WfpLayerConnectV6() { return kLayerV6; }
 const _GUID& WfpCondAleAppId() { return kCondAppId; }
+const _GUID& WfpCondIpRemotePort() { return kCondRemotePort; }
+const _GUID& WfpCondIpRemoteAddress() { return kCondRemoteAddr; }
 
 WfpBackend::WfpBackend()
     : engine_(nullptr),

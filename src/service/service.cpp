@@ -214,9 +214,14 @@ private:
                 rt->SetPeriod(static_cast<Period>(pv >= 0 && pv < kPeriodCount ? pv : 4));
             } else if (cmd == "set_limit") {
                 std::string msg;
-                const bool ok = rt->SetAppLimit(j.value("path", std::string()),
-                                                j.value("rx", 0u), j.value("tx", 0u), &msg);
+                const int kind = j.value("kind", 0);
+                const std::string key = j.value("key", std::string());
+                const bool ok = rt->SetLimit(kind, key, j.value("rx", 0u), j.value("tx", 0u), &msg);
                 reply("limit", ok, msg);
+            } else if (cmd == "export_history") {
+                std::string msg;
+                const bool ok = rt->ExportHistoryCsv(j.value("dir", std::string()), &msg);
+                reply("history_export", ok, msg);
             } else if (cmd == "set_rules") {
                 std::string err;
                 if (!rt->ReplaceRulesJson(j.value("json", std::string()), &err))

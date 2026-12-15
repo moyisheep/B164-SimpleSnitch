@@ -69,6 +69,69 @@ bool WfpBackend::AddFilterLocked(AppEnt& e, bool v4, bool permit, std::uint64_t*
     return true;
 }
 
+// 限速节流专用 filter：挂在 PERMIT sublayer 但使用高权重 BLOCK，确保压过同层的
+// PERMIT filter；条件可组合 应用（可选）+ 远端端口（可选）+ 远端地址（可选）。
+bool WfpBackend::AddPaceFilterLocked(AppEnt& e, bool v4, std::uint16_t rport, const IpAddr& raddr,
+                                     std::uint64_t* idOut) {
+    if (engine_ == nullptr) return false;
+    if (!raddr.IsZero() && (v4 == (raddr.v6 != 0))) return false;
+    FnFilterAdd add = reinterpret_cast<FnFilterAdd>(Fn(kFnFilterAdd));
+    FWPM_FILTER0 f;
+    std::memset(&f, 0, sizeof(f));
+    f.layerKey = v4 ? WfpLayerConnectV4() : WfpLayerConnectV6();
+    f.subLayerKey = WfpSubLayerGuid();
+    f.action.type = static_cast<FWP_ACTION_TYPE>(FWP_ACTION_BLOCK);
+    UINT64 weight = 0xFFFFFFFFFFull;
+    f.weight.type = FWP_UINT64;
+    f.weight.uint64 = &weight;
+    f.displayData.name = const_cast<LPWSTR>(L"SimpleSnitch pace");
+    FWPM_FILTER_CONDITION0 conds[3];
+    std::memset(conds, 0, sizeof(conds));
+    int n = 0;
+    if (e.blob != nullptr) {
+        conds[n].fieldKey = WfpCondAleAppId();
+        conds[n].matchType = FWP_MATCH_EQUAL;
+        conds[n].conditionValue.type = FWP_BYTE_BLOB_TYPE;
+        conds[n].conditionValue.byteBlob = static_cast<FWP_BYTE_BLOB*>(e.blob);
+        ++n;
+    }
+    if (rport != 0) {
+        conds[n].fieldKey = WfpCondIpRemotePort();
+        conds[n].matchType = FWP_MATCH_EQUAL;
+        conds[n].conditionValue.type = FWP_UINT16;
+        conds[n].conditionValue.uint16 = rport;
+        ++n;
+    }
+    FWP_BYTE_ARRAY16 addr16;
+    std::memset(&addr16, 0, sizeof(addr16));
+    if (!raddr.IsZero()) {
+        conds[n].fieldKey = WfpCondIpRemoteAddress();
+        conds[n].matchType = FWP_MATCH_EQUAL;
+        if (v4) {
+            std::uint32_t v = 0;
+            std::memcpy(&v, raddr.b, 4);  // 网络序字节直接作为 FWP_UINT32
+            conds[n].conditionValue.type = FWP_UINT32;
+            conds[n].conditionValue.uint32 = v;
+        } else {
+            std::memcpy(addr16.byteArray16, raddr.b, 16);
+            conds[n].conditionValue.type = FWP_BYTE_ARRAY16_TYPE;
+            conds[n].conditionValue.byteArray16 = &addr16;
+        }
+        ++n;
+    }
+    f.numFilterConditions = static_cast<UINT32>(n);
+    f.filterCondition = n > 0 ? conds : nullptr;
+    UINT64 id = 0;
+    const DWORD rc = add(static_cast<HANDLE>(engine_), &f, nullptr, &id);
+    if (rc != ERROR_SUCCESS || id == 0) {
+        SSN_LOGW("FwpmFilterAdd0 pace rc=%lu v%d rport=%u", static_cast<unsigned long>(rc),
+                 v4 ? 4 : 6, static_cast<unsigned>(rport));
+        return false;
+    }
+    if (idOut) *idOut = id;
+    return true;
+}
+
 void WfpBackend::DelFilterLocked(std::uint64_t id) {
     if (id == 0 || engine_ == nullptr) return;
     FnFilterDel del = reinterpret_cast<FnFilterDel>(Fn(kFnFilterDelById));

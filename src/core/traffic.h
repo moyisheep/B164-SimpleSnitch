@@ -81,6 +81,8 @@ struct TrafficPortRow {
     std::uint32_t apps = 0;
     std::uint64_t tx = 0;
     std::uint64_t rx = 0;
+    std::uint64_t txRate = 0;
+    std::uint64_t rxRate = 0;
     std::uint64_t tcpBytes = 0;
     std::uint64_t udpBytes = 0;
     std::uint64_t denied = 0;
@@ -233,6 +235,8 @@ private:
     struct PortEnt {
         std::uint16_t port = 0;
         std::uint64_t tx = 0, rx = 0;
+        std::uint64_t accTx = 0, accRx = 0;
+        std::uint64_t txRate = 0, rxRate = 0;
         std::uint64_t tcpBytes = 0, udpBytes = 0;
         std::uint64_t denied = 0;
         std::uint64_t lastTick = 0;

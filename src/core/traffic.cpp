@@ -430,8 +430,13 @@ void TrafficStore::Record(const TrafficDelta& d, std::uint64_t now) {
         if (pt) pt->tcpBytes += bytes;
     }
     if (pt) {
-        if (isTx) pt->tx += bytes;
-        else pt->rx += bytes;
+        if (isTx) {
+            pt->tx += bytes;
+            pt->accTx += bytes;
+        } else {
+            pt->rx += bytes;
+            pt->accRx += bytes;
+        }
     }
     const std::uint64_t appKey = HashKey(a->key);
     AddUniqueKey(ip->appKeys, appKey, 32);
@@ -533,6 +538,12 @@ void TrafficStore::Tick(std::uint64_t now) {
             e.rxRate = e.accRx * 1000ull / rdt;
             e.accTx = 0;
             e.accRx = 0;
+        }
+        for (PortEnt& p : ports_) {
+            p.txRate = p.accTx * 1000ull / rdt;
+            p.rxRate = p.accRx * 1000ull / rdt;
+            p.accTx = 0;
+            p.accRx = 0;
         }
         rateMarkMs_ = now;
     }
@@ -702,6 +713,8 @@ void TrafficStore::CollectPorts(std::vector<TrafficPortRow>* out) const {
         r.udpBytes = e->udpBytes;
         r.denied = e->denied;
         r.lastTick = e->lastTick;
+        r.txRate = e->txRate;
+        r.rxRate = e->rxRate;
         out->push_back(r);
     }
 }

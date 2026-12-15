@@ -6,6 +6,7 @@
 #include <cstdio>
 #include <ctime>
 #include <filesystem>
+#include <fstream>
 
 #include "traffic.h"
 
@@ -19,6 +20,7 @@ constexpr int kTargetKeepYears = 10;
 constexpr int kTopAppsPerDay = 64;
 constexpr int kTopTargetsPerDay = 64;
 constexpr int kTopPortsPerDay = 32;
+constexpr int kConnKeepDays = 30;
 
 struct Stmt {
     sqlite3_stmt* st = nullptr;
@@ -77,7 +79,13 @@ const char* kSchemaSql =
     " port INTEGER NOT NULL, rx INTEGER NOT NULL DEFAULT 0, tx INTEGER NOT NULL DEFAULT 0,"
     " denied INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(day, app_id, port));"
     "CREATE INDEX IF NOT EXISTS idx_apd_app ON app_port_day(app_id, day);"
-    "PRAGMA user_version=2;";
+    "CREATE TABLE IF NOT EXISTS conn_log(minute INTEGER NOT NULL, app_id INTEGER NOT NULL,"
+    " target_id INTEGER NOT NULL, port INTEGER NOT NULL, proto INTEGER NOT NULL,"
+    " count INTEGER NOT NULL DEFAULT 1, last_ts INTEGER NOT NULL DEFAULT 0,"
+    " PRIMARY KEY(minute, app_id, target_id, port, proto));"
+    "CREATE INDEX IF NOT EXISTS idx_conn_app ON conn_log(app_id, last_ts);"
+    "CREATE INDEX IF NOT EXISTS idx_conn_target ON conn_log(target_id, last_ts);"
+    "PRAGMA user_version=3;";
 
 std::string LowerCopy(std::string s) {
     for (char& c : s)
@@ -93,6 +101,56 @@ void LocalTm(std::int64_t unixSec, std::tm* out) {
     const std::time_t t = static_cast<std::time_t>(unixSec);
     localtime_r(&t, out);
 #endif
+}
+
+// 把 LocalDayKey 还原为本地当天 0 点的 Unix 时间（处理时区偏移非整天的取整误差）。
+std::int64_t DayKeyToMidnight(std::int64_t dayKey) {
+    std::int64_t guess = dayKey * 86400;
+    for (int i = 0; i < 3; ++i) {
+        std::tm tm;
+        LocalTm(guess, &tm);
+        tm.tm_hour = 0;
+        tm.tm_min = 0;
+        tm.tm_sec = 0;
+        tm.tm_isdst = -1;
+        guess = static_cast<std::int64_t>(std::mktime(&tm));
+        std::tm tm2;
+        LocalTm(guess, &tm2);
+        tm2.tm_hour = 0;
+        tm2.tm_min = 0;
+        tm2.tm_sec = 0;
+        tm2.tm_isdst = -1;
+        const std::int64_t mid = static_cast<std::int64_t>(std::mktime(&tm2));
+        if (mid == guess) break;
+        guess = mid;
+    }
+    return guess;
+}
+
+std::string DayKeyString(std::int64_t dayKey) {
+    std::tm tm;
+    LocalTm(DayKeyToMidnight(dayKey), &tm);
+    char buf[32];
+    std::strftime(buf, sizeof(buf), "%Y-%m-%d", &tm);
+    return std::string(buf);
+}
+
+std::string CsvField(const std::string& s) {
+    bool need = false;
+    for (char c : s) {
+        if (c == ',' || c == '"' || c == '\n' || c == '\r') {
+            need = true;
+            break;
+        }
+    }
+    if (!need) return s;
+    std::string out = "\"";
+    for (char c : s) {
+        if (c == '"') out += "\"\"";
+        else out += c;
+    }
+    out += "\"";
+    return out;
 }
 
 }  // namespace
@@ -201,6 +259,7 @@ bool HistoryDb::Open(const std::string& file, std::string* err) {
     pendingPorts_.clear();
     pendingPairs_.clear();
     pendingAppPorts_.clear();
+    pendingConns_.clear();
     lastApps_.clear();
     lastTargets_.clear();
     lastPorts_.clear();
@@ -553,7 +612,9 @@ void HistoryDb::FlushMinute(bool /*force*/) {
         upsert("day");
         minDelta_ = Totals();
     }
-    if (pendingApps_.empty() && pendingTargets_.empty() && pendingPorts_.empty()) return;
+    if (pendingApps_.empty() && pendingTargets_.empty() && pendingPorts_.empty() &&
+        pendingPairs_.empty() && pendingAppPorts_.empty() && pendingConns_.empty())
+        return;
     Exec("BEGIN IMMEDIATE;");
     for (const auto& kv : pendingApps_) {
         const std::int64_t id = AppId(kv.second.path, kv.second.name);
@@ -626,12 +687,31 @@ void HistoryDb::FlushMinute(bool /*force*/) {
         q.BindI64(7, static_cast<std::int64_t>(kv.second.port));
         q.Done();
     }
+    for (const auto& kv : pendingConns_) {
+        const ConnDelta& e = kv.second;
+        const std::int64_t aid = AppId(e.appPath, e.appName);
+        const std::int64_t tid = TargetId(e.ip, e.host);
+        if (aid == 0 || tid == 0) continue;
+        Stmt q(db_, "INSERT INTO conn_log(minute,app_id,target_id,port,proto,count,last_ts)"
+                    " VALUES(?1,?2,?3,?4,?5,?6,?7)"
+                    " ON CONFLICT(minute,app_id,target_id,port,proto) DO UPDATE SET"
+                    " count=count+excluded.count, last_ts=MAX(last_ts,excluded.last_ts)");
+        q.BindI64(1, e.minute);
+        q.BindI64(2, aid);
+        q.BindI64(3, tid);
+        q.BindI64(4, e.port);
+        q.BindI64(5, e.proto);
+        q.BindI64(6, e.count);
+        q.BindI64(7, e.lastTs);
+        q.Done();
+    }
     Exec("COMMIT;");
     pendingApps_.clear();
     pendingTargets_.clear();
     pendingPorts_.clear();
     pendingPairs_.clear();
     pendingAppPorts_.clear();
+    pendingConns_.clear();
 }
 
 void HistoryDb::RollDay(std::int64_t newDay) {
@@ -691,11 +771,15 @@ void HistoryDb::Prune() {
     del("DELETE FROM port_day WHERE day<?1;", dayCut20);
     del("DELETE FROM app_target_day WHERE day<?1;", dayCut10);
     del("DELETE FROM app_port_day WHERE day<?1;", dayCut10);
+    del("DELETE FROM conn_log WHERE minute<?1;",
+        sec / 60 - static_cast<std::int64_t>(kConnKeepDays) * 1440);
     // 清理已不再被引用的应用/目标登记项（保留仍被引用的）。
     Exec("DELETE FROM app WHERE id NOT IN (SELECT DISTINCT app_id FROM app_day)"
-         " AND id NOT IN (SELECT DISTINCT app_id FROM app_target_day);");
+         " AND id NOT IN (SELECT DISTINCT app_id FROM app_target_day)"
+         " AND id NOT IN (SELECT DISTINCT app_id FROM conn_log);");
     Exec("DELETE FROM target WHERE id NOT IN (SELECT DISTINCT target_id FROM target_day)"
-         " AND id NOT IN (SELECT DISTINCT target_id FROM app_target_day);");
+         " AND id NOT IN (SELECT DISTINCT target_id FROM app_target_day)"
+         " AND id NOT IN (SELECT DISTINCT target_id FROM conn_log);");
     Exec("COMMIT;");
     appIds_.clear();
     targetIds_.clear();
@@ -1310,6 +1394,24 @@ bool HistoryDb::QueryAppPorts(const std::string& ident, int limit, Period period
             t.denied = static_cast<std::uint64_t>(q.ColI64(2));
             out->push_back(t);
         }
+        // 旧版历史库没有 app_port_day（升级前的数据）：退回用每日主端口 top_port 汇总，
+        // 让历史应用也能看到端口记录（字节为对应日总流量的近似值）。
+        if (out->empty()) {
+            Stmt q2(db_, "SELECT top_port, COALESCE(SUM(rx+tx),0), COALESCE(SUM(denied),0) FROM app_day"
+                         " WHERE app_id=?1 AND day>=?3 AND top_port<>0"
+                         " GROUP BY top_port ORDER BY SUM(rx+tx) DESC LIMIT ?2");
+            q2.BindI64(1, aid);
+            q2.BindI64(2, limit);
+            q2.BindI64(3, fromDay);
+            while (q2.Step()) {
+                HistoryPortBytes t;
+                const std::int64_t port = q2.ColI64(0);
+                t.port = (port > 0 && port <= 65535) ? static_cast<std::uint16_t>(port) : 0;
+                t.rx = static_cast<std::uint64_t>(q2.ColI64(1));
+                t.denied = static_cast<std::uint64_t>(q2.ColI64(2));
+                if (t.port != 0) out->push_back(t);
+            }
+        }
     }
     const std::string low = LowerCopy(ident);
     for (const auto& kv : pendingAppPorts_) {
@@ -1391,6 +1493,277 @@ bool HistoryDb::QueryTargetPorts(const std::string& ip, int limit, Period period
         return (a.rx + a.tx) > (b.rx + b.tx);
     });
     if (static_cast<int>(out->size()) > limit) out->resize(static_cast<std::size_t>(limit));
+    return true;
+}
+
+bool HistoryDb::PeriodTotals(Period p, std::uint64_t* rx, std::uint64_t* tx,
+                             std::uint64_t* denied) const {
+    if (rx) *rx = 0;
+    if (tx) *tx = 0;
+    if (denied) *denied = 0;
+    if (!db_ || !schemaOk_) return false;
+    const std::int64_t sec = static_cast<std::int64_t>(std::time(nullptr));
+    const std::int64_t fromDay = PeriodStartDay(p, sec);
+    std::uint64_t r = 0, t = 0, d = 0;
+    {
+        Stmt q(db_, "SELECT COALESCE(SUM(rx),0), COALESCE(SUM(tx),0), COALESCE(SUM(denied),0)"
+                    " FROM day WHERE ts>=?1");
+        q.BindI64(1, fromDay);
+        if (q.Step()) {
+            r = static_cast<std::uint64_t>(q.ColI64(0));
+            t = static_cast<std::uint64_t>(q.ColI64(1));
+            d = static_cast<std::uint64_t>(q.ColI64(2));
+        }
+    }
+    if (started_ && curDay_ >= fromDay) {
+        r += minDelta_.rx;
+        t += minDelta_.tx;
+        d += minDelta_.denied;
+    }
+    if (rx) *rx = r;
+    if (tx) *tx = t;
+    if (denied) *denied = d;
+    return true;
+}
+
+bool HistoryDb::QueryHourly(Period p, std::uint64_t rx[24], std::uint64_t tx[24]) const {
+    if (!rx || !tx) return false;
+    for (int i = 0; i < 24; ++i) {
+        rx[i] = 0;
+        tx[i] = 0;
+    }
+    if (!db_ || !schemaOk_) return false;
+    const std::int64_t sec = static_cast<std::int64_t>(std::time(nullptr));
+    std::int64_t fromHour = 0;
+    if (p != Period::All) {
+        const std::int64_t fromDay = PeriodStartDay(p, sec);
+        fromHour = DayKeyToMidnight(fromDay) / 3600;
+    }
+    Stmt q(db_, "SELECT ts, rx, tx FROM hour WHERE ts>=?1 ORDER BY ts");
+    q.BindI64(1, fromHour);
+    while (q.Step()) {
+        const std::int64_t hourTs = q.ColI64(0);
+        std::tm tm;
+        LocalTm(hourTs * 3600, &tm);
+        if (tm.tm_hour >= 0 && tm.tm_hour < 24) {
+            rx[tm.tm_hour] += static_cast<std::uint64_t>(q.ColI64(1));
+            tx[tm.tm_hour] += static_cast<std::uint64_t>(q.ColI64(2));
+        }
+    }
+    if (started_) {
+        const std::int64_t curHour = sec / 3600;
+        if (curHour >= fromHour) {
+            std::tm tm;
+            LocalTm(curHour * 3600, &tm);
+            if (tm.tm_hour >= 0 && tm.tm_hour < 24) {
+                rx[tm.tm_hour] += hourDelta_.rx;
+                tx[tm.tm_hour] += hourDelta_.tx;
+            }
+        }
+    }
+    return true;
+}
+
+void HistoryDb::NoteConnection(std::int64_t unixSec, const std::string& appName,
+                               const std::string& appPath, const std::string& ip,
+                               const std::string& host, std::uint16_t port, std::uint8_t proto) {
+    if (!db_ || !schemaOk_) return;
+    if (ip.empty() || port == 0) return;
+    std::string appKey = LowerCopy(appPath.empty() ? appName : appPath);
+    if (appKey.empty()) return;
+    const std::int64_t minute = unixSec / 60;
+    const std::string key = std::to_string(minute) + "|" + appKey + "|" + ip + "|" +
+                            std::to_string(port) + "|" + std::to_string(static_cast<int>(proto));
+    ConnDelta& e = pendingConns_[key];
+    e.minute = minute;
+    e.appKey = appKey;
+    e.appName = appName.empty() ? appPath : appName;
+    e.appPath = appPath;
+    e.ip = ip;
+    if (!host.empty()) e.host = host;
+    e.port = port;
+    e.proto = proto;
+    if (e.count < 0xFFFFu) ++e.count;
+    e.lastTs = unixSec;
+    if (pendingConns_.size() > 4096) FlushMinute(false);
+}
+
+bool HistoryDb::QueryAppRecentConns(const std::string& ident, int limit,
+                                    std::vector<HistoryRecentConn>* out) const {
+    if (!out) return false;
+    out->clear();
+    if (ident.empty()) return false;
+    if (limit < 1) limit = 1;
+    if (limit > 100) limit = 100;
+    if (!db_ || !schemaOk_) return false;
+    const std::int64_t aid = FindAppId(ident);
+    if (aid == 0) return false;
+    Stmt q(db_,
+           "SELECT MAX(c.last_ts), t.ip, t.host, c.port, c.proto, SUM(c.count) FROM conn_log c"
+           " JOIN target t ON t.id=c.target_id WHERE c.app_id=?1"
+           " GROUP BY t.ip, c.port, c.proto ORDER BY MAX(c.last_ts) DESC LIMIT ?2");
+    q.BindI64(1, aid);
+    q.BindI64(2, limit);
+    while (q.Step()) {
+        HistoryRecentConn r;
+        r.ts = q.ColI64(0);
+        r.ip = q.ColText(1);
+        r.host = q.ColText(2);
+        const std::int64_t port = q.ColI64(3);
+        r.port = (port > 0 && port <= 65535) ? static_cast<std::uint16_t>(port) : 0;
+        r.proto = static_cast<std::uint8_t>(q.ColI64(4));
+        r.count = static_cast<std::uint32_t>(q.ColI64(5));
+        out->push_back(std::move(r));
+    }
+    return true;
+}
+
+bool HistoryDb::QueryTargetRecentConns(const std::string& ip, int limit,
+                                       std::vector<HistoryRecentAppConn>* out) const {
+    if (!out) return false;
+    out->clear();
+    if (ip.empty()) return false;
+    if (limit < 1) limit = 1;
+    if (limit > 100) limit = 100;
+    if (!db_ || !schemaOk_) return false;
+    const std::int64_t tid = FindTargetId(ip);
+    if (tid == 0) return false;
+    Stmt q(db_,
+           "SELECT MAX(c.last_ts), a.name, a.path, c.port, c.proto, SUM(c.count) FROM conn_log c"
+           " JOIN app a ON a.id=c.app_id WHERE c.target_id=?1"
+           " GROUP BY a.id, c.port, c.proto ORDER BY MAX(c.last_ts) DESC LIMIT ?2");
+    q.BindI64(1, tid);
+    q.BindI64(2, limit);
+    while (q.Step()) {
+        HistoryRecentAppConn r;
+        r.ts = q.ColI64(0);
+        r.name = q.ColText(1);
+        r.path = q.ColText(2);
+        const std::int64_t port = q.ColI64(3);
+        r.port = (port > 0 && port <= 65535) ? static_cast<std::uint16_t>(port) : 0;
+        r.proto = static_cast<std::uint8_t>(q.ColI64(4));
+        r.count = static_cast<std::uint32_t>(q.ColI64(5));
+        out->push_back(std::move(r));
+    }
+    return true;
+}
+
+bool HistoryDb::ExportCsv(const std::string& dir, std::string* msg) {
+    if (!db_ || !schemaOk_) {
+        if (msg) *msg = "历史数据库未就绪";
+        return false;
+    }
+    if (dir.empty()) {
+        if (msg) *msg = "导出目录为空";
+        return false;
+    }
+    FlushMinute(false);
+    namespace fs = std::filesystem;
+    std::error_code ec;
+    fs::create_directories(dir, ec);
+    if (ec) {
+        if (msg) *msg = "无法创建目录：" + ec.message();
+        return false;
+    }
+    const std::string bom = "\xEF\xBB\xBF";
+    auto writeFile = [&](const char* name, const std::string& body, std::string* err) -> bool {
+        const std::string path = (fs::path(dir) / name).string();
+        std::ofstream f(path, std::ios::binary | std::ios::trunc);
+        if (!f) {
+            if (err) *err = "无法写入 " + path;
+            return false;
+        }
+        f << bom << body;
+        f.close();
+        if (!f) {
+            if (err) *err = "写入不完整 " + path;
+            return false;
+        }
+        return true;
+    };
+    std::string err;
+    // daily.csv
+    {
+        std::string out = "day,rx,tx,tcp_rx,tcp_tx,udp_rx,udp_tx,denied\r\n";
+        Stmt q(db_, "SELECT ts,rx,tx,tcp_rx,tcp_tx,udp_rx,udp_tx,denied FROM day ORDER BY ts");
+        while (q.Step()) {
+            out += DayKeyString(q.ColI64(0));
+            for (int i = 1; i < 8; ++i) out += "," + std::to_string(q.ColI64(i));
+            out += "\r\n";
+        }
+        if (!writeFile("daily.csv", out, &err)) {
+            if (msg) *msg = err;
+            return false;
+        }
+    }
+    // apps.csv
+    {
+        std::string out = "day,app,path,rx,tx,denied,top_port\r\n";
+        Stmt q(db_, "SELECT d.day, a.name, a.path, d.rx, d.tx, d.denied, d.top_port"
+                    " FROM app_day d JOIN app a ON a.id=d.app_id ORDER BY d.day, (d.rx+d.tx) DESC");
+        while (q.Step()) {
+            out += DayKeyString(q.ColI64(0));
+            out += "," + CsvField(q.ColText(1)) + "," + CsvField(q.ColText(2));
+            for (int i = 3; i < 7; ++i) out += "," + std::to_string(q.ColI64(i));
+            out += "\r\n";
+        }
+        if (!writeFile("apps.csv", out, &err)) {
+            if (msg) *msg = err;
+            return false;
+        }
+    }
+    // targets.csv
+    {
+        std::string out = "day,ip,host,rx,tx,denied,top_port\r\n";
+        Stmt q(db_, "SELECT d.day, t.ip, t.host, d.rx, d.tx, d.denied, d.top_port"
+                    " FROM target_day d JOIN target t ON t.id=d.target_id"
+                    " ORDER BY d.day, (d.rx+d.tx) DESC");
+        while (q.Step()) {
+            out += DayKeyString(q.ColI64(0));
+            out += "," + CsvField(q.ColText(1)) + "," + CsvField(q.ColText(2));
+            for (int i = 3; i < 7; ++i) out += "," + std::to_string(q.ColI64(i));
+            out += "\r\n";
+        }
+        if (!writeFile("targets.csv", out, &err)) {
+            if (msg) *msg = err;
+            return false;
+        }
+    }
+    // ports.csv
+    {
+        std::string out = "day,port,rx,tx,denied,apps\r\n";
+        Stmt q(db_, "SELECT day,port,rx,tx,denied,apps FROM port_day ORDER BY day, (rx+tx) DESC");
+        while (q.Step()) {
+            out += DayKeyString(q.ColI64(0));
+            for (int i = 1; i < 6; ++i) out += "," + std::to_string(q.ColI64(i));
+            out += "\r\n";
+        }
+        if (!writeFile("ports.csv", out, &err)) {
+            if (msg) *msg = err;
+            return false;
+        }
+    }
+    // recent_conns.csv
+    {
+        std::string out = "time,app,path,ip,port,proto,count\r\n";
+        Stmt q(db_, "SELECT c.last_ts, a.name, a.path, t.ip, c.port, c.proto, c.count"
+                    " FROM conn_log c JOIN app a ON a.id=c.app_id"
+                    " JOIN target t ON t.id=c.target_id ORDER BY c.last_ts DESC LIMIT 5000");
+        while (q.Step()) {
+            std::tm tm;
+            LocalTm(q.ColI64(0), &tm);
+            char tbuf[32];
+            std::strftime(tbuf, sizeof(tbuf), "%Y-%m-%d %H:%M", &tm);
+            out += std::string(tbuf) + "," + CsvField(q.ColText(1)) + "," + CsvField(q.ColText(2)) + "," +
+                   CsvField(q.ColText(3)) + "," + std::to_string(q.ColI64(4)) + "," +
+                   std::to_string(q.ColI64(5)) + "," + std::to_string(q.ColI64(6)) + "\r\n";
+        }
+        if (!writeFile("recent_conns.csv", out, &err)) {
+            if (msg) *msg = err;
+            return false;
+        }
+    }
+    if (msg) *msg = "已导出历史 CSV 到 " + dir;
     return true;
 }
 

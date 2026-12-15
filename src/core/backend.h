@@ -40,6 +40,14 @@ struct BackendInfo {
     std::string error;
 };
 
+// 限速节流条件：应用（可选）+ 远端端口（可选）+ 远端地址（可选），三者可组合。
+struct PaceSpec {
+    std::string key;       // 唯一键，如 "app:path" / "ip:1.2.3.4" / "port:443"
+    std::string appPath;   // 非空表示限定该程序
+    std::uint16_t rport = 0;  // 非 0 表示限定远端端口
+    IpAddr raddr;             // 非零表示限定远端地址
+};
+
 // 后端只搬运事实，不做决策：决策一律在 core 的 CompiledRules 里完成。
 class IFirewallBackend {
 public:
@@ -62,8 +70,8 @@ public:
     // 黑名单制后端的规则同步：把当前所有 Deny 规则涉及的程序路径下发。
     // 默认放行的后端（WFP）据此只挂少量 BLOCK filter；扣包后端不关心，空实现。
     virtual void SyncDenies(const std::vector<std::string>& /*paths*/) {}
-    // 限速节流：暂时 BLOCK 指定程序（与黑名单独立，不记账），为空表示全部解除。
-    virtual void SyncPacing(const std::vector<std::string>& /*paths*/) {}
+    // 限速节流：暂时 BLOCK 指定条件（与黑名单独立，不记账），为空表示全部解除。
+    virtual void SyncPacing(const std::vector<PaceSpec>& /*specs*/) {}
 };
 
 // 后端不可用时的统一文案，UI 直接显示，不抛异常。

@@ -86,6 +86,7 @@ bool App::Init(const std::string& cliHome, bool demo, bool minimized) {
         }
     }
     if (localInit_ && runtime_) {
+        runtime_->SetPeriod(static_cast<Period>(period_));
         uiRules_.ResetAll();
         const LoadReport rep = Store::RulesFromJson(runtime_->RulesJson(), &uiRules_);
         rulesSynced_ = rep.ok;
@@ -137,6 +138,10 @@ void App::Tick() {
                 if (client_.Connect(0)) {
                     rulesSynced_ = false;
                     client_.Send("{\"cmd\":\"get_rules\"}");
+                    nlohmann::json pj;
+                    pj["cmd"] = "period";
+                    pj["period"] = period_;
+                    client_.Send(pj.dump());
                 }
             }
         }
@@ -176,6 +181,10 @@ void App::Tick() {
                             const bool ok = j.value("ok", false);
                             const std::string dir = j.value("dir", dataDirInput_);
                             OnDataDirChanged(dir, ok, msg);
+                        } else if (kind == "history_export" && req != 0 && req == histExportReq_) {
+                            histExportReq_ = 0;
+                            histExportMsg_ = msg;
+                            Toast(msg);
                         }
                     } catch (...) {
                     }
@@ -220,6 +229,16 @@ void App::Tick() {
         }
     }
     HandleTray();
+    // 托盘提示动态显示实时上下行速率（约 1.5 秒刷新一次）。
+    if (trayOk_ && now_ - trayTipTick_ >= 1500ull) {
+        trayTipTick_ = now_;
+        std::string tip = "SimpleSnitch";
+        if (model_.rxRate != 0 || model_.txRate != 0) {
+            tip += "  ↓" + FmtRate(model_.rxRate) + " ↑" + FmtRate(model_.txRate);
+        }
+        if (silent_) tip += TR("（静默）");
+        tray_.SetTip(tip);
+    }
     if (now_ - autoTick_ >= 2000ull) {
         autoTick_ = now_;
         autoOn_ = AutostartEnabled();
@@ -271,6 +290,11 @@ void App::FromSnapshot(const UiSnapshot& s) {
     m.histTotalTx = s.histTotalTx;
     m.histTotalDenied = s.histTotalDenied;
     m.todayDenied = s.todayDenied;
+    m.periodRx = s.periodRx;
+    m.periodTx = s.periodTx;
+    m.periodDenied = s.periodDenied;
+    m.hourRx.assign(s.hourRx, s.hourRx + 24);
+    m.hourTx.assign(s.hourTx, s.hourTx + 24);
     m.dataDir = s.dataDir;
     m.dnsError = s.dnsError;
     {
@@ -302,6 +326,7 @@ void App::FromSnapshot(const UiSnapshot& s) {
         r.lastTick = a.lastTick;
         r.limitRx = a.limitRx;
         r.limitTx = a.limitTx;
+        r.limitHits = a.limitHits;
         for (int k = 0; k < SNAP_SPARK; ++k) {
             r.sparkRx[k] = a.sparkRx[k];
             r.sparkTx[k] = a.sparkTx[k];
@@ -322,6 +347,7 @@ void App::FromSnapshot(const UiSnapshot& s) {
         r.txRate = a.txRate;
         r.rxRate = a.rxRate;
         r.denied = a.denied;
+        r.limitHits = a.limitHits;
         r.lastTick = a.lastTick;
         if (!r.host.empty() && !r.ip.empty()) m.ipHost.emplace(r.ip, r.host);
         m.ips.push_back(std::move(r));
@@ -547,6 +573,8 @@ void App::LoadUiPrefs() {
             theme_ = j.value("theme", 0) == 1 ? 1 : 0;
             const std::string l = j.value("lang", std::string("zh"));
             lang_ = (l == "en") ? 1 : 0;
+            const int pv = j.value("period", 4);
+            period_ = (pv >= 0 && pv <= 4) ? pv : 4;
         } catch (...) {
         }
     }
@@ -558,6 +586,7 @@ void App::SaveUiPrefs() {
     nlohmann::json j;
     j["theme"] = theme_;
     j["lang"] = lang_ == 1 ? "en" : "zh";
+    j["period"] = period_;
     std::string err;
     Store::AtomicWrite((std::filesystem::path(defaultRoot_) / "ui.json").string(), j.dump(2), &err);
 }
@@ -665,6 +694,7 @@ void App::DoSetPeriod(int p) {
         RequestDetail(true);
     }
     lastModelTick_ = 0;
+    SaveUiPrefs();  // 周期偏好持久化到 ui.json
 }
 
 void App::SwitchPage(int p) {
@@ -680,34 +710,72 @@ void App::SwitchPage(int p) {
     pageEnterTick_ = now_;
 }
 
-void App::OpenLimitDialog(const std::string& key, const std::string& name, std::uint32_t rxKBps,
-                          std::uint32_t txKBps) {
+void App::OpenLimitDialog(int kind, const std::string& key, const std::string& name,
+                          std::uint32_t rxKBps, std::uint32_t txKBps, std::uint32_t hits) {
     if (key.empty()) return;
     limitOpen_ = true;
+    limitKind_ = kind;
     limitKey_ = key;
     limitName_ = name.empty() ? key : name;
+    limitHits_ = hits;
     limitRxBuf_ = rxKBps > 0 ? std::to_string(rxKBps) : std::string();
     limitTxBuf_ = txKBps > 0 ? std::to_string(txKBps) : std::string();
     focusId_ = ui::kIdLimitRx;
 }
 
-void App::DoSetLimit(const std::string& key, std::uint32_t rxKBps, std::uint32_t txKBps) {
+void App::DoSetLimit(int kind, const std::string& key, std::uint32_t rxKBps, std::uint32_t txKBps) {
     if (key.empty()) return;
     if (remote_) {
         nlohmann::json j;
         j["cmd"] = "set_limit";
-        j["path"] = key;
+        j["kind"] = kind;
+        j["key"] = key;
         j["rx"] = rxKBps;
         j["tx"] = txKBps;
         SendCmd(j.dump());
         Toast(TR("限速已保存"));
     } else if (runtime_) {
         std::string msg;
-        const bool ok = runtime_->SetAppLimit(key, rxKBps, txKBps, &msg);
+        const bool ok = runtime_->SetLimit(kind, key, rxKBps, txKBps, &msg);
         Toast(ok ? TR("限速已保存") : std::string(TR("限速设置失败：")) + msg);
     }
     lastModelTick_ = 0;
     detailTick_ = 0;
+}
+
+void App::DoExportHistory() {
+    std::string dir = CurrentDataDir();
+    if (dir.empty()) {
+        Toast(TR("当前没有可用的数据源"));
+        return;
+    }
+    if (dir.back() != '\\' && dir.back() != '/') dir += "\\";
+    dir += "history_csv";
+    histExportMsg_ = TR("正在导出历史 CSV…");
+    if (remote_) {
+        if (!client_.Connected()) {
+            histExportMsg_ = TR("后台服务未连接");
+            Toast(histExportMsg_);
+            return;
+        }
+        nlohmann::json j;
+        j["cmd"] = "export_history";
+        j["dir"] = dir;
+        j["req"] = ++reqSeq_;
+        histExportReq_ = reqSeq_;
+        SendCmd(j.dump());
+        Toast(histExportMsg_);
+        return;
+    }
+    if (!runtime_) {
+        histExportMsg_ = TR("当前没有可用的数据源");
+        Toast(histExportMsg_);
+        return;
+    }
+    std::string msg;
+    const bool ok = runtime_->ExportHistoryCsv(dir, &msg);
+    histExportMsg_ = ok ? (std::string(TR("已导出历史 CSV 到 ")) + dir) : msg;
+    Toast(histExportMsg_);
 }
 
 void App::DoSetTheme(int theme) {
@@ -1067,6 +1135,7 @@ void App::ApplyDetailReply(const std::string& json) {
             d.active = j.value("active", false);
             d.limitRx = j.value("limitRx", 0u);
             d.limitTx = j.value("limitTx", 0u);
+            d.limitHits = j.value("limitHits", 0u);
             if (j.contains("ips") && j.at("ips").is_array()) {
                 for (const auto& x : j.at("ips")) {
                     DetailPair p;
@@ -1086,7 +1155,22 @@ void App::ApplyDetailReply(const std::string& json) {
                     p.port = static_cast<std::uint16_t>(x.value("port", 0));
                     p.bytes = x.value("bytes", 0ull);
                     p.active = x.value("active", false);
+                    p.limitRx = x.value("limitRx", 0u);
+                    p.limitTx = x.value("limitTx", 0u);
+                    p.limitHits = x.value("limitHits", 0u);
                     d.ports.push_back(p);
+                }
+            }
+            if (j.contains("recent") && j.at("recent").is_array()) {
+                for (const auto& x : j.at("recent")) {
+                    DetailRecent r;
+                    r.ts = x.value("ts", static_cast<std::int64_t>(0));
+                    r.ip = x.value("ip", std::string());
+                    r.host = x.value("host", std::string());
+                    r.port = static_cast<std::uint16_t>(x.value("port", 0));
+                    r.proto = static_cast<std::uint8_t>(x.value("proto", 6));
+                    r.count = x.value("count", 0u);
+                    d.recent.push_back(std::move(r));
                 }
             }
             if (j.contains("conns") && j.at("conns").is_array()) {
@@ -1117,6 +1201,9 @@ void App::ApplyDetailReply(const std::string& json) {
             d.rxRate = j.value("rxRate", 0ull);
             d.denied = j.value("denied", 0ull);
             d.active = j.value("active", false);
+            d.limitRx = j.value("limitRx", 0u);
+            d.limitTx = j.value("limitTx", 0u);
+            d.limitHits = j.value("limitHits", 0u);
             if (j.contains("apps") && j.at("apps").is_array()) {
                 for (const auto& x : j.at("apps")) {
                     DetailAppRef a;
@@ -1135,7 +1222,22 @@ void App::ApplyDetailReply(const std::string& json) {
                     p.port = static_cast<std::uint16_t>(x.value("port", 0));
                     p.bytes = x.value("bytes", 0ull);
                     p.active = x.value("active", false);
+                    p.limitRx = x.value("limitRx", 0u);
+                    p.limitTx = x.value("limitTx", 0u);
+                    p.limitHits = x.value("limitHits", 0u);
                     d.ports.push_back(p);
+                }
+            }
+            if (j.contains("recent") && j.at("recent").is_array()) {
+                for (const auto& x : j.at("recent")) {
+                    DetailRecent r;
+                    r.ts = x.value("ts", static_cast<std::int64_t>(0));
+                    r.name = x.value("name", std::string());
+                    r.path = x.value("path", std::string());
+                    r.port = static_cast<std::uint16_t>(x.value("port", 0));
+                    r.proto = static_cast<std::uint8_t>(x.value("proto", 6));
+                    r.count = x.value("count", 0u);
+                    d.recent.push_back(std::move(r));
                 }
             }
             if (j.contains("conns") && j.at("conns").is_array()) {
@@ -1871,9 +1973,14 @@ void App::RenderLimitModal(Painter& p, float w, float h) {
 
     const float px = x + 24.0f;
     float cy = y + 20.0f;
-    p.DrawText(Font::Medium, TR("应用限速设置"), px, cy, kText);
+    p.DrawText(Font::Medium, TR("限速设置"), px, cy, kText);
     cy += 28.0f;
     p.DrawText(Font::Small, p.Fit(Font::Small, limitName_, pw - 48.0f), px, cy, kFaint);
+    if (limitHits_ > 0) {
+        char hb[64];
+        std::snprintf(hb, sizeof(hb), "%s %u", TR("本次会话已触发限速").c_str(), limitHits_);
+        p.DrawTextRight(Font::Small, hb, x + pw - 24.0f, cy, kWarn);
+    }
     cy += 26.0f;
 
     p.DrawText(Font::Small, TR("下载限速（KB/s，留空或 0 表示不限）"), px, cy, kDim);
@@ -1903,14 +2010,14 @@ void App::RenderLimitModal(Painter& p, float w, float h) {
     const float bwid = (pw - 48.0f - 16.0f) / 3.0f;
     if (Button(p, ui::kIdLimitSave, px, cy, bwid, 36.0f, TR("保存限速"), kAccent, kOnAccent)) {
         const std::string key = limitKey_;
-        DoSetLimit(key, parseK(limitRxBuf_), parseK(limitTxBuf_));
+        DoSetLimit(limitKind_, key, parseK(limitRxBuf_), parseK(limitTxBuf_));
         limitOpen_ = false;
         focusId_ = 0;
         return;
     }
     if (Button(p, ui::kIdLimitClear, px + bwid + 8.0f, cy, bwid, 36.0f, TR("取消限速"), kDeny, kDeny, true)) {
         const std::string key = limitKey_;
-        DoSetLimit(key, 0, 0);
+        DoSetLimit(limitKind_, key, 0, 0);
         limitOpen_ = false;
         focusId_ = 0;
         return;

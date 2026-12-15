@@ -7,7 +7,7 @@
 namespace ssn {
 
 constexpr std::uint32_t kSnapMagic = 0x53534E50u;  // 'SSNP'
-constexpr std::uint32_t kSnapVersion = 7u;
+constexpr std::uint32_t kSnapVersion = 8u;
 
 constexpr int SNAP_APPS = 256;
 constexpr int SNAP_IPS = 256;
@@ -32,6 +32,7 @@ struct SnapApp {
     std::uint16_t topPort2;  // 次大远端端口
     std::uint16_t limitRx;   // 下载限速 KB/s（0=不限）
     std::uint16_t limitTx;   // 上传限速 KB/s（0=不限）
+    std::uint32_t limitHits; // 限速触发次数（本次会话）
     std::uint64_t tx;
     std::uint64_t rx;
     std::uint64_t txRate;
@@ -46,7 +47,7 @@ struct SnapIp {
     char ip[SNAP_IP];
     char host[SNAP_HOST];
     std::uint32_t apps;
-    std::uint32_t pad;
+    std::uint32_t limitHits;  // 目标限速触发次数
     std::uint16_t topPort;
     std::uint16_t topPort2;
     std::uint64_t tx;
@@ -151,6 +152,12 @@ struct UiSnapshot {
     std::uint64_t histTotalTx;
     std::uint64_t histTotalDenied;
     std::uint64_t todayDenied;
+    // 当前统计周期的汇总与 24 小时活跃分布（统计页）
+    std::uint64_t periodRx;
+    std::uint64_t periodTx;
+    std::uint64_t periodDenied;
+    std::uint64_t hourRx[24];
+    std::uint64_t hourTx[24];
     char dataDir[SNAP_PATH];   // 当前实际数据目录（服务/本机）
     char dnsError[SNAP_HOST];  // 最近一次 DNS 缓存轮询错误（空=正常）
     std::uint32_t histRx[SNAP_HIST];

@@ -58,13 +58,14 @@ private:
         std::uint32_t pid = 0, live = 0, ips = 0, flows = 0;
         std::uint16_t topPort = 0, topPort2 = 0;
         std::uint64_t tx = 0, rx = 0, txRate = 0, rxRate = 0, denied = 0, lastTick = 0;
-        std::uint32_t limitRx = 0, limitTx = 0;  // KB/s，0 表示不限
+        std::uint32_t limitRx = 0, limitTx = 0, limitHits = 0;  // KB/s（0 不限）与触发次数
         std::uint32_t sparkRx[SNAP_SPARK] = {};
         std::uint32_t sparkTx[SNAP_SPARK] = {};
     };
     struct IpRow {
         std::string ip, host;
         std::uint32_t apps = 0;
+        std::uint32_t limitHits = 0;
         std::uint16_t topPort = 0, topPort2 = 0;
         std::uint64_t tx = 0, rx = 0, txRate = 0, rxRate = 0, denied = 0, lastTick = 0;
     };
@@ -104,6 +105,8 @@ private:
         std::uint32_t histDays = 0;
         std::uint64_t todayRx = 0, todayTx = 0, weekRx = 0, weekTx = 0, monthRx = 0, monthTx = 0;
         std::uint64_t histTotalRx = 0, histTotalTx = 0, histTotalDenied = 0, todayDenied = 0;
+        std::uint64_t periodRx = 0, periodTx = 0, periodDenied = 0;
+        std::vector<std::uint64_t> hourRx, hourTx;  // 24 小时活跃分布
         std::string dataDir, dnsError;
         std::vector<std::uint64_t> histDailyRx, histDailyTx;
         std::vector<float> histRx, histTx;
@@ -131,6 +134,14 @@ private:
         std::uint16_t port = 0;
         std::uint64_t bytes = 0;
         bool active = false;
+        std::uint32_t limitRx = 0, limitTx = 0, limitHits = 0;
+    };
+    struct DetailRecent {
+        std::int64_t ts = 0;
+        std::string ip, host, name, path;
+        std::uint16_t port = 0;
+        std::uint8_t proto = 6;
+        std::uint32_t count = 0;
     };
     struct DetailConn {
         std::string name, raddr;
@@ -143,19 +154,22 @@ private:
         std::string name, path;
         std::uint32_t pid = 0, live = 0;
         std::uint64_t tx = 0, rx = 0, txRate = 0, rxRate = 0, denied = 0, flows = 0;
-        std::uint32_t limitRx = 0, limitTx = 0;
+        std::uint32_t limitRx = 0, limitTx = 0, limitHits = 0;
         std::vector<DetailPair> ips;
         std::vector<DetailPort> ports;
         std::vector<DetailConn> conns;
+        std::vector<DetailRecent> recent;
         std::vector<std::pair<std::uint64_t, std::uint64_t>> hist;  // (rx,tx) 近 14 天
     };
     struct IpDetailData {
         bool ok = false, active = false;
         std::string ip, host;
         std::uint64_t tx = 0, rx = 0, txRate = 0, rxRate = 0, denied = 0;
+        std::uint32_t limitRx = 0, limitTx = 0, limitHits = 0;
         std::vector<DetailAppRef> apps;
         std::vector<DetailPort> ports;
         std::vector<DetailConn> conns;
+        std::vector<DetailRecent> recent;
     };
 
     // ---- 数据 ----
@@ -170,9 +184,10 @@ private:
     void DoSetResolve(bool on);
     void DoSetPeriod(int p);
     void SwitchPage(int p);
-    void OpenLimitDialog(const std::string& key, const std::string& name, std::uint32_t rxKBps,
-                         std::uint32_t txKBps);
-    void DoSetLimit(const std::string& key, std::uint32_t rxKBps, std::uint32_t txKBps);
+    void OpenLimitDialog(int kind, const std::string& key, const std::string& name,
+                         std::uint32_t rxKBps, std::uint32_t txKBps, std::uint32_t hits = 0);
+    void DoSetLimit(int kind, const std::string& key, std::uint32_t rxKBps, std::uint32_t txKBps);
+    void DoExportHistory();
     void DoSetTheme(int theme);
     void DoSetLang(int lang);
     void DoBackup();
@@ -305,9 +320,14 @@ private:
     int ipDetPortCol_ = 2;
     bool ipDetPortDesc_ = true;
 
-    // 应用限速弹窗
+    // 限速弹窗（kind: 0 应用 1 目标 IP 2 远端端口）
     bool limitOpen_ = false;
+    int limitKind_ = 0;
+    std::uint32_t limitHits_ = 0;
     std::string limitKey_, limitName_, limitRxBuf_, limitTxBuf_;
+    std::string histExportMsg_;
+    int histExportReq_ = 0;
+    std::uint64_t trayTipTick_ = 0;
 
     // 偏好与设置
     int theme_ = 0;  // 0 深色 1 浅色

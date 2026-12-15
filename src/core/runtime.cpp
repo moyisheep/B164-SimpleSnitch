@@ -3,7 +3,9 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
+#include <ctime>
 #include <filesystem>
 #include <memory>
 
@@ -52,6 +54,10 @@ std::string LowerKey(std::string s) {
         if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
     return s;
 }
+
+std::string AppPaceKey(const std::string& pathOrName) { return "app:" + LowerKey(pathOrName); }
+std::string IpPaceKey(const std::string& ip) { return "ip:" + ip; }
+std::string PortPaceKey(std::uint16_t port) { return "port:" + std::to_string(port); }
 
 std::string FmtIp(Ipv4 ip) {
     char buf[24];
@@ -269,6 +275,27 @@ void Runtime::Tick(std::uint64_t now) {
     if (now - connTick_ >= 1000ull) {
         connTick_ = now;
         PollConnTable(&conns_);
+        // 记录新出现的连接（最近连接记录，按分钟聚合入历史库，保留 30 天）。
+        if (!demo_ && history_.Ready()) {
+            std::unordered_map<std::string, std::uint64_t> cur;
+            cur.reserve(conns_.size() * 2 + 8);
+            const std::int64_t sec = static_cast<std::int64_t>(std::time(nullptr));
+            for (const ConnRow& c : conns_) {
+                if (c.raddr.IsZero() || c.rport == 0) continue;
+                const std::string ip = FormatIp(c.raddr);
+                const std::string key = std::to_string(c.pid) + "|" +
+                                        std::to_string(static_cast<int>(c.proto)) + "|" + ip + "|" +
+                                        std::to_string(c.rport);
+                cur[key] = now;
+                if (seenConns_.count(key) != 0) continue;
+                std::string appName = c.name;
+                if (appName.empty() && c.pid == 0) continue;
+                if (appName.empty()) appName = "pid " + std::to_string(c.pid);
+                history_.NoteConnection(sec, appName, std::string(), ip, std::string(), c.rport,
+                                        static_cast<std::uint8_t>(c.proto));
+            }
+            seenConns_.swap(cur);
+        }
     }
     if (now - paceTick_ >= 200ull) {
         paceTick_ = now;
@@ -443,6 +470,144 @@ std::uint32_t Runtime::AppLimitTxKBps(const std::string& path) const {
     return 0;
 }
 
+std::uint32_t Runtime::TargetLimitRxKBps(const std::string& ip) const {
+    for (const TargetLimit& l : cfg_.targetLimits)
+        if (l.ip == ip) return l.rxKBps;
+    return 0;
+}
+
+std::uint32_t Runtime::TargetLimitTxKBps(const std::string& ip) const {
+    for (const TargetLimit& l : cfg_.targetLimits)
+        if (l.ip == ip) return l.txKBps;
+    return 0;
+}
+
+std::uint32_t Runtime::PortLimitRxKBps(std::uint16_t port) const {
+    for (const PortLimit& l : cfg_.portLimits)
+        if (l.port == port) return l.rxKBps;
+    return 0;
+}
+
+std::uint32_t Runtime::PortLimitTxKBps(std::uint16_t port) const {
+    for (const PortLimit& l : cfg_.portLimits)
+        if (l.port == port) return l.txKBps;
+    return 0;
+}
+
+std::uint32_t Runtime::LimitHits(int kind, const std::string& key) const {
+    std::string pk;
+    if (kind == 0) pk = AppPaceKey(key);
+    else if (kind == 1) pk = IpPaceKey(key);
+    else {
+        const int pv = std::atoi(key.c_str());
+        pk = PortPaceKey(static_cast<std::uint16_t>(pv > 0 ? pv : 0));
+    }
+    const auto it = paceHits_.find(pk);
+    return it == paceHits_.end() ? 0u : it->second;
+}
+
+bool Runtime::SetTargetLimit(const std::string& ip, std::uint32_t rxKBps, std::uint32_t txKBps,
+                             std::string* msg) {
+    std::string key = TrimPathText(ip);
+    if (key.empty()) {
+        if (msg) *msg = "目标为空";
+        return false;
+    }
+    if (rxKBps > 1048576u) rxKBps = 1048576u;
+    if (txKBps > 1048576u) txKBps = 1048576u;
+    for (auto it = cfg_.targetLimits.begin(); it != cfg_.targetLimits.end(); ++it) {
+        if (it->ip != key) continue;
+        if (rxKBps == 0 && txKBps == 0) {
+            cfg_.targetLimits.erase(it);
+            cfgDirty_ = true;
+            if (msg) *msg = "已取消限速";
+        } else {
+            it->rxKBps = rxKBps;
+            it->txKBps = txKBps;
+            cfgDirty_ = true;
+            if (msg) *msg = "限速已保存";
+        }
+        return true;
+    }
+    if (rxKBps == 0 && txKBps == 0) {
+        if (msg) *msg = "未设置限速";
+        return true;
+    }
+    if (cfg_.targetLimits.size() >= 64) {
+        if (msg) *msg = "限速条目已满（最多 64 条）";
+        return false;
+    }
+    TargetLimit l;
+    l.ip = key;
+    l.rxKBps = rxKBps;
+    l.txKBps = txKBps;
+    cfg_.targetLimits.push_back(l);
+    cfgDirty_ = true;
+    if (msg) *msg = "限速已保存";
+    SSN_LOGI("target rate limit set ip=%s rx=%uKB/s tx=%uKB/s", key.c_str(), rxKBps, txKBps);
+    return true;
+}
+
+bool Runtime::SetPortLimit(std::uint16_t port, std::uint32_t rxKBps, std::uint32_t txKBps,
+                           std::string* msg) {
+    if (port == 0) {
+        if (msg) *msg = "端口无效";
+        return false;
+    }
+    if (rxKBps > 1048576u) rxKBps = 1048576u;
+    if (txKBps > 1048576u) txKBps = 1048576u;
+    for (auto it = cfg_.portLimits.begin(); it != cfg_.portLimits.end(); ++it) {
+        if (it->port != port) continue;
+        if (rxKBps == 0 && txKBps == 0) {
+            cfg_.portLimits.erase(it);
+            cfgDirty_ = true;
+            if (msg) *msg = "已取消限速";
+        } else {
+            it->rxKBps = rxKBps;
+            it->txKBps = txKBps;
+            cfgDirty_ = true;
+            if (msg) *msg = "限速已保存";
+        }
+        return true;
+    }
+    if (rxKBps == 0 && txKBps == 0) {
+        if (msg) *msg = "未设置限速";
+        return true;
+    }
+    if (cfg_.portLimits.size() >= 64) {
+        if (msg) *msg = "限速条目已满（最多 64 条）";
+        return false;
+    }
+    PortLimit l;
+    l.port = port;
+    l.rxKBps = rxKBps;
+    l.txKBps = txKBps;
+    cfg_.portLimits.push_back(l);
+    cfgDirty_ = true;
+    if (msg) *msg = "限速已保存";
+    SSN_LOGI("port rate limit set port=%u rx=%uKB/s tx=%uKB/s", static_cast<unsigned>(port), rxKBps,
+             txKBps);
+    return true;
+}
+
+bool Runtime::SetLimit(int kind, const std::string& key, std::uint32_t rxKBps,
+                       std::uint32_t txKBps, std::string* msg) {
+    if (kind == 1) return SetTargetLimit(key, rxKBps, txKBps, msg);
+    if (kind == 2) {
+        const int pv = std::atoi(key.c_str());
+        if (pv <= 0 || pv > 65535) {
+            if (msg) *msg = "端口无效";
+            return false;
+        }
+        return SetPortLimit(static_cast<std::uint16_t>(pv), rxKBps, txKBps, msg);
+    }
+    return SetAppLimit(key, rxKBps, txKBps, msg);
+}
+
+bool Runtime::ExportHistoryCsv(const std::string& dir, std::string* msg) {
+    return history_.ExportCsv(dir, msg);
+}
+
 bool Runtime::SetAppLimit(const std::string& path, std::uint32_t rxKBps, std::uint32_t txKBps,
                           std::string* msg) {
     const std::string key = LowerKey(TrimPathText(path));
@@ -489,51 +654,104 @@ bool Runtime::SetAppLimit(const std::string& path, std::uint32_t rxKBps, std::ui
 // 约 180ms 后再放开（bang-bang 节流），把平均速率压到设定值附近。
 void Runtime::ApplyPacing(std::uint64_t now) {
     if (!backend_) return;
-    if (cfg_.limits.empty()) {
+    if (cfg_.limits.empty() && cfg_.targetLimits.empty() && cfg_.portLimits.empty()) {
         if (!paceApplied_.empty()) {
             paceApplied_.clear();
-            backend_->SyncPacing(std::vector<std::string>());
+            backend_->SyncPacing(std::vector<PaceSpec>());
         }
         return;
     }
     std::vector<TrafficAppRow> apps;
-    traffic_.CollectApps(&apps);
+    std::vector<TrafficIpRow> ips;
+    std::vector<TrafficPortRow> ports;
+    if (!cfg_.limits.empty()) traffic_.CollectApps(&apps);
+    if (!cfg_.targetLimits.empty()) traffic_.CollectIps(&ips);
+    if (!cfg_.portLimits.empty()) traffic_.CollectPorts(&ports);
+
     std::unordered_map<std::string, std::uint64_t> next;
-    std::vector<std::string> paths;
-    for (const AppLimit& l : cfg_.limits) {
-        const std::string key = LowerKey(l.path);
-        const TrafficAppRow* hit = nullptr;
-        for (const TrafficAppRow& a : apps) {
-            if (LowerKey(a.path.empty() ? a.name : a.path) == key || LowerKey(a.name) == key) {
-                hit = &a;
-                break;
-            }
-        }
+    std::vector<PaceSpec> specs;
+    auto check = [&](const std::string& key, const PaceSpec& spec, std::uint32_t rxKBps,
+                     std::uint32_t txKBps, bool have, std::uint64_t rxRate, std::uint64_t txRate) {
         const auto prev = paceUntil_.find(key);
         const bool wasPaced = prev != paceUntil_.end() && prev->second > now;
-        if (hit != nullptr) {
-            const bool overRx =
-                l.rxKBps != 0 && hit->rxRate > static_cast<std::uint64_t>(l.rxKBps) * 1024ull;
-            const bool overTx =
-                l.txKBps != 0 && hit->txRate > static_cast<std::uint64_t>(l.txKBps) * 1024ull;
+        if (have) {
+            const bool overRx = rxKBps != 0 && rxRate > static_cast<std::uint64_t>(rxKBps) * 1024ull;
+            const bool overTx = txKBps != 0 && txRate > static_cast<std::uint64_t>(txKBps) * 1024ull;
             if (overRx || overTx) {
                 next[key] = now + 180ull;
+                if (!wasPaced && paceHits_[key] < 0xFFFFFFFFu) ++paceHits_[key];
             } else if (wasPaced) {
                 next[key] = prev->second;
             }
         }
-        if (next.count(key) != 0) paths.push_back(key);
+        if (next.count(key) != 0) {
+            PaceSpec s = spec;
+            s.key = key;
+            specs.push_back(std::move(s));
+        }
+    };
+
+    for (const AppLimit& l : cfg_.limits) {
+        const std::string key = AppPaceKey(l.path);
+        const std::string low = LowerKey(l.path);
+        const TrafficAppRow* hit = nullptr;
+        for (const TrafficAppRow& a : apps) {
+            if (LowerKey(a.path.empty() ? a.name : a.path) == low || LowerKey(a.name) == low) {
+                hit = &a;
+                break;
+            }
+        }
+        PaceSpec spec;
+        spec.appPath = low;
+        check(key, spec, l.rxKBps, l.txKBps, hit != nullptr, hit ? hit->rxRate : 0ull,
+              hit ? hit->txRate : 0ull);
+    }
+    for (const TargetLimit& l : cfg_.targetLimits) {
+        const std::string key = IpPaceKey(l.ip);
+        const TrafficIpRow* hit = nullptr;
+        for (const TrafficIpRow& r : ips) {
+            if (r.ip == l.ip) {
+                hit = &r;
+                break;
+            }
+        }
+        PaceSpec spec;
+        ParseIp(l.ip, &spec.raddr);
+        check(key, spec, l.rxKBps, l.txKBps, hit != nullptr, hit ? hit->rxRate : 0ull,
+              hit ? hit->txRate : 0ull);
+    }
+    for (const PortLimit& l : cfg_.portLimits) {
+        const std::string key = PortPaceKey(l.port);
+        const TrafficPortRow* hit = nullptr;
+        for (const TrafficPortRow& r : ports) {
+            if (r.port == l.port) {
+                hit = &r;
+                break;
+            }
+        }
+        PaceSpec spec;
+        spec.rport = l.port;
+        check(key, spec, l.rxKBps, l.txKBps, hit != nullptr, hit ? hit->rxRate : 0ull,
+              hit ? hit->txRate : 0ull);
     }
     paceUntil_ = next;
-    std::sort(paths.begin(), paths.end());
+    std::sort(specs.begin(), specs.end(), [](const PaceSpec& a, const PaceSpec& b) {
+        return a.key < b.key;
+    });
     std::string joined;
-    for (const std::string& p : paths) {
-        joined += p;
+    for (const PaceSpec& s : specs) {
+        joined += s.key;
+        joined += '|';
+        joined += s.appPath;
+        joined += '|';
+        joined += std::to_string(s.rport);
+        joined += '|';
+        joined += FormatIp(s.raddr);
         joined += '\n';
     }
     if (joined != paceApplied_) {
         paceApplied_ = joined;
-        backend_->SyncPacing(paths);
+        backend_->SyncPacing(specs);
     }
 }
 
@@ -684,6 +902,10 @@ void Runtime::FillSnapshot(UiSnapshot* s, std::uint64_t now) {
             o.limitRx = 0;
             o.limitTx = 0;
         }
+        {
+            const auto hit = paceHits_.find(AppPaceKey(a.path.empty() ? a.name : a.path));
+            o.limitHits = hit == paceHits_.end() ? 0u : hit->second;
+        }
         o.tx = a.tx;
         o.rx = a.rx;
         o.txRate = a.txRate;
@@ -755,6 +977,10 @@ void Runtime::FillSnapshot(UiSnapshot* s, std::uint64_t now) {
         o.rxRate = r.rxRate;
         o.denied = r.denied;
         o.lastTick = r.lastTick;
+        {
+            const auto hit = paceHits_.find(IpPaceKey(r.ip));
+            o.limitHits = hit == paceHits_.end() ? 0u : hit->second;
+        }
     }
 
     std::vector<TrafficPortRow> sessPorts;
@@ -845,6 +1071,16 @@ void Runtime::FillSnapshot(UiSnapshot* s, std::uint64_t now) {
         s->todayDenied = hs.todayDenied;
         CopyStr(s->dataDir, sizeof(s->dataDir), paths_.root);
         if (!demo_ && cfg_.resolveHostnames) CopyStr(s->dnsError, sizeof(s->dnsError), dnsIndex_.Error());
+        std::uint64_t prx = 0, ptx = 0, pden = 0;
+        if (!hs.ready || !history_.PeriodTotals(period_, &prx, &ptx, &pden)) {
+            prx = traffic_.TotalRx();
+            ptx = traffic_.TotalTx();
+            pden = traffic_.DeniedFlows();
+        }
+        s->periodRx = prx;
+        s->periodTx = ptx;
+        s->periodDenied = pden;
+        if (hs.ready) history_.QueryHourly(period_, s->hourRx, s->hourTx);
         std::vector<HistoryDayPoint> dp;
         if (history_.QueryDays(30, &dp)) {
             const std::size_t nd = dp.size() < 30 ? dp.size() : 30;
@@ -1059,7 +1295,24 @@ std::string Runtime::AppDetailJson(const std::string& ident, Period period) {
     const std::string limKey = d.path.empty() ? d.name : d.path;
     j["limitRx"] = AppLimitRxKBps(limKey);
     j["limitTx"] = AppLimitTxKBps(limKey);
+    j["limitHits"] = LimitHits(0, limKey);
     j["conns"] = conns;
+    {
+        std::vector<HistoryRecentConn> rc;
+        if (history_.Ready()) history_.QueryAppRecentConns(ident, 20, &rc);
+        nlohmann::json rj = nlohmann::json::array();
+        for (const HistoryRecentConn& r : rc) {
+            nlohmann::json x;
+            x["ts"] = r.ts;
+            x["ip"] = r.ip;
+            x["host"] = r.host;
+            x["port"] = r.port;
+            x["proto"] = r.proto;
+            x["count"] = r.count;
+            rj.push_back(x);
+        }
+        j["recent"] = rj;
+    }
 
     // 目标 IP：历史（周期）为主 + 会话标记活动状态。
     struct IpOut {
@@ -1105,6 +1358,28 @@ std::string Runtime::AppDetailJson(const std::string& ident, Period period) {
             o.active = active;
             ipRows.push_back(std::move(o));
         }
+    }
+    // 活动连接中的远端地址即使尚无流量配对，也要出现在目标列表并标记为活动中。
+    for (const ConnRow& c : conns_) {
+        const bool match = (!d.name.empty() && c.name == d.name) || (d.pid != 0 && c.pid == d.pid);
+        if (!match || c.raddr.IsZero()) continue;
+        const std::string ip = FormatIp(c.raddr);
+        auto it = ipIdx.find(ip);
+        if (it != ipIdx.end()) {
+            IpOut& o = ipRows[it->second];
+            o.active = true;
+            if (o.rport == 0) o.rport = c.rport;
+        } else {
+            ipIdx[ip] = ipRows.size();
+            IpOut o;
+            o.ip = ip;
+            o.rport = c.rport;
+            o.active = true;
+            ipRows.push_back(std::move(o));
+        }
+    }
+    for (IpOut& o : ipRows) {
+        if (std::find(liveIps.begin(), liveIps.end(), o.ip) != liveIps.end()) o.active = true;
     }
     std::sort(ipRows.begin(), ipRows.end(), [](const IpOut& a, const IpOut& b) {
         return (a.rx + a.tx) > (b.rx + b.tx);
@@ -1155,6 +1430,21 @@ std::string Runtime::AppDetailJson(const std::string& ident, Period period) {
             portRows.push_back(o);
         }
     }
+    for (std::uint16_t lp : livePorts) {
+        auto it = portIdx.find(lp);
+        if (it != portIdx.end()) {
+            portRows[it->second].active = true;
+        } else {
+            portIdx[lp] = portRows.size();
+            PortOut o;
+            o.port = lp;
+            o.active = true;
+            portRows.push_back(o);
+        }
+    }
+    for (PortOut& o : portRows) {
+        if (std::find(livePorts.begin(), livePorts.end(), o.port) != livePorts.end()) o.active = true;
+    }
     std::sort(portRows.begin(), portRows.end(), [](const PortOut& a, const PortOut& b) {
         return a.bytes > b.bytes;
     });
@@ -1164,6 +1454,9 @@ std::string Runtime::AppDetailJson(const std::string& ident, Period period) {
         pj["port"] = p.port;
         pj["bytes"] = p.bytes;
         pj["active"] = p.active;
+        pj["limitRx"] = PortLimitRxKBps(p.port);
+        pj["limitTx"] = PortLimitTxKBps(p.port);
+        pj["limitHits"] = LimitHits(2, std::to_string(p.port));
         ports.push_back(pj);
     }
     j["ports"] = ports;
@@ -1204,12 +1497,14 @@ std::string Runtime::IpDetailJson(const std::string& ip, Period period) {
     }
     const std::uint64_t now = NowMs();
     std::vector<std::string> liveApps;  // 连向该 IP 的进程名
+    std::vector<std::uint16_t> livePorts;
     bool hasConn = false;
     nlohmann::json conns = nlohmann::json::array();
     for (const ConnRow& c : conns_) {
         if (FormatIp(c.raddr) != d.ip) continue;
         hasConn = true;
         if (!c.name.empty()) liveApps.push_back(c.name);
+        if (c.rport != 0) livePorts.push_back(c.rport);
         nlohmann::json cj;
         cj["name"] = c.name;
         cj["pid"] = c.pid;
@@ -1229,6 +1524,25 @@ std::string Runtime::IpDetailJson(const std::string& ip, Period period) {
     j["rxRate"] = d.rxRate;
     j["denied"] = d.denied;
     j["period"] = PeriodName(period);
+    j["limitRx"] = TargetLimitRxKBps(d.ip);
+    j["limitTx"] = TargetLimitTxKBps(d.ip);
+    j["limitHits"] = LimitHits(1, d.ip);
+    {
+        std::vector<HistoryRecentAppConn> rc;
+        if (history_.Ready()) history_.QueryTargetRecentConns(d.ip, 20, &rc);
+        nlohmann::json rj = nlohmann::json::array();
+        for (const HistoryRecentAppConn& r : rc) {
+            nlohmann::json x;
+            x["ts"] = r.ts;
+            x["name"] = r.name;
+            x["path"] = r.path;
+            x["port"] = r.port;
+            x["proto"] = r.proto;
+            x["count"] = r.count;
+            rj.push_back(x);
+        }
+        j["recent"] = rj;
+    }
     const bool recent = inSession && d.lastTick != 0 && now - d.lastTick < 180000ull;
     j["active"] = recent || hasConn;
 
@@ -1319,16 +1633,29 @@ std::string Runtime::IpDetailJson(const std::string& ip, Period period) {
         portRows.push_back(o);
     }
     for (const TrafficAppPortRow& p : d.ports) {
+        const bool active = recent || std::find(livePorts.begin(), livePorts.end(), p.port) != livePorts.end();
         auto it = portIdx.find(p.port);
         if (it != portIdx.end()) {
-            portRows[it->second].active = recent || hasConn;
+            portRows[it->second].active = portRows[it->second].active || active;
             if (portRows[it->second].bytes == 0) portRows[it->second].bytes = p.bytes;
         } else {
             portIdx[p.port] = portRows.size();
             PortOut o;
             o.port = p.port;
             o.bytes = p.bytes;
-            o.active = recent || hasConn;
+            o.active = active;
+            portRows.push_back(o);
+        }
+    }
+    for (std::uint16_t lp : livePorts) {
+        auto it = portIdx.find(lp);
+        if (it != portIdx.end()) {
+            portRows[it->second].active = true;
+        } else {
+            portIdx[lp] = portRows.size();
+            PortOut o;
+            o.port = lp;
+            o.active = true;
             portRows.push_back(o);
         }
     }
@@ -1341,6 +1668,9 @@ std::string Runtime::IpDetailJson(const std::string& ip, Period period) {
         pj["port"] = p.port;
         pj["bytes"] = p.bytes;
         pj["active"] = p.active;
+        pj["limitRx"] = PortLimitRxKBps(p.port);
+        pj["limitTx"] = PortLimitTxKBps(p.port);
+        pj["limitHits"] = LimitHits(2, std::to_string(p.port));
         ports.push_back(pj);
     }
     j["ports"] = ports;

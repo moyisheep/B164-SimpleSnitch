@@ -33,6 +33,8 @@ const struct _GUID& WfpBlockSubLayerGuid(); // 兜底 BLOCK 专用，weight 0x80
 const struct _GUID& WfpLayerConnectV4();
 const struct _GUID& WfpLayerConnectV6();
 const struct _GUID& WfpCondAleAppId();
+const struct _GUID& WfpCondIpRemotePort();
+const struct _GUID& WfpCondIpRemoteAddress();
 
 // 传给 FwpmNetEventSubscribe0 的回调（win_wfp_event.cpp 定义，转发 HandleEvent）。
 // 事件参数抹成 void* 保持头文件不依赖 SDK；win_wfp.cpp 挂订阅时
@@ -88,8 +90,8 @@ public:
     void OnVerdict(const FlowEvent& ev, const FlowVerdict& v);
     // 黑名单制：默认放行（不挂兜底块），只把 Deny 规则的程序落成 BLOCK filter。
     void SyncDenies(const std::vector<std::string>& paths) override;
-    // 应用限速节流：按路径集合增量挂/摘 BLOCK filter（事件只丢弃不记账）。
-    void SyncPacing(const std::vector<std::string>& paths) override;
+    // 应用 / 目标 / 端口限速节流：按条件集合增量挂/摘 BLOCK filter（事件只丢弃不记账）。
+    void SyncPacing(const std::vector<PaceSpec>& specs) override;
     void ClearPacingLocked();
     // 严格模式（Ask/Deny 全拦）才挂无条件兜底块；默认关，否则默认拒绝会直接断网。
     void SetObserveOnly(bool on) { observeOnly_.store(on ? 1 : 0, std::memory_order_relaxed); }
@@ -121,6 +123,9 @@ private:
     // win_wfp.cpp=生命周期/订阅/工厂；win_wfp_filter.cpp=filter/blob CRUD+Resolve；
     // win_wfp_event.cpp=事件解析/SetMode/OnVerdict。
     bool AddFilterLocked(AppEnt& e, bool v4, bool permit, std::uint64_t* idOut);
+    // 限速节流专用：PERMIT sublayer + 高权重 BLOCK，可按远端端口/远端地址附加条件。
+    bool AddPaceFilterLocked(AppEnt& e, bool v4, std::uint16_t rport, const IpAddr& raddr,
+                             std::uint64_t* idOut);
     void DelFilterLocked(std::uint64_t id);
     bool InstallDefaultBlockLocked();
     void RemoveDefaultBlockLocked();

@@ -345,13 +345,13 @@ void WfpBackend::ClearPacingLocked() {
     paceByFilter_.clear();
 }
 
-// 限速节流：按当前需要节流的程序集合增量挂/摘 BLOCK filter。
-void WfpBackend::SyncPacing(const std::vector<std::string>& paths) {
+// 限速节流：按条件集合增量挂/摘 BLOCK filter（应用 / 目标 IP / 端口，可组合）。
+void WfpBackend::SyncPacing(const std::vector<PaceSpec>& specs) {
     std::lock_guard<std::mutex> lk(mu_);
     if (engine_ == nullptr) return;
     std::unordered_map<std::string, int> want;
-    for (const std::string& p : paths) {
-        if (!p.empty()) want[p] = 1;
+    for (const PaceSpec& s : specs) {
+        if (!s.key.empty()) want[s.key] = 1;
     }
     for (auto it = pacing_.begin(); it != pacing_.end();) {
         if (want.count(it->first) != 0) {
@@ -365,23 +365,28 @@ void WfpBackend::SyncPacing(const std::vector<std::string>& paths) {
         FreeBlobLocked(it->second);
         it = pacing_.erase(it);
     }
-    for (auto& kv : want) {
-        if (pacing_.count(kv.first) != 0) continue;
+    for (const PaceSpec& s : specs) {
+        if (s.key.empty() || pacing_.count(s.key) != 0) continue;
         AppEnt e;
-        e.pathUtf8 = kv.first;
-        e.wpath = Utf8ToWide(kv.first);
-        if (!GetAppIdBlob(e)) continue;
-        const bool ok4 = AddFilterLocked(e, true, false, &e.id4);
-        const bool ok6 = AddFilterLocked(e, false, false, &e.id6);
+        if (!s.appPath.empty()) {
+            e.pathUtf8 = s.appPath;
+            e.wpath = Utf8ToWide(s.appPath);
+            if (!GetAppIdBlob(e)) continue;  // 造不出 appId blob 无法按程序过滤
+        }
+        bool ok4 = false, ok6 = false;
+        if (s.raddr.IsZero() || !s.raddr.v6)
+            ok4 = AddPaceFilterLocked(e, true, s.rport, s.raddr, &e.id4);
+        if (s.raddr.IsZero() || s.raddr.v6)
+            ok6 = AddPaceFilterLocked(e, false, s.rport, s.raddr, &e.id6);
         if (!ok4 && !ok6) {
             FreeBlobLocked(e);
             continue;
         }
         e.state = 2;
         e.sinceMs = NowMs();
-        paceByFilter_[e.id4] = kv.first;
-        if (e.id6 != 0) paceByFilter_[e.id6] = kv.first;
-        pacing_.emplace(kv.first, std::move(e));
+        paceByFilter_[e.id4] = s.key;
+        if (e.id6 != 0) paceByFilter_[e.id6] = s.key;
+        pacing_.emplace(s.key, std::move(e));
     }
 }
 
