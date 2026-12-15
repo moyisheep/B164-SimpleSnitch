@@ -54,6 +54,7 @@ public:
     bool HandCursor() const { return hand_; }
     int ScalePref() const { return scalePref_; }
     bool TakeScaleChanged() { const bool r = scaleChanged_; scaleChanged_ = false; return r; }
+    bool OnboardingOpen() const { return onboardOpen_; }  // 主循环快捷键（F8/F9/F10）据此屏蔽
 
 private:
     struct AppRow {
@@ -71,6 +72,7 @@ private:
         std::uint32_t limitHits = 0;
         std::uint32_t live = 0, portCount = 0;
         std::uint32_t groupIps = 0;  // 按域名聚合时该组包含的 IP 数
+        std::vector<std::string> members;  // 按域名聚合时组内全部 IP（搜索/筛选次级 IP 用）
         std::uint16_t topPort = 0, topPort2 = 0;
         std::uint64_t tx = 0, rx = 0, txRate = 0, rxRate = 0, denied = 0, lastTick = 0;
     };
@@ -258,7 +260,10 @@ private:
     std::string CurrentDataDir() const;
     void LoadUiPrefs();
     void SaveUiPrefs();
+    void OpenOnboarding();
+    void FinishOnboarding(bool skipped);
     void OpenAppDetail(const std::string& ident);
+    std::string AppIdentForConn(const std::string& name, std::uint32_t pid) const;
     void OpenIpDetail(const std::string& ip);
     void OpenPortDetail(int port);
     void GoBackDetail();
@@ -295,6 +300,7 @@ private:
     void RenderSettings(Painter& p, float x, float y, float w, float h);
     void RenderPromptModal(Painter& p, float w, float h);
     void RenderLimitModal(Painter& p, float w, float h);
+    void RenderOnboarding(Painter& p, float w, float h);
     void RenderToast(Painter& p, float w, float h);
     // 命令面板（Ctrl+K）：搜索应用/目标/端口/规则并直达详情或执行动作
     struct PaletteItem {
@@ -449,6 +455,11 @@ private:
     int histExportReq_ = 0;
     std::uint64_t trayTipTick_ = 0;
     std::string lastTrayTip_;  // 托盘提示文本没变就不重复 Shell_NotifyIcon
+
+    // 首次使用引导（onboarded 持久化到 ui.json；demo 模式不自动弹出）
+    bool onboarded_ = false;
+    bool onboardOpen_ = false;
+    int onboardStep_ = 0;  // 0 默认动作 1 后台服务 2 域名解析与完成
 
     // 偏好与设置
     int theme_ = 0;  // 0 深色 1 浅色

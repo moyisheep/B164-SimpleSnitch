@@ -56,6 +56,12 @@ bool App::Init(const std::string& cliHome, bool demo, bool minimized) {
     }
     now_ = NowMs();
     LoadUiPrefs();
+    // 首次使用（含已有用户升级后首次启动）自动弹出三步引导；演示模式不弹，避免干扰演示/自动化。
+    if (!onboarded_ && !demo_) {
+        onboardOpen_ = true;
+        onboardStep_ = 0;
+        pressId_ = 0;
+    }
     {
         std::time_t t = std::time(nullptr);
         std::tm tm;
@@ -299,8 +305,8 @@ void App::Tick() {
         limitsTick_ = now_;
         DoGetLimits();
     }
-    // 后台服务安装/运行状态（仅设置页可见，2 秒轮询一次）。
-    if (page_ == 7 && now_ - svcTick_ >= 2000ull) {
+    // 后台服务安装/运行状态（仅设置页或引导弹窗可见时，2 秒轮询一次）。
+    if ((page_ == 7 || onboardOpen_) && now_ - svcTick_ >= 2000ull) {
         svcTick_ = now_;
         svcState_ = QueryServiceState();
     }
@@ -557,6 +563,8 @@ void App::RebuildIpGroups() {
     if (!ipGroup_) return;
     std::unordered_map<std::string, std::size_t> idx;
     idx.reserve(model_.ips.size() * 2 + 8);
+    std::vector<std::uint64_t> mainBytes;  // 每组当前主 IP 自身的流量（不能用组累计值比较）
+    mainBytes.reserve(model_.ips.size());
     for (const IpRow& r : model_.ips) {
         std::string key;
         if (!r.host.empty()) {
@@ -570,16 +578,22 @@ void App::RebuildIpGroups() {
         if (it == idx.end()) {
             IpRow g = r;
             g.groupIps = 1;
+            g.members.clear();
+            if (!r.ip.empty()) g.members.push_back(r.ip);
             idx.emplace(std::move(key), ipGroups_.size());
             ipGroups_.push_back(std::move(g));
+            mainBytes.push_back(r.rx + r.tx);
             continue;
         }
         IpRow& g = ipGroups_[it->second];
-        if (r.rx + r.tx > g.rx + g.tx) {
+        const std::uint64_t rBytes = r.rx + r.tx;
+        if (rBytes > mainBytes[it->second]) {
             g.ip = r.ip;
             g.topPort = r.topPort;
             g.topPort2 = r.topPort2;
+            mainBytes[it->second] = rBytes;
         }
+        if (!r.ip.empty()) g.members.push_back(r.ip);
         g.rx += r.rx;
         g.tx += r.tx;
         g.rxRate += r.rxRate;
@@ -847,6 +861,7 @@ void App::LoadUiPrefs() {
             connsSortDesc_ = j.value("connsSortDesc", connsSortDesc_);
             portsSortCol_ = std::clamp(j.value("portsSortCol", portsSortCol_), 0, 8);
             portsSortDesc_ = j.value("portsSortDesc", portsSortDesc_);
+            onboarded_ = j.value("onboarded", false);
         } catch (...) {
         }
     }
@@ -882,6 +897,7 @@ void App::SaveUiPrefs() {
     j["ipGroup"] = ipGroup_;
     j["portsSortCol"] = portsSortCol_;
     j["portsSortDesc"] = portsSortDesc_;
+    j["onboarded"] = onboarded_;
     std::string err;
     Store::AtomicWrite((std::filesystem::path(defaultRoot_) / "ui.json").string(), j.dump(2), &err);
 }
@@ -1142,6 +1158,7 @@ void App::OpenCtxMenu() {
 void App::OnRightClick(float x, float y) {
     in_.mx = x;
     in_.my = y;
+    if (onboardOpen_) return;  // 引导弹窗打开时不打开/关闭下层右键菜单
     if (ctxOpen_) {
         ctxOpen_ = false;
         return;
@@ -1486,6 +1503,18 @@ void App::DoExport(bool json) {
     }
     exportMsg_ = TR("已导出到 ") + path;
     Toast(exportMsg_);
+}
+
+// 连接表只带 exe 基名（svchost.exe），按 PID 找回按服务拆分后的带标签应用名，
+// 避免点连接行打开应用详情时找不到拆分后的条目。
+std::string App::AppIdentForConn(const std::string& name, std::uint32_t pid) const {
+    if (pid != 0) {
+        for (const AppRow& a : model_.apps) {
+            if (a.pid != pid) continue;
+            if (IsTaggedAppName(a.name)) return a.name;
+        }
+    }
+    return name;
 }
 
 void App::OpenAppDetail(const std::string& ident) {
@@ -1878,10 +1907,13 @@ void App::OnMouseUp(float x, float y) {
     in_.released = true;
 }
 
-void App::OnWheel(float dy) { in_.wheel += dy; }
+void App::OnWheel(float dy) {
+    if (onboardOpen_) return;
+    in_.wheel += dy;
+}
 
 void App::OnText(const char* utf8) {
-    if (!utf8) return;
+    if (!utf8 || onboardOpen_) return;  // 引导弹窗没有输入框，屏蔽文字输入
     std::string* s = FocusedText();
     if (!s) return;
     if (focusId_ == ui::kIdLimitRx || focusId_ == ui::kIdLimitTx) {
@@ -1897,6 +1929,27 @@ void App::OnText(const char* utf8) {
 }
 
 void App::OnKey(int sdlKey, bool ctrl, bool shift) {
+    // 首次使用引导：拦截全部按键（含 Ctrl+K / Tab / 方向键切页 / 数字键 / Esc 返回），
+    // 只保留引导自身的快捷键：Esc 跳过，Enter/→ 下一步（末步完成），← 上一步。
+    if (onboardOpen_) {
+        (void)ctrl;
+        (void)shift;
+        if (sdlKey == SDLK_ESCAPE) {
+            FinishOnboarding(true);
+            return;
+        }
+        if (sdlKey == SDLK_RETURN || sdlKey == SDLK_KP_ENTER || sdlKey == SDLK_RIGHT) {
+            if (onboardStep_ >= 2) FinishOnboarding(false);
+            else if (onboardStep_ < 0) onboardStep_ = 0;
+            else ++onboardStep_;
+            return;
+        }
+        if (sdlKey == SDLK_LEFT) {
+            if (onboardStep_ > 0) --onboardStep_;
+            return;
+        }
+        return;
+    }
     // 命令面板：Ctrl+K 开关；打开时拦截方向键/回车/Esc，其余按键交给文本框
     if (ctrl && sdlKey == SDLK_K) {
         if (paletteOpen_) ClosePalette();
@@ -2527,6 +2580,16 @@ void App::Render(Painter* p, float w, float h) {
     hoverId_ = 0;
     hoverTarget_ = CtxTarget();
 
+    // 引导弹窗打开时：底层页面与其它弹窗只绘制、不接收输入（点击/悬停/滚轮），
+    // 绘制引导弹窗前再恢复真实输入，确保遮罩与空白处点击不会误触下层控件。
+    const UiInput frameIn = in_;
+    if (onboardOpen_) {
+        in_.pressed = false;
+        in_.released = false;
+        in_.mouseDown = false;
+        in_.wheel = 0.0f;
+    }
+
     p->Clear(kBg);
     RenderSidebar(*p, w, h);
     const float x0 = ui::kSidebarW + 28.0f;
@@ -2592,6 +2655,7 @@ void App::Render(Painter* p, float w, float h) {
     default: RenderSettings(*p, x0, contentY_, cw, ch); break;
     }
 
+    if (onboardOpen_) tipKind_ = 0;  // 引导打开时不显示被遮住的悬浮明细
     RenderHoverTip(*p);
     if (modeOpen_) RenderModePopup(*p, modeBtnX_, modeBtnY_ + modeBtnH_ + 6.0f, modeBtnW_);
     RenderLimitModal(*p, w, h);
@@ -2599,6 +2663,13 @@ void App::Render(Painter* p, float w, float h) {
     RenderPromptModal(*p, w, h);
     RenderPalette(*p, w, h);
     RenderToast(*p, w, h);
+    if (onboardOpen_) {
+        in_ = frameIn;  // 恢复真实输入供引导弹窗交互（pressId_ 保留，抬起帧才能判定点击）
+        hoverId_ = 0;
+        hand_ = false;
+    }
+    // 引导弹窗位于最上层，盖住 toast 与其它弹窗。
+    RenderOnboarding(*p, w, h);
     if (in_.released) pressId_ = 0;
     in_.pressed = false;
     in_.released = false;
@@ -3179,6 +3250,300 @@ void App::RenderPromptModal(Painter& p, float w, float h) {
         }
         return;
     }
+}
+
+// ---------------- 首次使用引导 ----------------
+
+void App::OpenOnboarding() {
+    onboardOpen_ = true;
+    onboardStep_ = 0;
+    focusId_ = 0;
+    pressId_ = 0;
+    modeOpen_ = false;
+    ctxOpen_ = false;
+    limitOpen_ = false;
+    if (paletteOpen_) ClosePalette();
+    svcTick_ = 0;  // 打开后立即刷新后台服务状态
+}
+
+void App::FinishOnboarding(bool skipped) {
+    onboarded_ = true;
+    onboardOpen_ = false;
+    onboardStep_ = 0;
+    focusId_ = 0;
+    SaveUiPrefs();
+    Toast(skipped ? TR("已跳过引导，可在设置中重新打开") : TR("引导已完成，可在设置中重新打开"));
+}
+
+void App::RenderOnboarding(Painter& p, float w, float h) {
+    if (!onboardOpen_) return;
+    // 引导弹窗专用控件 ID（4110..4132），避开现有 3000–4099 / 4500+ 区段。
+    enum : int {
+        kIdObOpt = 4110,      // 4110..4112 第 1 步默认动作选项
+        kIdObInstall = 4120,  // 安装 / 更新并重启服务
+        kIdObLater = 4121,    // 暂不安装，继续
+        kIdObResolve = 4122,  // 域名解析开关
+        kIdObSkipTop = 4123,  // 右上角跳过
+        kIdObBack = 4130,     // 上一步
+        kIdObNext = 4131,     // 下一步 / 完成并开始使用
+        kIdObSkip = 4132,     // 底部跳过引导
+    };
+    if (onboardStep_ < 0) onboardStep_ = 0;
+    if (onboardStep_ > 2) onboardStep_ = 2;
+
+    const float pw = std::min(580.0f, w - 24.0f);
+    const float ph = std::min(440.0f, h - 20.0f);
+    const float x = (w - pw) * 0.5f;
+    const float y = std::max(8.0f, (h - ph) * 0.5f);
+    const float pad = 28.0f;
+    const float innerW = pw - pad * 2.0f;
+
+    // 半透明遮罩 + 居中卡片（遮罩点击不关闭引导，也不穿透到下层）
+    p.FillRect(0.0f, 0.0f, w, h, kOverlay);
+    p.FillRoundRect(x, y + 6.0f, pw, ph, 18.0f, kShadow);
+    p.FillRoundRect(x, y, pw, ph, 18.0f, kCard);
+    p.StrokeRoundRect(x, y, pw, ph, 18.0f, 1.0f, kBorderHi);
+
+    bool doFinish = false;
+    bool finishSkipped = false;
+    int gotoStep = -1;
+
+    // 标题 / 副标题 / 右上角跳过
+    p.DrawText(Font::Title, p.Fit(Font::Title, TR("欢迎使用 SimpleSnitch"), innerW - 76.0f), x + pad, y + 20.0f,
+               kText);
+    p.DrawText(Font::Small, p.Fit(Font::Small, TR("三步完成基础配置，稍后可在设置中修改"), innerW - 76.0f),
+               x + pad, y + 58.0f, kDim);
+    if (Button(p, kIdObSkipTop, x + pw - pad - 64.0f, y + 22.0f, 64.0f, 28.0f, TR("跳过"), kText, kDim, true)) {
+        doFinish = true;
+        finishSkipped = true;
+    }
+
+    // 步骤指示：① 选择默认动作 ② 后台服务 ③ 域名解析与完成
+    static const char* const kSteps[3] = { "选择默认动作", "后台服务", "域名解析与完成" };
+    {
+        const float stepY = y + 92.0f;
+        const float colW = innerW / 3.0f;
+        for (int i = 0; i < 3; ++i) {
+            const float cx = x + pad + colW * static_cast<float>(i) + 11.0f;
+            const float ccy = stepY + 10.0f;
+            const bool cur = (i == onboardStep_);
+            const bool done = (i < onboardStep_);
+            if (cur) {
+                p.FillCircle(cx, ccy, 10.0f, kAccent);
+            } else if (done) {
+                p.FillCircle(cx, ccy, 10.0f, WithA(kAccent, 70));
+            } else {
+                p.FillCircle(cx, ccy, 10.0f, kSurface2);
+                p.Ring(cx, ccy, 9.5f, 1.0f, kBorder);
+            }
+            const std::string num = std::to_string(i + 1);
+            p.DrawTextCenter(Font::Small, num, cx, ccy - p.TextHeight(Font::Small) * 0.5f,
+                             cur ? kOnAccent : (done ? kText : kFaint));
+            const Color lc = cur ? kText : (done ? kDim : kFaint);
+            p.DrawText(Font::Medium, p.Fit(Font::Medium, TR(kSteps[i]), colW - 30.0f), cx + 16.0f,
+                       ccy - p.TextHeight(Font::Medium) * 0.5f, lc);
+        }
+        const float barY = y + 122.0f;
+        p.FillRoundRect(x + pad, barY, innerW, 4.0f, 2.0f, kSurface2);
+        p.FillRoundRect(x + pad, barY, innerW * (static_cast<float>(onboardStep_ + 1) / 3.0f), 4.0f, 2.0f,
+                        kAccent);
+    }
+
+    float cy = y + 146.0f;
+
+    if (onboardStep_ == 0) {
+        // 第 1 步：未命中规则时的默认动作（单选卡片）
+        p.DrawText(Font::Small,
+                   p.Fit(Font::Small, TR("已命中的规则始终按规则执行；这里只决定未命中规则时的默认行为。"), innerW),
+                   x + pad, cy, kDim);
+        cy += 24.0f;
+        static const char* const kOptTitle[3] = { "仅观察记录（推荐首次使用）", "弹窗询问", "静默拒绝" };
+        static const char* const kOptDesc[3] = {
+            "不拦截、不弹窗，只统计流量与连接；适合先了解本机网络情况",
+            "新连接先弹窗询问，由你决定允许或拒绝；兼顾安全与可控",
+            "未命中规则的连接一律拒绝、不弹窗；规则严格，适合进阶用户",
+        };
+        static const int kOptMode[3] = { static_cast<int>(AppMode::Observe),
+                                         static_cast<int>(AppMode::Alert),
+                                         static_cast<int>(AppMode::SilentDeny) };
+        const float cardH = 50.0f, cardGap = 7.0f;
+        for (int i = 0; i < 3; ++i) {
+            const float rx = x + pad;
+            const float ry = cy + static_cast<float>(i) * (cardH + cardGap);
+            const bool hit = Hover(rx, ry, innerW, cardH);
+            if (Clickable(kIdObOpt + i, rx, ry, innerW, cardH)) DoSetMode(kOptMode[i]);
+            const bool sel = (model_.mode == kOptMode[i]);
+            p.FillRoundRect(rx, ry, innerW, cardH, 10.0f,
+                            sel ? WithA(kAccent, 26) : (hit ? kCardHover : kSurface2));
+            p.StrokeRoundRect(rx, ry, innerW, cardH, 10.0f, sel ? 1.5f : 1.0f,
+                              sel ? kAccent : (hit ? kBorderHi : kBorder));
+            const float rcx = rx + 22.0f, rcy = ry + cardH * 0.5f;
+            if (sel) {
+                p.FillCircle(rcx, rcy, 7.0f, kAccent);
+                p.FillCircle(rcx, rcy, 3.0f, kOnAccent);
+            } else {
+                p.Ring(rcx, rcy, 6.5f, 1.4f, hit ? kDim : kBorderHi);
+            }
+            p.DrawText(Font::Medium, TR(kOptTitle[i]), rx + 42.0f, ry + 7.0f, sel || hit ? kText : kDim);
+            p.DrawText(Font::Small, p.Fit(Font::Small, TR(kOptDesc[i]), innerW - 58.0f), rx + 42.0f, ry + 28.0f,
+                       sel ? kDim : kFaint);
+        }
+        cy += 3.0f * (cardH + cardGap) - cardGap + 12.0f;
+        p.DrawText(Font::Small,
+                   p.Fit(Font::Small, TR("只观察或本机模式同样可以统计流量；实际拦截需管理员权限或后台服务。"), innerW),
+                   x + pad, cy, kFaint);
+    } else if (onboardStep_ == 1) {
+        // 第 2 步：后台服务说明、当前状态与安装入口
+        p.DrawText(Font::Small,
+                   p.Fit(Font::Small,
+                         TR("后台服务以 SYSTEM 运行（WFP 拦截 + ETW 流量采集），界面普通权限即可，日常不再弹 UAC。"),
+                         innerW),
+                   x + pad, cy, kDim);
+        cy += 22.0f;
+        p.DrawText(Font::Small,
+                   p.Fit(Font::Small, TR("不安装则使用本机模式：仅观察 / 有限功能，拦截需要管理员权限。"), innerW),
+                   x + pad, cy, kDim);
+        cy += 26.0f;
+
+        const float boxH = 76.0f;
+        p.FillRoundRect(x + pad, cy, innerW, boxH, 10.0f, kSurface2);
+        p.StrokeRoundRect(x + pad, cy, innerW, boxH, 10.0f, 1.0f, kBorder);
+        const char* svcKey = "未知";
+        Color svcCol = kWarn;
+        switch (svcState_) {
+        case 0: svcKey = "未安装"; svcCol = kFaint; break;
+        case 1: svcKey = "已停止"; svcCol = kDeny; break;
+        case 2: svcKey = "运行中"; svcCol = kAllow; break;
+        case 3: svcKey = "切换中"; svcCol = kWarn; break;
+        default: break;
+        }
+        const float lx = x + pad + 14.0f;
+        p.FillCircle(lx + 4.0f, cy + 18.0f, 3.0f, svcCol);
+        p.DrawText(Font::Small, std::string(TR("服务状态：")) + TR(svcKey), lx + 14.0f, cy + 10.0f, svcCol);
+        p.DrawTextRight(Font::Small, TR(remote_ ? "当前模式：后台服务" : "当前模式：本机模式"), x + pw - pad - 14.0f,
+                        cy + 10.0f, kDim);
+        const std::string s2 = std::string(TR("拦截后端：")) +
+                               (model_.backendName.empty() ? std::string("-") : model_.backendName) + " · " +
+                               BackendHint(model_.backendState);
+        p.DrawText(Font::Small, p.Fit(Font::Small, s2, innerW - 28.0f), lx, cy + 30.0f,
+                   model_.backendState == 0 ? kDim : kWarn);
+        std::string s3;
+        Color c3 = kDim;
+        if (remote_ && !client_.Connected()) {
+            s3 = TR("后台服务未连接，正在重试…（请确认服务已启动）");
+            c3 = kDeny;
+        } else if (!model_.trafficError.empty()) {
+            s3 = std::string(TR("流量采集不可用：")) + model_.trafficError;
+            c3 = kDeny;
+        } else {
+            s3 = std::string(TR("流量采集：")) +
+                 (model_.trafficName.empty() ? std::string("-") : model_.trafficName) + " · " + TR("运行中");
+        }
+        p.DrawText(Font::Small, p.Fit(Font::Small, s3, innerW - 28.0f), lx, cy + 50.0f, c3);
+        cy += boxH + 12.0f;
+
+        const bool installed = svcState_ != 0;
+        const std::string sInst = installed ? TR("更新并重启服务") : TR("安装并启动服务");
+        const float wInst = std::max(150.0f, p.TextWidth(Font::Medium, sInst) + 34.0f);
+        if (Button(p, kIdObInstall, x + pad, cy, wInst, 36.0f, sInst, kAccent, kOnAccent)) {
+            // 可能弹出 UAC：不阻塞等待，安装进度由后台状态轮询体现。
+            LaunchElevated(L"--install-service");
+        }
+        const std::string sLater = installed ? TR("保留当前设置，继续") : TR("暂不安装，继续");
+        const float wLater = std::max(110.0f, p.TextWidth(Font::Medium, sLater) + 34.0f);
+        if (Button(p, kIdObLater, x + pad + wInst + 10.0f, cy, wLater, 36.0f, sLater, kSurface2, kText)) {
+            gotoStep = 2;
+        }
+        cy += 36.0f + 12.0f;
+        p.DrawText(Font::Small,
+                   p.Fit(Font::Small,
+                         TR("安装时会弹出 UAC 提示，请确认完成后等待状态变为「运行中」，再点击下一步。"), innerW),
+                   x + pad, cy, kFaint);
+    } else {
+        // 第 3 步：域名解析开关 + 配置摘要
+        bool ron = model_.resolveHostnames;
+        bool rchg = false;
+        Toggle(p, kIdObResolve, x + pw - pad - 38.0f, cy, ron, &rchg);
+        if (rchg) DoSetResolve(!ron);
+        p.DrawText(Font::Body,
+                   p.Fit(Font::Body, TR("解析 IP 域名（仅读取本机 DNS 缓存，不联网查询）"), innerW - 48.0f), x + pad,
+                   cy, kText);
+        cy += 28.0f;
+        p.DrawText(Font::Small,
+                   p.Fit(Font::Small, TR("开启后目标与连接页显示域名，只读本机 DNS 缓存，不发起网络请求。"), innerW),
+                   x + pad, cy, kDim);
+        cy += 20.0f;
+        p.DrawText(Font::Small, p.Fit(Font::Small, TR("关闭后只显示 IP 并停止轮询 DNS 缓存，占用更低。"), innerW),
+                   x + pad, cy, kFaint);
+        cy += 24.0f;
+
+        const float boxH = 116.0f;
+        p.FillRoundRect(x + pad, cy, innerW, boxH, 10.0f, kSurface2);
+        p.StrokeRoundRect(x + pad, cy, innerW, boxH, 10.0f, 1.0f, kBorder);
+        const float sx = x + pad + 14.0f;
+        const float sx2 = x + pw - pad - 14.0f;
+        p.DrawText(Font::Small, TR("配置摘要"), sx, cy + 12.0f, kDim);
+
+        std::string modeLabel;
+        if (model_.mode == static_cast<int>(AppMode::Observe)) modeLabel = TR("仅观察记录");
+        else if (model_.mode == static_cast<int>(AppMode::Alert)) modeLabel = TR("弹窗询问");
+        else if (model_.mode == static_cast<int>(AppMode::SilentDeny)) modeLabel = TR("静默拒绝");
+        else if (model_.mode == static_cast<int>(AppMode::SilentAllow)) modeLabel = TR("静默放行");
+        else modeLabel = TR("关闭");
+        std::string runLabel = TR("本机模式");
+        if (remote_) runLabel = client_.Connected() ? TR("后台服务 · 已连接") : TR("后台服务 · 未连接");
+        const std::string dnsLabel =
+            model_.resolveHostnames ? TR("已开启（显示域名）") : TR("已关闭（仅显示 IP）");
+
+        static const char* const kSumLabel[3] = { "默认动作", "运行模式", "域名解析" };
+        const std::string sumVal[3] = { modeLabel, runLabel, dnsLabel };
+        for (int i = 0; i < 3; ++i) {
+            const float ry = cy + 38.0f + static_cast<float>(i) * 24.0f;
+            if (i > 0) p.FillRect(sx, ry - 8.0f, innerW - 28.0f, 1.0f, WithA(kBorder, 140));
+            p.DrawText(Font::Small, TR(kSumLabel[i]), sx, ry, kDim);
+            p.DrawTextRight(Font::Small, p.Fit(Font::Small, sumVal[i], innerW - 120.0f), sx2, ry, kText);
+        }
+        cy += boxH;
+    }
+
+    // 底部操作栏：左「跳过引导」，右「上一步 / 下一步（末步为完成并开始使用）」
+    const float fy = y + ph - 28.0f - 36.0f;
+    {
+        const std::string sk = TR("跳过引导");
+        const float sw = std::max(88.0f, p.TextWidth(Font::Medium, sk) + 28.0f);
+        if (Button(p, kIdObSkip, x + pad, fy, sw, 36.0f, sk, kText, kDim, true)) {
+            doFinish = true;
+            finishSkipped = true;
+        }
+    }
+    {
+        const bool last = (onboardStep_ >= 2);
+        const std::string nextLabel = last ? TR("完成并开始使用") : TR("下一步");
+        const float nw = std::max(100.0f, p.TextWidth(Font::Medium, nextLabel) + 36.0f);
+        const float nx = x + pw - pad - nw;
+        if (onboardStep_ > 0) {
+            const std::string backLabel = TR("上一步");
+            const float bw = std::max(88.0f, p.TextWidth(Font::Medium, backLabel) + 28.0f);
+            if (Button(p, kIdObBack, nx - 10.0f - bw, fy, bw, 36.0f, backLabel, kSurface2, kText)) {
+                gotoStep = onboardStep_ - 1;
+            }
+        }
+        if (Button(p, kIdObNext, nx, fy, nw, 36.0f, nextLabel, kAccent, kOnAccent)) {
+            if (last) {
+                doFinish = true;
+                finishSkipped = false;
+            } else {
+                gotoStep = onboardStep_ + 1;
+            }
+        }
+    }
+
+    // 延迟到绘制完成后再生效，避免本帧内容与底部按钮状态不一致。
+    if (doFinish) {
+        FinishOnboarding(finishSkipped);
+        return;
+    }
+    if (gotoStep >= 0) onboardStep_ = std::clamp(gotoStep, 0, 2);
 }
 
 void App::RenderToast(Painter& p, float w, float h) {

@@ -460,10 +460,16 @@ int main(int argc, char** argv) {
             dirty = true;
             break;
         case SDL_EVENT_KEY_DOWN:
-            if (e.key.key == SDLK_F8) app.TogglePause();
-            else if (e.key.key == SDLK_F9) app.ToggleSilent();
-            else if (e.key.key == SDLK_F10) app.Emergency();
-            else app.OnKey(e.key.key, (e.key.mod & SDL_KMOD_CTRL) != 0, (e.key.mod & SDL_KMOD_SHIFT) != 0);
+            // 首次引导打开时屏蔽全局快捷键，统一交给 App::OnKey 处理（Esc 跳过、方向键翻步）。
+            if (!app.OnboardingOpen()) {
+                if (e.key.key == SDLK_F8) app.TogglePause();
+                else if (e.key.key == SDLK_F9) app.ToggleSilent();
+                else if (e.key.key == SDLK_F10) app.Emergency();
+                else app.OnKey(e.key.key, (e.key.mod & SDL_KMOD_CTRL) != 0,
+                               (e.key.mod & SDL_KMOD_SHIFT) != 0);
+            } else {
+                app.OnKey(e.key.key, false, false);
+            }
             lastInputMs = SDL_GetTicks();
             dirty = true;
             break;

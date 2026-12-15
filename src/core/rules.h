@@ -45,6 +45,17 @@ bool DirectionMatch(const MatchSpec& s, Direction d);
 int SpecScore(const MatchSpec& s);
 int PrefixBits(Ipv4 mask);
 
+// 规则冲突检测：只检查 enabled 的规则（不检查 group 状态，调用方自行决定传入哪些规则）。
+// 结果按 (min(id), max(id)) 稳定排序；id 为 0 的未签名规则用原索引 + 1 作为排序键，输出仍是原 id。
+struct RuleConflict {
+    std::uint64_t ruleA = 0;  // 两个冲突规则 id，保证 ruleA < ruleB（若 id 相等则按原顺序）
+    std::uint64_t ruleB = 0;
+    int kind = 1;             // 1 = 范围重叠但动作不同；2 = 条件与动作完全相同的重复规则
+    std::string reason;       // 简洁中文说明，界面直接展示
+};
+
+std::vector<RuleConflict> DetectRuleConflicts(const std::vector<Rule>& rules);
+
 struct CompiledRule {
     Rule rule;
     int score = 0;

@@ -202,6 +202,16 @@ inline Ipv4 MaskFromPrefix(int prefix) {
     return ~((1u << (32 - prefix)) - 1u);
 }
 
+// 应用身份键：svchost 按托管服务拆分后的名字形如 "svchost.exe (Dnscache)"，
+// 这类行必须以带标签的 name 区分（共用同一路径）；其余应用仍以路径为准（空路径退回 name）。
+inline bool IsTaggedAppName(const std::string& name) {
+    return name.size() >= 4 && name.back() == ')' && name.find(" (") != std::string::npos;
+}
+inline std::string AppIdentityKey(const std::string& name, const std::string& path) {
+    if (IsTaggedAppName(name)) return name;
+    return path.empty() ? name : path;
+}
+
 inline const char* ToString(Direction v) {
     static const char* const k[] = { "out", "in", "both" };
     return k[static_cast<int>(v) & 3];

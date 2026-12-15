@@ -325,7 +325,9 @@ void HistoryDb::Close() {
 }
 
 std::int64_t HistoryDb::AppId(const std::string& path, const std::string& name) {
-    std::string key = path.empty() ? name : path;
+    // svchost 服务拆分行的身份键是带标签 name；写入 path 列以复用唯一约束，
+    // 但 name 列保留原名，查询/导出均按带标签名区分各服务。
+    std::string key = AppIdentityKey(name, path);
     for (char& c : key)
         if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
     auto it = appIds_.find(key);
@@ -522,7 +524,9 @@ void HistoryDb::Sample(std::uint64_t nowMs, const TrafficStore& traffic, std::in
     std::string keyScratch;  // 复用容量拼接 pair / app-port 键，避免每秒上千次小分配
     keyScratch.reserve(320);
     for (const TrafficAppRow& r : apps) {
-        const std::string& key = r.path.empty() ? r.name : r.path;
+        // 带服务标签的 svchost 行共用 exe 路径，必须按 AppIdentityKey 拆开，
+        // 否则同一秒内后一行会覆盖前一行的增量基线，导致历史少记/错记。
+        const std::string key = AppIdentityKey(r.name, r.path);
         auto lit = lastApps_.find(key);
         if (lit == lastApps_.end()) lit = lastApps_.emplace(key, LastEnt()).first;
         LastEnt& last = lit->second;
@@ -1262,11 +1266,11 @@ bool HistoryDb::QueryAppTotals(int limit, Period period, std::vector<HistoryAppT
         idx.reserve(out->size() * 2 + 8);
         for (std::size_t i = 0; i < out->size(); ++i) {
             const HistoryAppTotal& t = (*out)[i];
-            idx.emplace(LowerCopy(t.path.empty() ? t.name : t.path), i);
+            idx.emplace(LowerCopy(AppIdentityKey(t.name, t.path)), i);
         }
         for (const auto& kv : pendingApps_) {
             const EntDelta& e = kv.second;
-            const std::string key = LowerCopy(e.path.empty() ? e.name : e.path);
+            const std::string key = LowerCopy(AppIdentityKey(e.name, e.path));
             const auto it = idx.find(key);
             if (it != idx.end()) {
                 HistoryAppTotal& t = (*out)[it->second];
@@ -1411,7 +1415,7 @@ bool HistoryDb::QueryAppTotal(const std::string& ident, Period period, HistoryAp
         const std::string low = LowerCopy(ident);
         for (const auto& kv : pendingApps_) {
             const EntDelta& e = kv.second;
-            const std::string pkey = LowerCopy(e.path.empty() ? e.name : e.path);
+            const std::string pkey = LowerCopy(AppIdentityKey(e.name, e.path));
             if (pkey != low && LowerCopy(e.name) != low) continue;
             if (!found) {
                 out->name = e.name;
@@ -1618,10 +1622,10 @@ bool HistoryDb::QueryPortApps(std::uint16_t port, int limit, Period period,
     for (const auto& kv : pendingAppPorts_) {
         const AppPortDelta& e = kv.second;
         if (e.port != port) continue;
-        const std::string low = LowerCopy(e.appPath.empty() ? e.appName : e.appPath);
+        const std::string low = LowerCopy(AppIdentityKey(e.appName, e.appPath));
         bool found = false;
         for (HistoryAppRefTotal& t : *out) {
-            if (LowerCopy(t.path.empty() ? t.name : t.path) != low) continue;
+            if (LowerCopy(AppIdentityKey(t.name, t.path)) != low) continue;
             t.rx += e.rx + e.tx;
             t.denied += e.denied;
             if (t.lastDay < today) t.lastDay = today;
@@ -1760,8 +1764,8 @@ bool HistoryDb::QueryTargetApps(const std::string& ip, int limit, Period period,
         if (e.ip != ip) continue;
         bool found = false;
         for (HistoryAppRefTotal& t : *out) {
-            if (LowerCopy(t.path.empty() ? t.name : t.path) !=
-                LowerCopy(e.appPath.empty() ? e.appName : e.appPath))
+            if (LowerCopy(AppIdentityKey(t.name, t.path)) !=
+                LowerCopy(AppIdentityKey(e.appName, e.appPath)))
                 continue;
             t.rx += e.rx;
             t.tx += e.tx;
@@ -2100,7 +2104,10 @@ bool HistoryDb::ExportCsv(const std::string& dir, std::string* msg, std::int64_t
         if (msg) *msg = "导出目录为空";
         return false;
     }
-    FlushMinute(true);
+    if (!FlushMinute(true)) {
+        if (msg) *msg = "历史数据落库失败，导出已取消（请稍后重试）";
+        return false;
+    }
     namespace fs = std::filesystem;
     std::error_code ec;
     fs::create_directories(dir, ec);
@@ -2127,7 +2134,7 @@ bool HistoryDb::ExportCsv(const std::string& dir, std::string* msg, std::int64_t
             return false;
         }
         // 导出文件含历史流量/应用路径等隐私数据：收紧 ACL，仅本人、管理员与 SYSTEM 可读写。
-        HardenFileAcl(path);
+        if (!HardenFileAcl(path)) SSN_LOGW("harden export acl failed: %s", path.c_str());
         return true;
     };
     std::string err;

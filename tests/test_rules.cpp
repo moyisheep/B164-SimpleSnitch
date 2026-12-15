@@ -318,6 +318,202 @@ int main() {
     }
 #endif
 
+    // ---------- J. 规则冲突检测 ----------
+    {
+        // J1: 同应用同端口 Allow vs Deny -> 1 条 kind=1，且 ruleA < ruleB
+        {
+            RuleSet set;
+            const std::uint64_t a = set.AddRule(
+                MakeProcRule(FilterAction::Allow, "C:\\Apps\\browser.exe", 443, "allow-browser"));
+            const std::uint64_t b = set.AddRule(
+                MakeProcRule(FilterAction::Deny, "C:\\Apps\\browser.exe", 443, "deny-browser"));
+            const std::vector<RuleConflict> cs = DetectRuleConflicts(set.Rules());
+            Check(cs.size() == 1 && cs[0].kind == 1 && cs[0].ruleA == a && cs[0].ruleB == b &&
+                      cs[0].ruleA < cs[0].ruleB && !cs[0].reason.empty(),
+                  "J1: 同应用同端口 Allow vs Deny -> 1 条 kind=1 冲突（ruleA < ruleB）");
+        }
+
+        // J2: 通配 C:\Apps\* Allow 与精确 C:\Apps\browser.exe Deny -> 冲突
+        {
+            RuleSet set;
+            set.AddRule(MakeProcRule(FilterAction::Allow, "C:\\Apps\\*", 443, "wild-allow"));
+            set.AddRule(MakeProcRule(FilterAction::Deny, "C:\\Apps\\browser.exe", 443, "exact-deny"));
+            const std::vector<RuleConflict> cs = DetectRuleConflicts(set.Rules());
+            Check(cs.size() == 1 && cs[0].kind == 1,
+                  "J2: 通配 C:\\Apps\\* Allow 与精确 browser.exe Deny -> 冲突");
+        }
+
+        // J3: 两个不同精确路径 a.exe / b.exe -> 不冲突
+        {
+            RuleSet set;
+            set.AddRule(MakeProcRule(FilterAction::Allow, "C:\\Apps\\a.exe", 443, "a"));
+            set.AddRule(MakeProcRule(FilterAction::Deny, "C:\\Apps\\b.exe", 443, "b"));
+            Check(DetectRuleConflicts(set.Rules()).empty(),
+                  "J3: 两个不同精确路径 a.exe/b.exe -> 不冲突");
+        }
+
+        // J4: 不同端口 80 / 443 -> 不冲突
+        {
+            RuleSet set;
+            set.AddRule(MakeProcRule(FilterAction::Allow, "C:\\Apps\\browser.exe", 80, "p80"));
+            set.AddRule(MakeProcRule(FilterAction::Deny, "C:\\Apps\\browser.exe", 443, "p443"));
+            Check(DetectRuleConflicts(set.Rules()).empty(),
+                  "J4: 同应用不同端口 80/443 -> 不冲突");
+        }
+
+        // J5: 相同条件相同动作 -> kind=2 重复
+        {
+            RuleSet set;
+            const std::uint64_t a = set.AddRule(
+                MakeProcRule(FilterAction::Allow, "C:\\Apps\\browser.exe", 443, "dup1"));
+            const std::uint64_t b = set.AddRule(
+                MakeProcRule(FilterAction::Allow, "C:\\Apps\\browser.exe", 443, "dup2"));
+            const std::vector<RuleConflict> cs = DetectRuleConflicts(set.Rules());
+            Check(cs.size() == 1 && cs[0].kind == 2 && cs[0].ruleA == a && cs[0].ruleB == b,
+                  "J5: 相同条件相同动作 -> 1 条 kind=2 重复规则");
+        }
+
+        // J6: 相同条件不同动作但其中一条 enabled=false -> 不冲突
+        {
+            RuleSet set;
+            set.AddRule(MakeProcRule(FilterAction::Allow, "C:\\Apps\\browser.exe", 443, "on"));
+            Rule off = MakeProcRule(FilterAction::Deny, "C:\\Apps\\browser.exe", 443, "off");
+            off.enabled = false;
+            set.AddRule(off);
+            Check(DetectRuleConflicts(set.Rules()).empty(),
+                  "J6: 相同条件不同动作但一条 enabled=false -> 不冲突");
+        }
+
+        // J7: 端口范围重叠判定
+        {
+            auto mkRange = [](FilterAction act, std::uint16_t lo, std::uint16_t hi) {
+                Rule r;
+                r.filter = act;
+                r.spec.direction = Direction::Out;
+                r.spec.proto = Protocol::Tcp;
+                r.spec.procPattern = "C:\\Apps\\browser.exe";
+                PortRange pr;
+                pr.lo = lo;
+                pr.hi = hi;
+                r.spec.ports.push_back(pr);
+                return r;
+            };
+            RuleSet set;
+            set.AddRule(mkRange(FilterAction::Allow, 80, 90));
+            set.AddRule(mkRange(FilterAction::Deny, 90, 100));
+            const std::vector<RuleConflict> cs = DetectRuleConflicts(set.Rules());
+            Check(cs.size() == 1 && cs[0].kind == 1,
+                  "J7a: 端口范围 [80,90] vs [90,100] 端点重叠 -> 冲突");
+
+            RuleSet set2;
+            set2.AddRule(mkRange(FilterAction::Allow, 80, 89));
+            set2.AddRule(mkRange(FilterAction::Deny, 90, 100));
+            Check(DetectRuleConflicts(set2.Rules()).empty(),
+                  "J7b: 端口范围 [80,89] vs [90,100] 不重叠 -> 不冲突");
+        }
+
+        // J8: 域名后缀 / 主机名
+        {
+            auto mkNet = [](FilterAction act, NetKind kind, const char* value) {
+                Rule r;
+                r.filter = act;
+                r.spec.direction = Direction::Out;
+                r.spec.proto = Protocol::Tcp;
+                r.spec.netKind = kind;
+                r.spec.netValue = value;
+                return r;
+            };
+            RuleSet set;
+            set.AddRule(mkNet(FilterAction::Allow, NetKind::DomainSuffix, "example.com"));
+            set.AddRule(mkNet(FilterAction::Deny, NetKind::Hostname, "img.example.com"));
+            const std::vector<RuleConflict> cs = DetectRuleConflicts(set.Rules());
+            Check(cs.size() == 1 && cs[0].kind == 1,
+                  "J8a: DomainSuffix example.com 与 Hostname img.example.com -> 冲突");
+
+            RuleSet set2;
+            set2.AddRule(mkNet(FilterAction::Allow, NetKind::DomainSuffix, "example.com"));
+            set2.AddRule(mkNet(FilterAction::Deny, NetKind::DomainSuffix, "notexample.com"));
+            Check(DetectRuleConflicts(set2.Rules()).empty(),
+                  "J8b: DomainSuffix example.com 与 notexample.com -> 不冲突");
+        }
+
+        // J9: 域名规则 vs IPv4 精确规则 -> 不冲突（按约定避免 CDN 误报）
+        {
+            Rule domain;
+            domain.filter = FilterAction::Allow;
+            domain.spec.direction = Direction::Out;
+            domain.spec.proto = Protocol::Tcp;
+            domain.spec.netKind = NetKind::DomainSuffix;
+            domain.spec.netValue = "example.com";
+            Rule ip;
+            ip.filter = FilterAction::Deny;
+            ip.spec.direction = Direction::Out;
+            ip.spec.proto = Protocol::Tcp;
+            ip.spec.netKind = NetKind::Ipv4Exact;
+            ip.spec.net.addr = 0x08080808u;
+            ip.spec.net.mask = 0xFFFFFFFFu;
+            RuleSet set;
+            set.AddRule(domain);
+            set.AddRule(ip);
+            Check(DetectRuleConflicts(set.Rules()).empty(),
+                  "J9: 域名规则 vs IPv4 精确规则 -> 不冲突");
+        }
+
+        // J10: profileTag 不同（非 Any）-> 不冲突
+        {
+            Rule a = MakeProcRule(FilterAction::Allow, "C:\\Apps\\browser.exe", 443, "p1");
+            a.spec.profileTag = 1;
+            Rule b = MakeProcRule(FilterAction::Deny, "C:\\Apps\\browser.exe", 443, "p2");
+            b.spec.profileTag = 2;
+            RuleSet set;
+            set.AddRule(a);
+            set.AddRule(b);
+            Check(DetectRuleConflicts(set.Rules()).empty(),
+                  "J10: profileTag 不同（非 Any）-> 不冲突");
+        }
+
+        // J11: direction Both vs Out 同范围 -> 冲突
+        {
+            Rule a = MakeProcRule(FilterAction::Allow, "C:\\Apps\\browser.exe", 443, "both");
+            a.spec.direction = Direction::Both;
+            Rule b = MakeProcRule(FilterAction::Deny, "C:\\Apps\\browser.exe", 443, "out");
+            b.spec.direction = Direction::Out;
+            RuleSet set;
+            set.AddRule(a);
+            set.AddRule(b);
+            const std::vector<RuleConflict> cs = DetectRuleConflicts(set.Rules());
+            Check(cs.size() == 1 && cs[0].kind == 1,
+                  "J11: direction Both vs Out 同范围 -> 冲突");
+        }
+
+        // J12: 多对冲突按 (min(id), max(id)) 稳定排序
+        {
+            RuleSet set;
+            const std::uint64_t id1 = set.AddRule(
+                MakeProcRule(FilterAction::Allow, "C:\\Apps\\x.exe", 443, "x-allow"));
+            const std::uint64_t id2 = set.AddRule(
+                MakeProcRule(FilterAction::Deny, "C:\\Apps\\x.exe", 443, "x-deny"));
+            const std::uint64_t id3 = set.AddRule(
+                MakeProcRule(FilterAction::Deny, "C:\\Apps\\*", 443, "wild-deny"));
+            set.AddRule(MakeProcRule(FilterAction::Allow, "C:\\Apps\\y.exe", 80, "y-allow"));
+            // id2 与 id3 同为 Deny 且范围重叠，不属于“动作冲突/完全重复”，不报告。
+            const std::vector<RuleConflict> cs = DetectRuleConflicts(set.Rules());
+            Check(cs.size() == 2 && cs[0].ruleA == id1 && cs[0].ruleB == id2 &&
+                      cs[1].ruleA == id1 && cs[1].ruleB == id3,
+                  "J12: 多对冲突按 (min(id), max(id)) 稳定排序，同动作重叠不误报");
+        }
+
+        // J13: id 为 0 的未签名规则按索引 + 1 排序，输出仍保留原 id
+        {
+            std::vector<Rule> rules;
+            rules.push_back(MakeProcRule(FilterAction::Allow, "C:\\Apps\\x.exe", 443, "u1"));
+            rules.push_back(MakeProcRule(FilterAction::Deny, "C:\\Apps\\x.exe", 443, "u2"));
+            const std::vector<RuleConflict> cs = DetectRuleConflicts(rules);
+            Check(cs.size() == 1 && cs[0].ruleA == 0 && cs[0].ruleB == 0 && cs[0].kind == 1,
+                  "J13: id 为 0 的未签名规则按索引排序并保留原 id");
+        }
+    }
+
     std::printf(g_fail == 0 ? "ALL PASS (rules)\n" : "FAILED: %d\n", g_fail);
     return g_fail == 0 ? 0 : 1;
 }

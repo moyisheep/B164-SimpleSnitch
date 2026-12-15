@@ -254,6 +254,55 @@ int main() {
                     static_cast<unsigned long long>(p.cacheMisses));
     }
 
+    // ---------- D. svchost 按服务拆分：共路径不同标签的应用历史不互相覆盖 ----------
+    {
+        const std::string svcDb = dir + "/svc.db";
+        HistoryDb hs;
+        Check(hs.Open(svcDb, &err), "D: svchost 测试库打开成功");
+        TrafficStore st;
+        st.SetProcLookup([](std::uint32_t pid, std::string* path) -> bool {
+            if (pid != 200 && pid != 201) return false;
+            *path = "C:\\Windows\\System32\\svchost.exe";
+            return true;
+        });
+        st.SetServiceLookup([](std::uint32_t pid) -> std::string {
+            if (pid == 200) return "Dnscache";
+            if (pid == 201) return "Dhcp";
+            return std::string();
+        });
+        const std::int64_t tw = LocalSec(2026, 12, 15, 12, 0, 0);
+        hs.Sample(1000, st, tw);  // 基线
+        auto Rec = [&](std::uint32_t pid, std::uint32_t bytes, std::uint64_t now) {
+            TrafficDelta d;
+            d.pid = pid;
+            d.proto = 6;
+            d.dir = 1;
+            d.rport = 443;
+            d.raddr = IpAddr::FromV4(0x08080808u);
+            d.bytes = bytes;
+            st.Record(d, now);
+        };
+        Rec(200, 500, 1500);
+        Rec(201, 700, 1600);
+        hs.Sample(2000, st, tw + 1);
+        hs.Flush();
+        hs.Close();
+        sqlite3* raw = OpenRaw(svcDb);
+        Check(Scalar(raw, "SELECT COUNT(*) FROM app_day d JOIN app a ON a.id=d.app_id "
+                          "WHERE a.name LIKE 'svchost.exe (%'", 0) == 2,
+              "D: 两个 svchost 服务各自落成独立 app_day 行");
+        Check(Scalar(raw, "SELECT COALESCE(SUM(d.rx),0) FROM app_day d JOIN app a ON a.id=d.app_id "
+                          "WHERE a.name LIKE 'svchost.exe (%'", 0) == 1200,
+              "D: svchost 拆分后总流量 500+700=1200 未丢失");
+        Check(Scalar(raw, "SELECT COALESCE(SUM(d.rx),0) FROM app_day d JOIN app a ON a.id=d.app_id "
+                          "WHERE a.name = 'svchost.exe (Dnscache)'", 0) == 500,
+              "D: Dnscache 服务流量单独记 500");
+        Check(Scalar(raw, "SELECT COALESCE(SUM(d.rx),0) FROM app_day d JOIN app a ON a.id=d.app_id "
+                          "WHERE a.name = 'svchost.exe (Dhcp)'", 0) == 700,
+              "D: Dhcp 服务流量单独记 700");
+        sqlite3_close(raw);
+    }
+
     h.Close();
     // 收尾：用独立连接再核对一次总量。
     {

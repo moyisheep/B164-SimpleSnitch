@@ -391,6 +391,9 @@ private:
                 reply("compact", ok, msg);
             } else if (cmd == "get_limits") {
                 replyJson(rt->LimitsJson());
+            } else if (cmd == "diagnose") {
+                // 诊断与自检：只读，不写审计日志。
+                replyJson(rt->DiagnosticsJson());
             } else if (cmd == "set_db_compress") {
                 const bool on = j.value("on", 1) != 0;
                 audit(std::string("on=") + (on ? "1" : "0"));

@@ -1681,10 +1681,28 @@ void App::RenderTargets(Painter& p, float x, float y, float w, float h) {
     }
     const bool filterOn = !ipFilterInc_.empty() || !ipFilterExc_.empty();
     auto ipMatch = [&](const IpRow& a) -> bool {
-        const bool base = Contains(a.host, searchIps_) || Contains(a.ip, searchIps_) ||
-                          Contains(PortsLabel(a.topPort, a.topPort2), searchIps_);
+        auto anySearch = [&](const std::string& s) { return Contains(s, searchIps_); };
+        bool base = anySearch(a.host) || anySearch(a.ip) ||
+                    anySearch(PortsLabel(a.topPort, a.topPort2));
+        if (!base) {
+            for (const std::string& m : a.members)
+                if (anySearch(m)) { base = true; break; }
+        }
         if (!base) return false;
-        if (filterOn && !TermsMatch(a.host, a.ip, ipFilterInc_, ipFilterExc_)) return false;
+        if (filterOn) {
+            // 排除条件对整组生效；包含条件命中组内任一 IP 即可（支持聚合视图下按次级 IP 筛选）。
+            if (!ipFilterExc_.empty()) {
+                if (!TermsMatch(a.host, a.ip, std::string(), ipFilterExc_)) return false;
+                for (const std::string& m : a.members)
+                    if (!TermsMatch(a.host, m, std::string(), ipFilterExc_)) return false;
+            }
+            if (!ipFilterInc_.empty()) {
+                bool inc = TermsMatch(a.host, a.ip, ipFilterInc_, std::string());
+                for (const std::string& m : a.members)
+                    if (!inc && TermsMatch(a.host, m, ipFilterInc_, std::string())) inc = true;
+                if (!inc) return false;
+            }
+        }
         return true;
     };
     const std::vector<IpRow>& baseRows = ipGroup_ ? ipGroups_ : model_.ips;
@@ -2205,7 +2223,7 @@ void App::RenderIpDetail(Painter& p, float x, float y, float w, float h) {
             if (Clickable(6600 + static_cast<int>(i), x + 6.0f, ry, w - 12.0f, 34.0f - 2.0f)) {
                 if (!c.name.empty()) {
                     p.PopClip();
-                    OpenAppDetail(c.name);
+                    OpenAppDetail(AppIdentForConn(c.name, c.pid));
                     return;
                 }
             }
@@ -2873,7 +2891,7 @@ void App::RenderConnections(Painter& p, float x, float y, float w, float h) {
                        ry + (rowH - p.TextHeight(Font::Small)) * 0.5f - 1.0f, sc);
             if (Clickable(5300 + i, colX[0], ry, nameW, rowH - 2.0f)) {
                 p.PopClip();
-                OpenAppDetail(nm);
+                OpenAppDetail(AppIdentForConn(nm, c.pid));
                 return;
             }
             if (Clickable(5350 + i, colX[3], ry, raddrW, rowH - 2.0f)) {
@@ -3068,7 +3086,7 @@ void App::RenderSettings(Painter& p, float x, float y, float wOut, float h) {
     const float innerW = w - pad * 2.0f;
     float cy = y - setScroll_;
 
-    const float hApp = 206.0f, hData = 164.0f, hSvc = 250.0f, hStart = 118.0f, hTraffic = 122.0f,
+    const float hApp = 246.0f, hData = 164.0f, hSvc = 250.0f, hStart = 118.0f, hTraffic = 122.0f,
                 hBackup = 158.0f, hExport = 132.0f, hHist = 340.0f, hDb = 130.0f, hRules = 124.0f,
                 hAbout = 104.0f, gap = 14.0f;
     const int limRows = std::min<int>(12, static_cast<int>(limitsList_.size()));
@@ -3121,6 +3139,16 @@ void App::RenderSettings(Painter& p, float x, float y, float wOut, float h) {
             bx += bw + 8.0f;
         }
         p.DrawTextRight(Font::Small, TR("跟随系统或手动缩放界面（立即生效）"), x + w - pad, cy + 150.0f, kFaint);
+    }
+    // 首次使用引导入口：仅重新打开引导，不改动任何已有配置。
+    p.FillRect(x + pad, cy + 186.0f, innerW, 1.0f, WithA(kBorder, 170));
+    {
+        const std::string gs = TR("重新打开使用引导");
+        const float gw = std::max(150.0f, p.TextWidth(Font::Medium, gs) + 30.0f);
+        if (Button(p, 4066, x + pad, cy + 198.0f, gw, 32.0f, gs, kSurface2, kText)) OpenOnboarding();
+        p.DrawText(Font::Small,
+                   p.Fit(Font::Small, TR("首次使用引导：默认动作、后台服务与域名解析"), innerW - gw - 12.0f),
+                   x + pad + gw + 12.0f, cy + 198.0f + (32.0f - p.TextHeight(Font::Small)) * 0.5f, kFaint);
     }
     cy += hApp + gap;
 

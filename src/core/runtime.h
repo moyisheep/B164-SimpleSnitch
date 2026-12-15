@@ -76,6 +76,8 @@ public:
     bool DbAutoCompress() const { return cfg_.dbAutoCompress; }
     bool CompactHistoryDb(std::string* msg);
     std::string LimitsJson() const;
+    // 诊断与自检（只读）：汇总版本/后端/采集/规则/限速/历史/路径与自检项，不抛异常。
+    std::string DiagnosticsJson() const;
 
     // 整表替换规则（UI 编辑后整包下发）；JSON 为 Store::RulesJson 格式。
     bool ReplaceRulesJson(const std::string& json, std::string* err);

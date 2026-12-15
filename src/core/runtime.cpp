@@ -822,9 +822,13 @@ bool Runtime::ExportHistoryCsv(const std::string& dir, std::string* msg, int per
     const std::int64_t nowSec = static_cast<std::int64_t>(std::time(nullptr));
     const std::int64_t today = HistoryDb::LocalDayKey(nowSec);
     std::int64_t fromDay = 0, toDay = 0;
-    auto parseYmd = [](const std::string& t, std::int64_t* outKey) -> bool {
-        int y = 0, m = 0, d = 0;
-        if (std::sscanf(t.c_str(), "%d-%d-%d", &y, &m, &d) != 3) return false;
+        auto parseYmd = [](const std::string& t, std::int64_t* outKey) -> bool {
+        int y = 0, m = 0, d = 0, consumed = 0;
+        if (std::sscanf(t.c_str(), "%d-%d-%d%n", &y, &m, &d, &consumed) != 3) return false;
+        while (consumed < static_cast<int>(t.size()) && (t[static_cast<std::size_t>(consumed)] == ' ' ||
+               t[static_cast<std::size_t>(consumed)] == '\t'))
+            ++consumed;
+        if (consumed != static_cast<int>(t.size())) return false;  // 拒绝 2026-01-01x 之类尾随垃圾
         if (y < 1970 || y > 2200 || m < 1 || m > 12 || d < 1 || d > 31) return false;
         std::tm tm{};
         tm.tm_year = y - 1900;
@@ -919,6 +923,230 @@ std::string Runtime::LimitsJson() const {
     }
     j["items"] = items;
     return j.dump();
+}
+
+std::string Runtime::DiagnosticsJson() const {
+    try {
+        const AppMode mode = Mode();
+        const std::filesystem::path rootPath(paths_.root);
+        const std::string historyPath = (rootPath / "history.db").string();
+        const std::string auditPath = (rootPath / "audit.log").string();
+        std::uint64_t auditBytes = 0;
+        {
+            std::error_code ec;
+            const auto sz = std::filesystem::file_size(std::filesystem::path(auditPath), ec);
+            if (!ec) auditBytes = static_cast<std::uint64_t>(sz);
+        }
+
+        BackendInfo bi;
+        if (backend_) backend_->Info(&bi);
+        const std::string backendName =
+            backend_ && backend_->Name() ? backend_->Name() : "";
+        const std::string stateText =
+            backend_ ? BackendStateHint(bi.state) : BackendStateHint(BackendState::Stopped);
+
+        const std::string trafficName = trafficSrc_ && trafficSrc_->Name() ? trafficSrc_->Name() : "";
+        const std::string trafficError =
+            trafficSrc_ && trafficSrc_->Error() ? trafficSrc_->Error() : "";
+        const bool trafficRunning = trafficSrc_ && trafficSrc_->Running();
+
+        const std::vector<Rule>& rules = set_.Rules();
+        std::uint64_t ruleTotal = 0, ruleEnabled = 0, ruleAllow = 0, ruleDeny = 0, ruleAsk = 0;
+        for (const Rule& r : rules) {
+            ++ruleTotal;
+            if (!r.enabled) continue;
+            ++ruleEnabled;
+            if (r.filter == FilterAction::Allow) ++ruleAllow;
+            else if (r.filter == FilterAction::Deny) ++ruleDeny;
+            else ++ruleAsk;
+        }
+        const std::vector<Group>& groups = set_.Groups();
+        std::uint64_t groupsEnabled = 0;
+        for (const Group& g : groups)
+            if (g.enabled) ++groupsEnabled;
+
+        const std::size_t appLimitCount = cfg_.limits.size();
+        const std::size_t ipLimitCount = cfg_.targetLimits.size();
+        const std::size_t portLimitCount = cfg_.portLimits.size();
+        std::uint64_t limitHits = 0;
+        for (const AppLimit& l : cfg_.limits) limitHits += LimitHits(0, l.path);
+        for (const TargetLimit& l : cfg_.targetLimits) limitHits += LimitHits(1, l.ip);
+        for (const PortLimit& l : cfg_.portLimits) limitHits += LimitHits(2, std::to_string(l.port));
+
+        const bool histReady = history_.Ready();
+        const HistorySummary hs = history_.Summary();
+
+        nlohmann::json j;
+        j["ok"] = true;
+        j["kind"] = "diagnostics";
+        j["version"] = kAppVersion;
+        j["snapshotVersion"] = kSnapVersion;
+        j["demo"] = demo_;
+        j["elevated"] = Elevated();
+        j["paused"] = paused_;
+        j["observeOnly"] = cfg_.observeOnly;
+        j["mode"] = static_cast<int>(mode);
+        j["modeName"] = ToString(mode);
+
+        nlohmann::json bj;
+        bj["name"] = backendName;
+        bj["state"] = static_cast<int>(bi.state);
+        bj["stateText"] = stateText;
+        bj["running"] = (bi.state == BackendState::Ok);
+        bj["pkts"] = bi.pkts;
+        bj["flows"] = bi.flows;
+        bj["held"] = bi.held;
+        bj["dropped"] = bi.dropped;
+        bj["error"] = bi.error;
+        nlohmann::json cj;
+        cj["canBlock"] = bi.caps.canBlock;
+        cj["canHoldSyn"] = bi.caps.canHoldSyn;
+        cj["promptMode"] = static_cast<int>(bi.caps.promptMode);
+        cj["hasPidAtDecision"] = bi.caps.hasPidAtDecision;
+        cj["hasRemoteHostname"] = bi.caps.hasRemoteHostname;
+        cj["canPauseFlow"] = bi.caps.canPauseFlow;
+        cj["canObserveOnly"] = bi.caps.canObserveOnly;
+        cj["needsElevation"] = bi.caps.needsElevation;
+        bj["caps"] = cj;
+        j["backend"] = bj;
+
+        nlohmann::json tj;
+        tj["sourceName"] = trafficName;
+        tj["running"] = trafficRunning;
+        tj["error"] = trafficError;
+        tj["dropped"] = trafficSrc_ ? static_cast<std::uint64_t>(trafficSrc_->Dropped()) : 0ull;
+        tj["rx"] = traffic_.TotalRx();
+        tj["tx"] = traffic_.TotalTx();
+        tj["denied"] = traffic_.DeniedFlows();
+        j["traffic"] = tj;
+
+        const int ruleConflicts = static_cast<int>(DetectRuleConflicts(rules).size());
+        nlohmann::json rj;
+        rj["total"] = ruleTotal;
+        rj["enabled"] = ruleEnabled;
+        rj["allow"] = ruleAllow;
+        rj["deny"] = ruleDeny;
+        rj["ask"] = ruleAsk;
+        rj["conflicts"] = ruleConflicts;
+        rj["groups"] = groups.size();
+        rj["groupsEnabled"] = groupsEnabled;
+        j["rules"] = rj;
+
+        nlohmann::json lj;
+        lj["app"] = appLimitCount;
+        lj["ip"] = ipLimitCount;
+        lj["port"] = portLimitCount;
+        lj["hits"] = limitHits;
+        j["limits"] = lj;
+
+        nlohmann::json hj;
+        hj["ready"] = histReady;
+        hj["path"] = historyPath;
+        hj["bytes"] = hs.dbBytes;
+        hj["days"] = hs.days;
+        hj["minuteRows"] = hs.minuteRows;
+        hj["hourRows"] = hs.hourRows;
+        hj["appRows"] = hs.appRows;
+        hj["targetRows"] = hs.targetRows;
+        hj["portRows"] = hs.portRows;
+        hj["autoCompress"] = cfg_.dbAutoCompress;
+        j["history"] = hj;
+
+        nlohmann::json pj;
+        pj["root"] = paths_.root;
+        pj["config"] = paths_.configFile;
+        pj["rules"] = paths_.rulesFile;
+        j["paths"] = pj;
+
+        nlohmann::json aj;
+        aj["path"] = auditPath;
+        aj["bytes"] = auditBytes;
+        j["audit"] = aj;
+
+        nlohmann::json checks = nlohmann::json::array();
+        auto addCheck = [&checks](const char* id, const char* level, const char* title,
+                                  const std::string& detail) {
+            nlohmann::json c;
+            c["id"] = id;
+            c["level"] = level;
+            c["ok"] = std::strcmp(level, "ok") == 0;
+            c["title"] = title;
+            c["detail"] = detail;
+            checks.push_back(std::move(c));
+        };
+
+        if (demo_) {
+            addCheck("backend", "ok", "拦截后端", "演示模式无需拦截后端");
+        } else if (!backend_) {
+            addCheck("backend", "fail", "拦截后端", "未创建拦截后端，无法拦截网络流量");
+        } else if (bi.state == BackendState::Ok) {
+            addCheck("backend", "ok", "拦截后端",
+                     (backendName.empty() ? std::string("后端") : backendName) + "：" + stateText);
+        } else if (bi.state == BackendState::NoPermission) {
+            std::string d = std::string(stateText) + "（未以管理员或后台服务运行，只能观察/统计）";
+            if (!bi.error.empty()) d += "：" + bi.error;
+            addCheck("backend", "warn", "拦截后端", d);
+        } else {
+            std::string d = stateText;
+            if (!bi.error.empty()) d += "：" + bi.error;
+            addCheck("backend", "fail", "拦截后端", d);
+        }
+
+        if (demo_) {
+            addCheck("traffic", "warn", "流量采集", "演示模式未启用系统流量采集源（使用内置演示流量）");
+        } else if (!trafficSrc_) {
+            addCheck("traffic", "fail", "流量采集", "未创建流量采集源");
+        } else if (trafficRunning) {
+            addCheck("traffic", "ok", "流量采集",
+                     (trafficName.empty() ? std::string("采集源") : trafficName) + " 运行中");
+        } else {
+            addCheck("traffic", "fail", "流量采集",
+                     std::string("采集源未运行") +
+                         (trafficError.empty() ? "" : "：" + trafficError));
+        }
+
+        if (histReady) {
+            addCheck("history", "ok", "历史数据库",
+                     "已就绪，文件 " + std::to_string(hs.dbBytes) + " 字节，已保存 " +
+                         std::to_string(hs.days) + " 天记录");
+        } else {
+            const std::string herr = history_.Error() ? history_.Error() : "";
+            addCheck("history", "fail", "历史数据库",
+                     std::string("历史数据库未就绪") + (herr.empty() ? "" : "：" + herr));
+        }
+
+        std::error_code dirEc;
+        const bool dirExists =
+            !paths_.root.empty() &&
+            std::filesystem::exists(std::filesystem::path(paths_.root), dirEc) && !dirEc;
+        if (dirExists) {
+            addCheck("datadir", "ok", "数据目录", "可用：" + paths_.root);
+        } else {
+            addCheck("datadir", "fail", "数据目录",
+                     paths_.root.empty() ? "数据目录为空" : "目录不存在：" + paths_.root);
+        }
+
+        std::string ruleDetail = "共 " + std::to_string(ruleTotal) + " 条，已启用 " +
+                                 std::to_string(ruleEnabled) + " 条（放行 " +
+                                 std::to_string(ruleAllow) + " / 拒绝 " +
+                                 std::to_string(ruleDeny) + " / 询问 " +
+                                 std::to_string(ruleAsk) + "）";
+        if (mode == AppMode::Alert && ruleAsk == 0) ruleDetail += "；Ask 模式无询问规则时默认询问";
+        if (ruleDeny > 0) ruleDetail += "；启用拒绝规则 " + std::to_string(ruleDeny) + " 条";
+        if (ruleConflicts > 0) ruleDetail += "；发现 " + std::to_string(ruleConflicts) + " 处条件重叠/重复冲突";
+        addCheck("rules", ruleConflicts > 0 ? "warn" : "ok", "规则集", ruleDetail);
+
+        addCheck("limits", "ok", "限速规则",
+                 "已配置 " + std::to_string(appLimitCount + ipLimitCount + portLimitCount) +
+                     " 条（应用 " + std::to_string(appLimitCount) + " / IP " +
+                     std::to_string(ipLimitCount) + " / 端口 " + std::to_string(portLimitCount) +
+                     "），累计命中 " + std::to_string(limitHits) + " 次");
+
+        j["selfTest"] = checks;
+        return j.dump(-1, ' ', false, nlohmann::json::error_handler_t::replace);
+    } catch (...) {
+        return "{\"ok\":false,\"kind\":\"diagnostics\",\"msg\":\"diagnostics failed\"}";
+    }
 }
 
 std::string Runtime::ResolveHostText(const std::string& ip) const {
@@ -1228,9 +1456,9 @@ void Runtime::FillSnapshot(UiSnapshot* s, std::uint64_t now) {
         std::unordered_map<std::string, std::size_t> idx;
         idx.reserve(apps.size() * 2 + 8);
         for (std::size_t i = 0; i < apps.size(); ++i)
-            idx[LowerKey(apps[i].path.empty() ? apps[i].name : apps[i].path)] = i;
+            idx[LowerKey(AppIdentityKey(apps[i].name, apps[i].path))] = i;
         for (const TrafficAppRow& a : sessApps) {
-            const std::string key = LowerKey(a.path.empty() ? a.name : a.path);
+            const std::string key = LowerKey(AppIdentityKey(a.name, a.path));
             auto it = idx.find(key);
             if (it == idx.end()) {
                 idx[key] = apps.size();
@@ -1276,7 +1504,7 @@ void Runtime::FillSnapshot(UiSnapshot* s, std::uint64_t now) {
         o.ports = a.ports;
         o.topPort = a.topPort;
         o.topPort2 = a.topPort2;
-        const auto lm = limMap.find(LowerKey(a.path.empty() ? a.name : a.path));
+        const auto lm = limMap.find(LowerKey(AppIdentityKey(a.name, a.path)));
         if (lm != limMap.end()) {
             o.limitRx = static_cast<std::uint16_t>(
                 lm->second->rxKBps > 65535u ? 65535u : lm->second->rxKBps);
@@ -2040,9 +2268,9 @@ std::string Runtime::IpDetailJson(const std::string& ip, Period period) {
     traffic_.CollectApps(&sessApps);
     auto appActive = [&](const std::string& name, const std::string& path) -> bool {
         if (std::find(liveApps.begin(), liveApps.end(), name) != liveApps.end()) return true;
-        const std::string lp = LowerKey(path.empty() ? name : path);
+        const std::string lp = LowerKey(AppIdentityKey(name, path));
         for (const TrafficAppRow& a : sessApps) {
-            if (LowerKey(a.path.empty() ? a.name : a.path) != lp && LowerKey(a.name) != LowerKey(name))
+            if (LowerKey(AppIdentityKey(a.name, a.path)) != lp && LowerKey(a.name) != LowerKey(name))
                 continue;
             if (a.lastTick != 0 && now - a.lastTick < 180000ull) return true;
         }
@@ -2060,7 +2288,7 @@ std::string Runtime::IpDetailJson(const std::string& ip, Period period) {
     std::unordered_map<std::string, std::size_t> appIdx;
     appRows.reserve(ha.size() + d.apps.size());
     for (const HistoryAppRefTotal& a : ha) {
-        const std::string key = LowerKey(a.path.empty() ? a.name : a.path);
+        const std::string key = LowerKey(AppIdentityKey(a.name, a.path));
         appIdx[key] = appRows.size();
         AppOut o;
         o.name = a.name;
@@ -2072,7 +2300,7 @@ std::string Runtime::IpDetailJson(const std::string& ip, Period period) {
         appRows.push_back(std::move(o));
     }
     for (const TrafficIpAppRow& a : d.apps) {
-        const std::string key = LowerKey(a.path.empty() ? a.name : a.path);
+        const std::string key = LowerKey(AppIdentityKey(a.name, a.path));
         const bool active = appActive(a.name, a.path);
         auto it = appIdx.find(key);
         if (it != appIdx.end()) {
