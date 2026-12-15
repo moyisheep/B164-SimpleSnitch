@@ -10,6 +10,7 @@
 #include <vector>
 
 #include "history.h"
+#include "traffic.h"
 
 using namespace ssn;
 
@@ -195,6 +196,39 @@ int main() {
         Check(plines == 1, "E: 范围 ports.csv 只有表头");
     }
     h.Close();
+
+    // D: 启动首个采样自动执行降采样（白天启动、不过夜运行也能回收旧 minute 行）。
+    {
+        const std::string dir2 = dir + "/startup";
+        fs::create_directories(dir2);
+        const std::string dbfile2 = dir2 + "/history.db";
+        HistoryDb h2;
+        Check(h2.Open(dbfile2, &err), "D: 新库打开成功");
+        const std::int64_t oldMid2 = midnightOfDayOffset(9);
+        const std::int64_t oldMin2 = (oldMid2 + 10 * 3600) / 60;
+        const std::int64_t oldHour2 = (oldMid2 + 10 * 3600) / 3600;
+        sqlite3* raw2 = OpenRaw(dbfile2);
+        {
+            char sql[256];
+            std::snprintf(sql, sizeof(sql),
+                          "INSERT INTO minute(ts,rx,tx,tcp_rx,tcp_tx,udp_rx,udp_tx,denied) VALUES"
+                          "(%lld,321,0,321,0,0,0,0);",
+                          static_cast<long long>(oldMin2));
+            Exec(raw2, sql);
+        }
+        sqlite3_close(raw2);
+        TrafficStore st;
+        h2.Sample(1000, st, static_cast<std::int64_t>(std::time(nullptr)));
+        raw2 = OpenRaw(dbfile2);
+        Check(Scalar(raw2, "SELECT COUNT(*) FROM minute") == 0, "D: 启动降采样清掉 9 天前的 minute 行");
+        char sql2[256];
+        std::snprintf(sql2, sizeof(sql2), "SELECT COALESCE(rx,0) FROM hour WHERE ts=%lld",
+                      static_cast<long long>(oldHour2));
+        Check(Scalar(raw2, sql2) == 321, "D: 启动降采样把旧 minute 折叠进 hour");
+        sqlite3_close(raw2);
+        h2.Close();
+    }
+
     std::error_code ec;
     fs::remove_all(dir, ec);
     std::printf(g_fail == 0 ? "ALL PASS (ds)\n" : "FAILED: %d\n", g_fail);

@@ -19,7 +19,8 @@ set(SS_TEST_CORE
 function(ss_add_test name)
   add_executable(${name} ${ARGN})
   target_include_directories(${name} PRIVATE ${SS_TEST_INCLUDES})
-  target_compile_options(${name} PRIVATE /utf-8 /D_CRT_SECURE_NO_WARNINGS)
+  target_compile_options(${name} PRIVATE /utf-8 /D_CRT_SECURE_NO_WARNINGS
+    "/FI${SS_ROOT}/src/platform/win_prelude.h")
   target_link_libraries(${name} PRIVATE SQLite::SQLite3 advapi32 user32)
   add_test(NAME ${name} COMMAND ${name})
 endfunction()
@@ -43,3 +44,9 @@ ss_add_test(test_rules
   "${SS_ROOT}/src/core/rules.cpp"
   "${SS_ROOT}/src/core/engine.cpp"
   ${SS_TEST_CORE})
+
+ss_add_test(test_procinfo
+  "${CMAKE_CURRENT_SOURCE_DIR}/test_procinfo.cpp"
+  "${SS_ROOT}/src/platform/win_procinfo.cpp"
+  "${SS_ROOT}/src/core/log.cpp")
+target_link_libraries(test_procinfo PRIVATE iphlpapi wintrust crypt32)

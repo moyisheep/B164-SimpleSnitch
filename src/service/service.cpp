@@ -24,6 +24,7 @@
 #include "log.h"
 #include "ring.h"
 #include "runtime.h"
+#include "win_acl.h"
 
 namespace ssn {
 std::string g_svcHomeOverride;
@@ -109,8 +110,13 @@ void AppendPipeAudit(const std::string& dir, std::uint32_t pid, const std::strin
                      const std::string& cmd, const std::string& detail) {
     std::error_code ec;
     if (!dir.empty()) std::filesystem::create_directories(dir, ec);
-    std::ofstream f((std::filesystem::path(dir) / "audit.log").string(),
-                    std::ios::app | std::ios::binary);
+    const std::string path = (std::filesystem::path(dir) / "audit.log").string();
+    if (std::filesystem::exists(path, ec) && std::filesystem::file_size(path, ec) > (4ull << 20)) {
+        const std::string old = path + ".old";
+        std::filesystem::remove(old, ec);
+        std::filesystem::rename(path, old, ec);
+    }
+    std::ofstream f(path, std::ios::app | std::ios::binary);
     if (!f) return;
     std::time_t t = std::time(nullptr);
     std::tm tm{};
@@ -127,6 +133,8 @@ void AppendPipeAudit(const std::string& dir, std::uint32_t pid, const std::strin
     }
     f << buf << " | pid=" << pid << " | sid=" << (sid.empty() ? "-" : sid) << " | " << cmd
       << " | " << clean << "\n";
+    f.close();
+    HardenFileAcl(path);  // 审计日志含 SID/操作细节：仅 SYSTEM/Administrators 等可读
 }
 
 // 收紧目录 ACL：仅 SYSTEM 与 Administrators 完全控制，普通用户只读+执行，禁止继承写入。

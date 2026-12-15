@@ -49,6 +49,7 @@ std::uint64_t ConnHashKey(const ConnRow& c) {
     mix(static_cast<std::uint64_t>(c.proto));
     mix(c.raddr.Hash());
     mix(c.rport);
+    mix(c.lport);  // 同一进程到同一目标的并行连接靠本地端口区分，避免时长相互串用
     return h == 0 ? 1ull : h;
 }
 constexpr std::uint64_t kDemoPidBase = 4000;
@@ -483,10 +484,29 @@ void Runtime::MaybeSave(std::uint64_t now) {
     }
 }
 
+// 追加写前若超过 4MB 则轮转到 audit.log.old，避免长期运行占满磁盘。
+void RotateLogIfLarge(const std::string& path, std::uintmax_t limit) {
+    std::error_code ec;
+    if (!std::filesystem::exists(path, ec)) return;
+    const std::uintmax_t sz = std::filesystem::file_size(path, ec);
+    if (ec || sz <= limit) return;
+    const std::string old = path + ".old";
+    std::filesystem::remove(old, ec);
+    std::filesystem::rename(path, old, ec);
+}
+
+std::string CleanLogLine(const std::string& s) {
+    std::string out = s;
+    for (char& c : out)
+        if (c == '\n' || c == '\r') c = ' ';
+    return out;
+}
+
 // 审计日志：规则/限速/模式/恢复等管理操作追加写入 <root>/audit.log（失败忽略）。
 void AppendAudit(const Paths& paths, const char* action, const std::string& detail) {
-    std::ofstream f((std::filesystem::path(paths.root) / "audit.log").string(),
-                    std::ios::app | std::ios::binary);
+    const std::string path = (std::filesystem::path(paths.root) / "audit.log").string();
+    RotateLogIfLarge(path, 4ull << 20);
+    std::ofstream f(path, std::ios::app | std::ios::binary);
     if (!f) return;
     std::time_t t = std::time(nullptr);
     std::tm tm{};
@@ -497,7 +517,7 @@ void AppendAudit(const Paths& paths, const char* action, const std::string& deta
 #endif
     char buf[32];
     std::strftime(buf, sizeof(buf), "%Y-%m-%d %H:%M:%S", &tm);
-    f << buf << " | " << action << " | " << detail << "\n";
+    f << buf << " | " << action << " | " << CleanLogLine(detail) << "\n";
 }
 
 void Runtime::SetMode(AppMode m) {
@@ -814,6 +834,14 @@ bool Runtime::ExportHistoryCsv(const std::string& dir, std::string* msg, int per
         tm.tm_isdst = -1;
         const std::time_t tt = std::mktime(&tm);
         if (tt == static_cast<std::time_t>(-1)) return false;
+        std::tm back{};
+#ifdef _WIN32
+        localtime_s(&back, &tt);
+#else
+        localtime_r(&tt, &back);
+#endif
+        if (back.tm_year != tm.tm_year || back.tm_mon != tm.tm_mon || back.tm_mday != tm.tm_mday)
+            return false;  // 拒绝 2026-02-31 之类会被 mktime 自动进位的日期
         *outKey = HistoryDb::LocalDayKey(static_cast<std::int64_t>(tt));
         return true;
     };

@@ -64,8 +64,16 @@ std::wstring NextCrashDumpPath() {
         if (n > 0) dir.assign(tmp, n);
         if (!dir.empty() && dir.back() != L'\\' && dir.back() != L'/') dir += L'\\';
         dir += L"simple-snitch-crash";
+        CreateDirectoryW(dir.c_str(), nullptr);
+    } else if (!CreateDirectoryW(dir.c_str(), nullptr) && GetLastError() != ERROR_ALREADY_EXISTS) {
+        // 数据目录尚不存在（初始化早期崩溃）或不可写：退回临时目录，保证仍能留下转储。
+        wchar_t tmp[MAX_PATH];
+        const DWORD n = GetTempPathW(MAX_PATH, tmp);
+        if (n > 0) dir.assign(tmp, n);
+        if (!dir.empty() && dir.back() != L'\\' && dir.back() != L'/') dir += L'\\';
+        dir += L"simple-snitch-crash";
+        CreateDirectoryW(dir.c_str(), nullptr);
     }
-    CreateDirectoryW(dir.c_str(), nullptr);
     if (!dir.empty() && dir.back() != L'\\' && dir.back() != L'/') dir += L'\\';
     return dir + name;
 }

@@ -324,7 +324,9 @@ std::string QueryCmdline(DWORD pid) {
     using PFN = LONG(NTAPI*)(HANDLE, ULONG, PVOID, ULONG, PULONG);
     const PFN fn = reinterpret_cast<PFN>(GetProcAddress(nt, "NtQueryInformationProcess"));
     if (!fn) return std::string();
-    HANDLE h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_VM_READ, FALSE, pid);
+    // ProcessCommandLineInformation 只要求 PROCESS_QUERY_LIMITED_INFORMATION；
+    // 多要 PROCESS_VM_READ 会让受保护/跨权限进程无谓失败。
+    HANDLE h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
     if (!h) return std::string();
     struct US {
         USHORT Length;

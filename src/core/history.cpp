@@ -443,6 +443,12 @@ void HistoryDb::Sample(std::uint64_t nowMs, const TrafficStore& traffic, std::in
         curDay_ = dayKey;
         lastTotals_ = cur;
         sampleMs_ = nowMs;
+        // 启动后的首个采样就执行每日维护：若只等 curDay_ 变化，白天启动、不过夜的
+        // 用户可能永远等不到降采样。DownsampleMinutes 幂等且无旧数据时很快返回。
+        if (lastDownsampleDay_ != curDay_) {
+            lastDownsampleDay_ = curDay_;
+            DownsampleMinutes();
+        }
         return;
     }
     sampleMs_ = nowMs;

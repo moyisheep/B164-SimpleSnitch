@@ -70,8 +70,11 @@ bool HardenFileAcl(const std::string& utf8Path) {
     // 完全控制；再保留 SYSTEM 与 Administrators，其他普通用户不可读写。
     const std::wstring sid = CurrentUserSidString();
     std::wstring sddl = L"D:P(A;;FA;;;SY)(A;;FA;;;BA)";
-    if (!sid.empty()) sddl += L"(A;;FA;;;" + sid + L")";
-    else sddl += L"(A;;FA;;;OW)";
+    // 服务以 SYSTEM 运行时当前用户 SID 就是 SY，避免重复 ACE；管理员组同理。
+    if (!sid.empty() && sid != L"S-1-5-18" && sid != L"S-1-5-32-544")
+        sddl += L"(A;;FA;;;" + sid + L")";
+    else if (sid.empty())
+        sddl += L"(A;;FA;;;OW)";
     return ApplyProtectedDacl(w.c_str(), sddl.c_str());
 }
 
