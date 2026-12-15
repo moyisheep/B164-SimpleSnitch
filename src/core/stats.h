@@ -62,6 +62,8 @@ inline std::uint64_t HashStr(const std::string& s) {
     return h;
 }
 
+void FormatBytes(std::uint64_t bytes, char* out, std::size_t cap);
+
 // 单线程（Engine/UI 之一）持有；环形日志满时覆盖最老，不增长内存。
 // 命中隐私规则的 flow 只保留计数与 IP，抹掉 pid/pathHash/hostHash。
 class Stats {

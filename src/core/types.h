@@ -10,7 +10,7 @@ namespace ssn {
 using Ipv4 = std::uint32_t;
 
 constexpr std::size_t SSN_MAX_PORTS = 16;
-constexpr std::size_t SSN_MAX_MSG = 120;
+constexpr std::size_t SSN_MAX_MSG = 200;
 constexpr std::uint64_t SSN_INVALID_ID = 0;
 
 enum class Direction : std::uint8_t { Out = 0, In = 1, Both = 2 };

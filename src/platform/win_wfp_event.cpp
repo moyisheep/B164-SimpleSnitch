@@ -27,6 +27,7 @@ namespace ssn {
 namespace {
 
 constexpr std::uint64_t kAskCooloffMs = 60000;  // 拒绝后重问窗口，对齐 engine kDenyCooloffMs
+constexpr std::uint64_t kDenyAggMs = 500;      // 黑名单命中的统计聚合窗口
 
 std::wstring Utf8ToWide(const std::string& s) {
     if (s.empty()) return std::wstring();
@@ -92,12 +93,10 @@ void WfpBackend::PushEventLocked(AppEnt& e, std::uint64_t key, const void* hdrv,
     ev.flow.pid = e.pid;
     ev.flow.pathHash = key;
     ev.flow.startTick = NowMs();
-    ev.flow.txBytes = 1;
-    ev.flow.direction = Direction::Out;
+    ev.flow.direction = Direction::Out;  // WFP 事件不带字节数，tx/rx 保持 0
     ev.path = e.pathUtf8;
     ev.signature = e.signature;
     ev.ownerSid = e.ownerSid;
-    ev.bytes = 1;
     ev.isNew = isNew;
     ev.inbound = false;
     // host 必须在 push 之前填（FlowKey 含 host，engine 之后填会改变缓存键）。
@@ -169,9 +168,13 @@ void WfpBackend::HandleEvent(const void* evv) {
     if (key == 0) { ++noBlob_; return; }
     const AppMode m = mode_.load(std::memory_order_relaxed);
     std::lock_guard<std::mutex> lk(mu_);
-    // 只认兜底块产生的 drop：其它软件（Defender/火绒）的 drop 不是我们的决策点。
-    if (!blockOn_ || (ev->classifyDrop->filterId != g4_ && ev->classifyDrop->filterId != g6_))
+    const std::uint64_t fid = ev->classifyDrop->filterId;
+    // 兜底块产生的事件走"询问/放行"流程；黑名单 BLOCK 产生的只记账。
+    const bool ownDefault = blockOn_ && (fid == g4_ || fid == g6_);
+    if (!ownDefault) {
+        PushDenyHitLocked(fid, &h);
         return;
+    }
     std::unordered_map<std::uint64_t, AppEnt>::iterator it = apps_.find(key);
     if (it != apps_.end()) {
         AppEnt& e = it->second;
@@ -213,6 +216,60 @@ void WfpBackend::HandleEvent(const void* evv) {
     EvictLocked();
 }
 
+// 黑名单 BLOCK filter 命中：进程路径直接取自规则，不必反查连接表（被拒的连接表项
+// 多半已消失）。同一程序在 kDenyAggMs 内的多次尝试合并成一条 count=N 的事件，
+// 重试风暴时也不会逐条入环。非本程序挂的 filter 一律忽略（Defender/火绒的 drop）。
+bool WfpBackend::PushDenyHitLocked(std::uint64_t filterId, const void* hdrv) const {
+    std::unordered_map<std::uint64_t, std::string>::const_iterator ref = denyByFilter_.find(filterId);
+    if (ref == denyByFilter_.end()) return false;
+    DenyAgg& a = denyAgg_[filterId];
+    const std::uint64_t now = NowMs();
+    if (a.lastMs != 0 && now - a.lastMs < kDenyAggMs) {
+        if (a.pending < 0xFFFFu) ++a.pending;
+        return true;
+    }
+    const FWPM_NET_EVENT_HEADER1* h = static_cast<const FWPM_NET_EVENT_HEADER1*>(hdrv);
+    FlowEvent ev;
+    if (h != nullptr) {
+        ev.flow.proto = (h->ipProtocol == 6) ? Protocol::Tcp : Protocol::Udp;
+        ev.flow.laddr = h->localAddrV4;
+        ev.flow.lport = h->localPort;
+        ev.flow.raddr = h->remoteAddrV4;
+        ev.flow.rport = h->remotePort;
+    }
+    ev.flow.pathHash = HashPathLower(ref->second);
+    ev.flow.startTick = now;
+    ev.flow.direction = Direction::Out;
+    ev.path = ref->second;
+    ev.count = a.pending + 1u;
+    ev.denied = true;
+    DnsSnoop* d = dns_.load(std::memory_order_relaxed);
+    if (d != nullptr) d->Lookup(ev.flow.raddr, &ev.flow.host);
+    if (flows_ != nullptr) flows_->TryPush(ev);
+    a.pending = 0;
+    a.lastMs = now;
+    return true;
+}
+
+void WfpBackend::FlushDenyAggLocked(std::uint64_t nowMs) const {
+    for (std::unordered_map<std::uint64_t, DenyAgg>::iterator it = denyAgg_.begin();
+         it != denyAgg_.end();) {
+        if (denyByFilter_.count(it->first) == 0) {
+            it = denyAgg_.erase(it);  // filter 已撤，窗口作废
+            continue;
+        }
+        DenyAgg& a = it->second;
+        if (a.pending != 0 && nowMs - a.lastMs >= kDenyAggMs) {
+            // 借一次空事件补记：地址已不可得，只有次数有意义。
+            FWPM_NET_EVENT_HEADER1 h;
+            std::memset(&h, 0, sizeof(h));
+            h.ipProtocol = 6;
+            PushDenyHitLocked(it->first, &h);
+        }
+        ++it;
+    }
+}
+
 void __stdcall WfpEventCb0(void* context, const void* ev) {
     WfpBackend* self = static_cast<WfpBackend*>(context);
     if (self != nullptr) self->HandleEvent(ev);
@@ -234,6 +291,10 @@ void WfpBackend::SyncDenies(const std::vector<std::string>& paths) {
         }
         DelFilterLocked(it->second.id4);
         DelFilterLocked(it->second.id6);
+        denyByFilter_.erase(it->second.id4);
+        denyByFilter_.erase(it->second.id6);
+        denyAgg_.erase(it->second.id4);
+        denyAgg_.erase(it->second.id6);
         FreeBlobLocked(it->second);
         it = denies_.erase(it);
     }
@@ -252,6 +313,8 @@ void WfpBackend::SyncDenies(const std::vector<std::string>& paths) {
         }
         e.state = 2;
         e.sinceMs = NowMs();
+        denyByFilter_[e.id4] = kv.first;
+        if (e.id6 != 0) denyByFilter_[e.id6] = kv.first;
         denies_.emplace(kv.first, std::move(e));
         ++added;
     }

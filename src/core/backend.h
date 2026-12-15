@@ -17,8 +17,11 @@ struct FlowEvent {
     std::string signature;
     std::string ownerSid;
     std::uint64_t bytes = 0;
+    std::uint32_t count = 1;  // 本事件代表的连接尝试数（后端按短窗口聚合，避免刷屏时逐条入环查表）
     bool isNew = true;
     bool inbound = false;
+    // 后端已拦下的事实（黑名单 BLOCK filter 命中）：引擎只记账，不再匹配规则、不再弹窗。
+    bool denied = false;
 };
 
 struct PromptReq {
@@ -137,9 +140,9 @@ inline std::unique_ptr<IFirewallBackend> MakeNullBackend() {
 inline const char* BackendStateHint(BackendState s) {
     switch (s) {
     case BackendState::Ok: return "拦截工作中";
-    case BackendState::NoPermission: return "需要管理员权限，当前仅观察";
-    case BackendState::BackendMissing: return "缺少驱动文件 WinDivert.dll/.sys";
-    case BackendState::LoadFailed: return "驱动加载失败，已降级为只观察";
+    case BackendState::NoPermission: return "需要管理员权限才能拦截，当前仅显示活动连接";
+    case BackendState::BackendMissing: return "后端组件缺失（WinDivert 驱动文件或系统 WFP 组件）";
+    case BackendState::LoadFailed: return "后端初始化失败，已降级为只观察";
     case BackendState::Unapproved: return "驱动未通过签名策略";
     case BackendState::AlreadyRunning: return "已有实例占用驱动";
     default: return "已停止";

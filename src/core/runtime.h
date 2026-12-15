@@ -1,0 +1,104 @@
+#pragma once
+
+// Runtime：核心装配（规则/引擎/后端/统计/流量/连接表），不依赖 UI。
+// 既跑在后台服务进程（SYSTEM，方案 A 推荐路径），也可在 UI 进程内本机运行（未安装服务时的降级）。
+#include <atomic>
+#include <cstdint>
+#include <memory>
+#include <string>
+#include <unordered_map>
+#include <vector>
+
+#include "backend.h"
+#include "config.h"
+#include "conntab.h"
+#include "dns_index.h"
+#include "engine.h"
+#include "ring.h"
+#include "rules.h"
+#include "snapshot.h"
+#include "stats.h"
+#include "traffic.h"
+#include "types.h"
+
+namespace ssn {
+
+class DnsSnoop;
+
+class Runtime {
+public:
+    Runtime();
+    ~Runtime();
+
+    Runtime(const Runtime&) = delete;
+    Runtime& operator=(const Runtime&) = delete;
+
+    bool Init(const std::string& cliHome, bool demo);
+    void Tick(std::uint64_t now);
+    void Shutdown();
+
+    void SetMode(AppMode m);
+    AppMode Mode() const { return engine_.Mode(); }
+    void SetPaused(bool p) { paused_ = p; }
+    bool Paused() const { return paused_; }
+    void ToggleEmergency(std::uint64_t now);
+    int EmergencyLeftSec(std::uint64_t now) const;
+    void ResetStats();
+    bool Answer(std::uint64_t token, FilterAction action, DecisionKind kind, std::uint64_t ttlSec,
+                bool narrow);
+
+    // 整表替换规则（UI 编辑后整包下发）；JSON 为 Store::RulesJson 格式。
+    bool ReplaceRulesJson(const std::string& json, std::string* err);
+    std::string RulesJson() const;
+
+    void FillSnapshot(UiSnapshot* s, std::uint64_t now);
+
+    const Paths& PathsRef() const { return paths_; }
+    const Config& Cfg() const { return cfg_; }
+    Config& MutableConfig() { return cfg_; }
+    bool Demo() const { return demo_; }
+    bool Elevated() const;
+    void SaveConfigNow();
+
+private:
+    bool StartBackend();
+    void ApplyConfig();
+    void BindTokenToFlow(std::uint64_t token, const Flow& flow);
+    void PublishRules();
+    void PushDenyRules();
+    void MaybeSave(std::uint64_t now);
+    void InjectDemo(std::uint64_t now);
+
+    Config cfg_;
+    Paths paths_;
+    RuleSet set_;
+    RuleTable table_;
+    Stats stats_;
+    Engine engine_;
+    Ring<FlowEvent> flows_{ 4096 };
+    Ring<PromptReq> prompts_{ 1024 };
+    std::unique_ptr<IFirewallBackend> backend_;
+    DnsSnoop* dns_ = nullptr;  // 仅配置启用时创建
+    DnsIndex dnsIndex_;
+    std::unique_ptr<ITrafficSource> trafficSrc_;
+    TrafficStore traffic_;
+    std::vector<ConnRow> conns_;
+    std::vector<TrafficDelta> deltaScratch_;
+
+    bool demo_ = false;
+    bool paused_ = false;
+    bool rulesDirty_ = false;
+    bool cfgDirty_ = false;
+    bool backendStarted_ = false;
+    std::uint64_t emergencyUntil_ = 0;
+    AppMode preEmergencyMode_ = AppMode::Alert;
+    std::uint64_t connTick_ = 0;
+    std::uint64_t dnsTick_ = 0;
+    std::uint64_t saveTick_ = 0;
+    std::uint64_t demoNext_ = 0;
+    std::uint64_t demoRand_ = 0x2545F4914F6CDD1Dull;
+    std::unordered_map<std::uint32_t, std::string> demoHosts_;
+    bool inited_ = false;
+};
+
+}  // namespace ssn

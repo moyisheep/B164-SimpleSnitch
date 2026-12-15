@@ -1,0 +1,514 @@
+#include "service.h"
+
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <winsock2.h>
+#include <windows.h>
+#include <shlobj.h>
+#include <sddl.h>
+
+#include <cstdio>
+#include <cstring>
+#include <memory>
+#include <string>
+#include <vector>
+
+#include "nlohmann/json.hpp"
+#include "log.h"
+#include "ring.h"
+#include "runtime.h"
+
+namespace ssn {
+std::string g_svcHomeOverride;
+namespace {
+
+constexpr wchar_t kSvcName[] = L"SimpleSnitch";constexpr DWORD kPipeOutBuf = 512 * 1024;
+constexpr DWORD kPipeInBuf = 64 * 1024;
+constexpr std::uint64_t kSnapIntervalMs = 500ull;
+
+std::string ServiceHome() {
+    wchar_t* raw = nullptr;
+    std::string out;
+    if (SUCCEEDED(SHGetKnownFolderPath(FOLDERID_ProgramData, 0, nullptr, &raw)) && raw) {
+        char buf[512];
+        buf[0] = '\0';
+        WideCharToMultiByte(CP_UTF8, 0, raw, -1, buf, sizeof(buf), nullptr, nullptr);
+        CoTaskMemFree(raw);
+        out = buf;
+    }
+    if (out.empty()) out = "C:\\ProgramData";
+    return out + "\\SimpleSnitch";
+}
+
+class PipeServer {
+public:
+    PipeServer() {
+        // 服务以 SYSTEM 运行时默认 DACL 只允许 SYSTEM/管理员访问；显式放开已登录用户，
+        // 普通权限的界面进程才能连接命名管道（SYSTEM/管理员保持完全控制）。
+        if (ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                L"D:(A;;GA;;;SY)(A;;GA;;;BA)(A;;GRGW;;;AU)", SDDL_REVISION_1, &sd_, nullptr) && sd_) {
+            sa_.nLength = sizeof(sa_);
+            sa_.lpSecurityDescriptor = sd_;
+            sa_.bInheritHandle = FALSE;
+        }
+        evConnect_ = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+        evRead_ = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+        evWrite_ = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+        rxBuf_.resize(kPipeInBuf);
+        RecreatePipe();
+    }
+    ~PipeServer() {
+        if (pipe_ != INVALID_HANDLE_VALUE) CloseHandle(pipe_);
+        if (evConnect_) CloseHandle(evConnect_);
+        if (evRead_) CloseHandle(evRead_);
+        if (evWrite_) CloseHandle(evWrite_);
+        if (sd_) LocalFree(sd_);
+    }
+
+    bool Ok() const { return pipe_ != INVALID_HANDLE_VALUE; }
+
+    void Loop(Runtime* rt, HANDLE stopEvent) {
+        std::uint64_t lastSnap = 0;
+        while (WaitForSingleObject(stopEvent, 0) != WAIT_OBJECT_0) {
+            const std::uint64_t now = NowMs();
+            rt->Tick(now);
+            HANDLE waits[4] = { evConnect_, evRead_, evWrite_, stopEvent };
+            const DWORD w = WaitForMultipleObjects(4, waits, FALSE, 40);
+            if (w == WAIT_OBJECT_0 + 3) break;
+            if (w == WAIT_OBJECT_0) {
+                DWORD n = 0;
+                if (GetOverlappedResult(pipe_, &ovConnect_, &n, FALSE)) OnConnected(rt);
+                else if (GetLastError() != ERROR_IO_PENDING) RecreatePipe();
+            } else if (w == WAIT_OBJECT_0 + 1) {
+                DWORD n = 0;
+                if (GetOverlappedResult(pipe_, &ovRead_, &n, FALSE)) OnRead(n, rt);
+                else if (GetLastError() != ERROR_IO_PENDING) RecreatePipe();
+            } else if (w == WAIT_OBJECT_0 + 2) {
+                DWORD n = 0;
+                if (GetOverlappedResult(pipe_, &ovWrite_, &n, FALSE)) {
+                    writing_ = false;
+                    ResetEvent(evWrite_);  // 必须复位，否则下一轮 Wait 立刻返回造成忙等
+                } else if (GetLastError() != ERROR_IO_PENDING) {
+                    RecreatePipe();
+                }
+            }
+            if (connected_ && !writing_) {
+                if (!pendingRules_.empty()) {
+                    const std::string r = std::move(pendingRules_);
+                    pendingRules_.clear();
+                    SendRaw(kPipeRules, r.data(), r.size());
+                } else if (now - lastSnap >= kSnapIntervalMs) {
+                    lastSnap = now;
+                    SendSnap(rt, now);
+                }
+            }
+        }
+    }
+
+private:
+    void RecreatePipe() {
+        connected_ = false;
+        connecting_ = false;
+        reading_ = false;
+        writing_ = false;
+        if (pipe_ != INVALID_HANDLE_VALUE) {
+            CloseHandle(pipe_);
+            pipe_ = INVALID_HANDLE_VALUE;
+        }
+        pipe_ = CreateNamedPipeW(kPipeName, PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED,
+                                 PIPE_TYPE_MESSAGE | PIPE_READMODE_MESSAGE | PIPE_WAIT,
+                                 PIPE_UNLIMITED_INSTANCES, kPipeOutBuf, kPipeInBuf, 0,
+                                 sd_ ? &sa_ : nullptr);
+        if (pipe_ == INVALID_HANDLE_VALUE) {
+            SSN_LOGE("CreateNamedPipe failed rc=%lu", static_cast<unsigned long>(GetLastError()));
+            return;
+        }
+        ResetEvent(evConnect_);
+        std::memset(&ovConnect_, 0, sizeof(ovConnect_));
+        ovConnect_.hEvent = evConnect_;
+        const BOOL ok = ConnectNamedPipe(pipe_, &ovConnect_);
+        connecting_ = true;
+        if (ok || GetLastError() == ERROR_PIPE_CONNECTED) {
+            connecting_ = false;
+            connected_ = true;
+        }
+    }
+
+    void OnConnected(Runtime* rt) {
+        connecting_ = false;
+        connected_ = true;
+        ResetEvent(evConnect_);  // 事件保持信号会导致每轮 Wait 立刻返回
+        ArmRead(rt);
+    }
+
+    void ArmRead(Runtime* rt) {
+        if (!connected_) return;
+        ResetEvent(evRead_);
+        std::memset(&ovRead_, 0, sizeof(ovRead_));
+        ovRead_.hEvent = evRead_;
+        DWORD n = 0;
+        const BOOL ok = ReadFile(pipe_, rxBuf_.data(), kPipeInBuf, &n, &ovRead_);
+        reading_ = true;
+        if (ok) OnRead(n, rt);
+        else if (GetLastError() != ERROR_IO_PENDING) RecreatePipe();
+    }
+
+    void OnRead(DWORD n, Runtime* rt) {
+        if (!connected_) return;
+        if (n < sizeof(PipeHdr)) {
+            RecreatePipe();
+            return;
+        }
+        PipeHdr h;
+        std::memcpy(&h, rxBuf_.data(), sizeof(h));
+        if (h.kind == kPipeCmd && n >= sizeof(PipeHdr) + h.len) {
+            std::string json(reinterpret_cast<const char*>(rxBuf_.data()) + sizeof(PipeHdr), h.len);
+            HandleCmd(json, rt);
+        }
+        ArmRead(rt);
+    }
+
+    void HandleCmd(const std::string& json, Runtime* rt) {
+        try {
+            const nlohmann::json j = nlohmann::json::parse(json);
+            const std::string cmd = j.value("cmd", std::string());
+            if (cmd == "answer") {
+                rt->Answer(j.value("token", 0ull), static_cast<FilterAction>(j.value("action", 1)),
+                           static_cast<DecisionKind>(j.value("kind", 0)),
+                           j.value("ttl", 0ull), j.value("narrow", false));
+            } else if (cmd == "mode") {
+                rt->SetMode(static_cast<AppMode>(j.value("mode", 1)));
+            } else if (cmd == "pause") {
+                rt->SetPaused(j.value("on", 0) != 0);
+            } else if (cmd == "emergency") {
+                rt->ToggleEmergency(NowMs());
+            } else if (cmd == "reset") {
+                rt->ResetStats();
+            } else if (cmd == "set_rules") {
+                std::string err;
+                if (!rt->ReplaceRulesJson(j.value("json", std::string()), &err))
+                    SSN_LOGW("set_rules failed: %s", err.c_str());
+            } else if (cmd == "get_rules") {
+                pendingRules_ = rt->RulesJson();
+            }
+        } catch (...) {
+            SSN_LOGW("bad pipe command");
+        }
+    }
+
+    bool SendRaw(std::uint32_t kind, const void* data, std::size_t len) {
+        if (!connected_ || writing_) return false;
+        txBuf_.resize(sizeof(PipeHdr) + len);
+        PipeHdr h;
+        h.kind = kind;
+        h.len = static_cast<std::uint32_t>(len);
+        std::memcpy(txBuf_.data(), &h, sizeof(h));
+        if (len) std::memcpy(txBuf_.data() + sizeof(h), data, len);
+        ResetEvent(evWrite_);
+        std::memset(&ovWrite_, 0, sizeof(ovWrite_));
+        ovWrite_.hEvent = evWrite_;
+        DWORD n = 0;
+        const BOOL ok = WriteFile(pipe_, txBuf_.data(), static_cast<DWORD>(txBuf_.size()), &n, &ovWrite_);
+        if (ok) {
+            writing_ = false;
+            return true;
+        }
+        if (GetLastError() == ERROR_IO_PENDING) {
+            writing_ = true;
+            return true;
+        }
+        RecreatePipe();
+        return false;
+    }
+
+    void SendSnap(Runtime* rt, std::uint64_t now) {
+        if (!snap_) snap_.reset(new UiSnapshot());
+        rt->FillSnapshot(snap_.get(), now);
+        snap_->serviceMode = 1;
+        SendRaw(kPipeSnap, snap_.get(), sizeof(UiSnapshot));
+    }
+
+    HANDLE pipe_ = INVALID_HANDLE_VALUE;
+    HANDLE evConnect_ = nullptr;
+    HANDLE evRead_ = nullptr;
+    HANDLE evWrite_ = nullptr;
+    OVERLAPPED ovConnect_{};
+    OVERLAPPED ovRead_{};
+    OVERLAPPED ovWrite_{};
+    bool connected_ = false;
+    bool connecting_ = false;
+    bool reading_ = false;
+    bool writing_ = false;
+    std::vector<unsigned char> rxBuf_;
+    std::vector<unsigned char> txBuf_;
+    PSECURITY_DESCRIPTOR sd_ = nullptr;
+    SECURITY_ATTRIBUTES sa_{};
+    std::unique_ptr<UiSnapshot> snap_;
+    std::string pendingRules_;
+};
+
+void HostMain(HANDLE stopEvent) {
+    const std::string home = g_svcHomeOverride.empty() ? ServiceHome() : g_svcHomeOverride;
+    CreateDirectoryA(home.c_str(), nullptr);
+    Log::Get().SetFile((home + "\\service.log").c_str());
+    SSN_LOGI("service host starting home=%s", home.c_str());
+    Runtime rt;
+    if (!rt.Init(home, false)) {
+        SSN_LOGE("service runtime init failed");
+        return;
+    }
+    SSN_LOGI("service host running home=%s", home.c_str());
+    {
+        PipeServer server;
+        if (!server.Ok()) {
+            SSN_LOGE("pipe server init failed");
+        } else {
+            server.Loop(&rt, stopEvent);
+        }
+    }
+    rt.Shutdown();
+    SSN_LOGI("service host stopped");
+}
+
+SERVICE_STATUS_HANDLE g_ssh = nullptr;
+SERVICE_STATUS g_status{};
+HANDLE g_svcStop = nullptr;
+HANDLE g_consoleStop = nullptr;
+
+DWORD WINAPI SvcCtrl(DWORD ctrl, DWORD, LPVOID, LPVOID) {
+    if (ctrl == SERVICE_CONTROL_STOP || ctrl == SERVICE_CONTROL_SHUTDOWN) {
+        g_status.dwCurrentState = SERVICE_STOP_PENDING;
+        SetServiceStatus(g_ssh, &g_status);
+        if (g_svcStop) SetEvent(g_svcStop);
+    } else if (ctrl == SERVICE_CONTROL_INTERROGATE) {
+        SetServiceStatus(g_ssh, &g_status);
+    }
+    return NO_ERROR;
+}
+
+void WINAPI SvcMain(DWORD, LPWSTR*) {
+    g_ssh = RegisterServiceCtrlHandlerExW(kSvcName, SvcCtrl, nullptr);
+    if (!g_ssh) return;
+    std::memset(&g_status, 0, sizeof(g_status));
+    g_status.dwServiceType = SERVICE_WIN32_OWN_PROCESS;
+    g_status.dwControlsAccepted = SERVICE_ACCEPT_STOP | SERVICE_ACCEPT_SHUTDOWN;
+    g_status.dwCurrentState = SERVICE_START_PENDING;
+    SetServiceStatus(g_ssh, &g_status);
+    g_svcStop = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    g_status.dwCurrentState = SERVICE_RUNNING;
+    SetServiceStatus(g_ssh, &g_status);
+    HostMain(g_svcStop);
+    g_status.dwCurrentState = SERVICE_STOPPED;
+    SetServiceStatus(g_ssh, &g_status);
+}
+
+BOOL WINAPI ConsoleCtrl(DWORD) {
+    if (g_consoleStop) SetEvent(g_consoleStop);
+    return TRUE;
+}
+
+}  // namespace
+
+int RunServiceHost(bool consoleMode, const std::string& homeOverride) {
+    g_svcHomeOverride = homeOverride;
+    if (consoleMode) {
+        HANDLE stop = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+        g_consoleStop = stop;
+        SetConsoleCtrlHandler(ConsoleCtrl, TRUE);
+        HostMain(stop);
+        return 0;
+    }
+    SERVICE_TABLE_ENTRYW table[] = {
+        { const_cast<LPWSTR>(kSvcName), SvcMain },
+        { nullptr, nullptr },
+    };
+    if (!StartServiceCtrlDispatcherW(table)) {
+        SSN_LOGE("StartServiceCtrlDispatcher failed rc=%lu", static_cast<unsigned long>(GetLastError()));
+        return 1;
+    }
+    return 0;
+}
+
+bool ServiceInstalled() {
+    SC_HANDLE scm = OpenSCManagerW(nullptr, nullptr, SC_MANAGER_CONNECT);
+    if (!scm) return false;
+    SC_HANDLE svc = OpenServiceW(scm, kSvcName, SERVICE_QUERY_STATUS);
+    const bool ok = (svc != nullptr);
+    if (svc) CloseServiceHandle(svc);
+    CloseServiceHandle(scm);
+    return ok;
+}
+
+bool InstallService(std::string* err) {
+    wchar_t exe[MAX_PATH] = { 0 };
+    if (GetModuleFileNameW(nullptr, exe, MAX_PATH) == 0) {
+        if (err) *err = "GetModuleFileName 失败";
+        return false;
+    }
+    const std::wstring cmd = L"\"" + std::wstring(exe) + L"\" --svc";
+    SC_HANDLE scm = OpenSCManagerW(nullptr, nullptr, SC_MANAGER_CREATE_SERVICE);
+    if (!scm) {
+        if (err) *err = "需要管理员权限（OpenSCManager 被拒绝）";
+        return false;
+    }
+    SC_HANDLE svc = CreateServiceW(scm, kSvcName, L"SimpleSnitch 网络流量防护", SERVICE_ALL_ACCESS,
+                                   SERVICE_WIN32_OWN_PROCESS, SERVICE_AUTO_START, SERVICE_ERROR_NORMAL,
+                                   cmd.c_str(), nullptr, nullptr, nullptr, nullptr, nullptr);
+    if (!svc) {
+        const DWORD e = GetLastError();
+        if (e == ERROR_SERVICE_EXISTS) svc = OpenServiceW(scm, kSvcName, SERVICE_ALL_ACCESS);
+        if (!svc) {
+            if (err) *err = "CreateService 失败 rc=" + std::to_string(e);
+            CloseServiceHandle(scm);
+            return false;
+        }
+        ChangeServiceConfigW(svc, SERVICE_NO_CHANGE, SERVICE_AUTO_START, SERVICE_NO_CHANGE,
+                             cmd.c_str(), nullptr, nullptr, nullptr, nullptr, nullptr,
+                             L"SimpleSnitch 网络流量防护");
+    }
+    const BOOL started = StartServiceW(svc, 0, nullptr);
+    const DWORD se = GetLastError();
+    CloseServiceHandle(svc);
+    CloseServiceHandle(scm);
+    if (!started && se != ERROR_SERVICE_ALREADY_RUNNING) {
+        if (err) *err = "StartService 失败 rc=" + std::to_string(se);
+        return false;
+    }
+    return true;
+}
+
+bool StartInstalledService(std::string* err) {
+    SC_HANDLE scm = OpenSCManagerW(nullptr, nullptr, SC_MANAGER_CONNECT);
+    if (!scm) {
+        if (err) *err = "OpenSCManager 失败";
+        return false;
+    }
+    SC_HANDLE svc = OpenServiceW(scm, kSvcName, SERVICE_START);
+    if (!svc) {
+        if (err) *err = "服务未安装";
+        CloseServiceHandle(scm);
+        return false;
+    }
+    const BOOL ok = StartServiceW(svc, 0, nullptr);
+    const DWORD e = GetLastError();
+    CloseServiceHandle(svc);
+    CloseServiceHandle(scm);
+    if (!ok && e != ERROR_SERVICE_ALREADY_RUNNING) {
+        if (err) *err = "StartService 失败 rc=" + std::to_string(e);
+        return false;
+    }
+    return true;
+}
+
+bool UninstallService(std::string* err) {
+    SC_HANDLE scm = OpenSCManagerW(nullptr, nullptr, SC_MANAGER_CONNECT);
+    if (!scm) {
+        if (err) *err = "需要管理员权限";
+        return false;
+    }
+    SC_HANDLE svc = OpenServiceW(scm, kSvcName, SERVICE_STOP | DELETE);
+    if (!svc) {
+        if (err) *err = "服务未安装";
+        CloseServiceHandle(scm);
+        return false;
+    }
+    SERVICE_STATUS st{};
+    ControlService(svc, SERVICE_CONTROL_STOP, &st);
+    const BOOL ok = DeleteService(svc);
+    const DWORD e = GetLastError();
+    CloseServiceHandle(svc);
+    CloseServiceHandle(scm);
+    if (!ok) {
+        if (err) *err = "DeleteService 失败 rc=" + std::to_string(e);
+        return false;
+    }
+    return true;
+}
+
+// ---------------- 客户端（界面进程） ----------------
+
+ServiceClient::ServiceClient() = default;
+ServiceClient::~ServiceClient() { Close(); }
+
+bool ServiceClient::Connected() const {
+    return pipe_ != nullptr && pipe_ != INVALID_HANDLE_VALUE;
+}
+
+void ServiceClient::Close() {
+    if (Connected()) CloseHandle(static_cast<HANDLE>(pipe_));
+    pipe_ = nullptr;
+}
+
+bool ServiceClient::Connect(int waitMs) {
+    Close();
+    const std::uint64_t deadline = NowMs() + static_cast<std::uint64_t>(waitMs < 0 ? 0 : waitMs);
+    for (;;) {
+        HANDLE h = CreateFileW(kPipeName, GENERIC_READ | GENERIC_WRITE, 0, nullptr, OPEN_EXISTING, 0,
+                               nullptr);
+        if (h != INVALID_HANDLE_VALUE) {
+            DWORD mode = PIPE_READMODE_MESSAGE;
+            if (!SetNamedPipeHandleState(h, &mode, nullptr, nullptr)) {
+                CloseHandle(h);
+                return false;
+            }
+            pipe_ = h;
+            buf_.resize(kPipeOutBuf + 16);
+            return true;
+        }
+        const DWORD e = GetLastError();
+        if (e == ERROR_PIPE_BUSY) {
+            WaitNamedPipeW(kPipeName, 50);
+        } else if (e != ERROR_FILE_NOT_FOUND) {
+            return false;
+        }
+        if (NowMs() >= deadline) return false;
+        Sleep(15);
+    }
+}
+
+int ServiceClient::Poll(UiSnapshot* snap, std::string* rules) {
+    if (!Connected()) return -1;
+    DWORD avail = 0;
+    if (!PeekNamedPipe(static_cast<HANDLE>(pipe_), nullptr, 0, nullptr, &avail, nullptr)) {
+        Close();
+        return -1;
+    }
+    if (avail == 0) return 0;
+    if (buf_.empty()) buf_.resize(kPipeOutBuf + 16);
+    DWORD n = 0;
+    if (!ReadFile(static_cast<HANDLE>(pipe_), buf_.data(), static_cast<DWORD>(buf_.size()), &n, nullptr)) {
+        Close();
+        return -1;
+    }
+    if (n < sizeof(PipeHdr)) return 0;
+    PipeHdr h;
+    std::memcpy(&h, buf_.data(), sizeof(h));
+    if (h.kind == kPipeSnap && h.len == sizeof(UiSnapshot) && n >= sizeof(PipeHdr) + h.len) {
+        if (snap) std::memcpy(snap, buf_.data() + sizeof(PipeHdr), sizeof(UiSnapshot));
+        return kPipeSnap;
+    }
+    if (h.kind == kPipeRules && n >= sizeof(PipeHdr) + h.len) {
+        if (rules) rules->assign(reinterpret_cast<const char*>(buf_.data()) + sizeof(PipeHdr), h.len);
+        return kPipeRules;
+    }
+    return 0;
+}
+
+bool ServiceClient::Send(const std::string& json) {
+    if (!Connected()) return false;
+    std::vector<unsigned char> msg(sizeof(PipeHdr) + json.size());
+    PipeHdr h;
+    h.kind = kPipeCmd;
+    h.len = static_cast<std::uint32_t>(json.size());
+    std::memcpy(msg.data(), &h, sizeof(h));
+    if (!json.empty()) std::memcpy(msg.data() + sizeof(h), json.data(), json.size());
+    DWORD n = 0;
+    if (!WriteFile(static_cast<HANDLE>(pipe_), msg.data(), static_cast<DWORD>(msg.size()), &n, nullptr)) {
+        Close();
+        return false;
+    }
+    return true;
+}
+
+}  // namespace ssn

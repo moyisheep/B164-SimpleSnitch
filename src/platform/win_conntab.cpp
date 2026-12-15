@@ -1,0 +1,144 @@
+// 系统连接表轮询（iphlpapi）。标准用户可读，不需要管理员，也不加载任何驱动。
+// 取到的地址/端口是网络字节序，这里统一转成 core 约定的主机序（Ipv4 高字节在前）。
+#include "conntab.h"
+
+#ifndef _WIN32_WINNT
+#define _WIN32_WINNT 0x0A00
+#endif
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <winsock2.h>
+#include <windows.h>
+#include <iphlpapi.h>
+
+#include <cstdio>
+#include <unordered_map>
+#include <vector>
+
+#include "ring.h"
+
+#pragma comment(lib, "iphlpapi.lib")
+
+namespace ssn {
+namespace {
+
+constexpr std::size_t kMaxRows = 8192;      // 行数上限，超出只保留前 N 行
+constexpr std::size_t kNameCap = 2048;      // pid -> 进程名缓存上限
+constexpr std::uint64_t kNameTtlMs = 60000; // 进程可能退出后被复用 pid，1 分钟重取
+
+inline std::uint32_t Ntohl(std::uint32_t v) {
+    return (v << 24) | ((v & 0xFF00u) << 8) | ((v >> 8) & 0xFF00u) | (v >> 24);
+}
+inline std::uint16_t Ntohs(std::uint32_t v) {
+    return static_cast<std::uint16_t>(((v >> 8) | (v << 8)) & 0xFFFFu);
+}
+
+struct NameEnt {
+    std::string name;
+    std::uint64_t expireMs = 0;
+};
+
+// 只在 UI 线程（App::Tick）调用，无需加锁。
+std::unordered_map<std::uint32_t, NameEnt>& NameCache() {
+    static std::unordered_map<std::uint32_t, NameEnt> cache;
+    return cache;
+}
+
+std::string BaseName(const wchar_t* path) {
+    if (path == nullptr) return std::string();
+    std::size_t end = 0;
+    while (path[end] != L'\0') ++end;
+    std::size_t start = end;
+    while (start > 0 && path[start - 1] != L'\\' && path[start - 1] != L'/') --start;
+    if (start >= end) return std::string();
+    const int n = WideCharToMultiByte(CP_UTF8, 0, path + start, static_cast<int>(end - start),
+                                      nullptr, 0, nullptr, nullptr);
+    if (n <= 0) return std::string();
+    std::string s(static_cast<std::size_t>(n), '\0');
+    WideCharToMultiByte(CP_UTF8, 0, path + start, static_cast<int>(end - start), &s[0], n, nullptr,
+                        nullptr);
+    return s;
+}
+
+// QueryFullProcessImageNameW 对同会话的普通进程可用；系统/提权进程可能被拒，留空。
+std::string QueryName(std::uint32_t pid) {
+    if (pid == 0) return std::string();
+    std::unordered_map<std::uint32_t, NameEnt>& cache = NameCache();
+    const std::uint64_t now = NowMs();
+    std::unordered_map<std::uint32_t, NameEnt>::const_iterator it = cache.find(pid);
+    if (it != cache.end() && it->second.expireMs > now) return it->second.name;
+    if (cache.size() >= kNameCap) {
+        for (std::unordered_map<std::uint32_t, NameEnt>::iterator k = cache.begin();
+             k != cache.end();) {
+            k = (k->second.expireMs <= now) ? cache.erase(k) : std::next(k);
+        }
+        if (cache.size() >= kNameCap) cache.clear();  // 有界兜底
+    }
+    std::string name;
+    HANDLE h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+    if (h != nullptr) {
+        wchar_t buf[1024];
+        DWORD n = static_cast<DWORD>(sizeof(buf) / sizeof(buf[0]));
+        if (QueryFullProcessImageNameW(h, 0, buf, &n)) name = BaseName(buf);
+        CloseHandle(h);
+    }
+    NameEnt& e = cache[pid];
+    e.name = name;
+    // 取不到的也缓存，但短一些：进程可能刚启动、句柄权限随后就绪。
+    e.expireMs = now + (name.empty() ? 5000ull : kNameTtlMs);
+    return name;
+}
+
+}  // namespace
+
+const char* TcpStateName(std::uint8_t s) {
+    switch (s) {
+    case MIB_TCP_STATE_ESTAB: return "已建立";
+    case MIB_TCP_STATE_SYN_SENT: return "连接中";
+    case MIB_TCP_STATE_SYN_RCVD: return "半开";
+    case MIB_TCP_STATE_FIN_WAIT1: return "关闭中";
+    case MIB_TCP_STATE_FIN_WAIT2: return "关闭中";
+    case MIB_TCP_STATE_CLOSE_WAIT: return "待关闭";
+    case MIB_TCP_STATE_CLOSING: return "关闭中";
+    case MIB_TCP_STATE_LAST_ACK: return "关闭中";
+    case MIB_TCP_STATE_TIME_WAIT: return "已结束";
+    case MIB_TCP_STATE_DELETE_TCB: return "已结束";
+    default: return "?";
+    }
+}
+
+bool PollConnTable(std::vector<ConnRow>* out) {
+    if (out == nullptr) return false;
+    ULONG len = 0;
+    DWORD r = GetExtendedTcpTable(nullptr, &len, FALSE, AF_INET, TCP_TABLE_OWNER_PID_ALL, 0);
+    if (r != ERROR_INSUFFICIENT_BUFFER && r != NO_ERROR) return false;
+    if (len == 0 || len > (16u << 20)) return false;
+    std::vector<unsigned char> buf(len);
+    r = GetExtendedTcpTable(buf.data(), &len, FALSE, AF_INET, TCP_TABLE_OWNER_PID_ALL, 0);
+    if (r != NO_ERROR) return false;
+    const MIB_TCPTABLE_OWNER_PID* t = reinterpret_cast<const MIB_TCPTABLE_OWNER_PID*>(buf.data());
+    if (t->dwNumEntries > 65536u) return false;
+
+    std::vector<ConnRow> rows;
+    rows.reserve(t->dwNumEntries < kMaxRows ? t->dwNumEntries : kMaxRows);
+    for (ULONG i = 0; i < t->dwNumEntries; ++i) {
+        const MIB_TCPROW_OWNER_PID& e = t->table[i];
+        if (e.dwState == MIB_TCP_STATE_LISTEN) continue;  // 监听套接字不是"连接"
+        if (rows.size() >= kMaxRows) break;
+        ConnRow c;
+        c.pid = e.dwOwningPid;
+        c.laddr = Ntohl(e.dwLocalAddr);
+        c.lport = Ntohs(e.dwLocalPort);
+        c.raddr = Ntohl(e.dwRemoteAddr);
+        c.rport = Ntohs(e.dwRemotePort);
+        c.state = static_cast<std::uint8_t>(e.dwState);
+        rows.push_back(c);
+    }
+    // 进程名解析放在整表读完后做：缓存未命中时要开句柄，不能在持有表缓冲时逐行查。
+    for (std::size_t i = 0; i < rows.size(); ++i) rows[i].name = QueryName(rows[i].pid);
+    out->swap(rows);
+    return true;
+}
+
+}  // namespace ssn

@@ -3,84 +3,213 @@
 #include <cstdint>
 #include <memory>
 #include <string>
+#include <vector>
 
 #include "config.h"
-#include "dns_snoop.h"
-#include "engine.h"
-#include "monitor.h"
-#include "prompt.h"
-#include "ring.h"
+#include "gfx.h"
 #include "rules.h"
-#include "stats.h"
+#include "runtime.h"
+#include "service.h"
+#include "snapshot.h"
 #include "tray.h"
-#include "types.h"
 
 namespace ssn {
 
-// 顶层装配：拥有 core 对象、后端、DNS 嗅探表与托盘，负责启动顺序、
-// 每帧驱动顺序、降级与退出保存。
-// app.cpp 是唯一允许 include platform 头的 UI 编译单元（分层约定的装配例外）。
-// b10 起后端经 win_wfp.h 的 CreateBackend() 工厂选择（默认 WFP，可选 WinDivert），
-// token 桥接按 Name() 分发：WFP 绑 flow.pathHash，WinDivert 绑 HeldKeyFromFlow 五元组。
+// 纯 SDL3 界面装配层：数据来自后台服务（管道快照）或本机 Runtime，渲染全走 Painter 自绘。
 class App {
 public:
-    bool Init(const std::string& cliHome);  // 失败返回 false，errOut 由日志承载
-    void Tick();                            // 每帧一次引擎驱动 + 性能采样
-    void Draw();                            // 每帧一次 UI 绘制 + 托盘动作消费
-    void Shutdown();                        // 拆托盘/DNS + 停后端 + 保存规则/配置
-    bool ShouldQuit() const { return quit_; }
+    App();
+    ~App();
 
-    void SetStartMinimized(bool on) { startMinimized_ = on; }
-    bool StartMinimized() const { return startMinimized_; }
-    // 窗口关闭请求：有托盘→隐藏，无托盘→退出。main.cpp 转交。
+    bool Init(const std::string& cliHome, bool demo, bool minimized);
+    void Shutdown();
+    void SetStartPage(int page) { page_ = page; }
+    void SetDemoPrompt(bool on) { demoPrompt_ = on; }
+
+    void Tick();
+    // 每帧绘制 + 交互（输入通过 OnMouse*/OnKey/OnText 注入，帧末自动清边沿标志）。
+    void Render(Painter* p, float w, float h);
+
+    void OnMouseMove(float x, float y);
+    void OnMouseDown(float x, float y);
+    void OnMouseUp(float x, float y);
+    void OnWheel(float dy);
+    void OnText(const char* utf8);
+    void OnKey(int sdlKey, bool ctrl, bool shift);
+
+    bool ShouldQuit() const { return quit_; }
+    bool HasPendingPrompt() const { return !model_.prompts.empty(); }
+    bool TakeAttention() { const bool r = attention_; attention_ = false; return r; }
     void OnWindowClose();
+    void PollTray();
     bool TakeHideRequest() { const bool r = hideReq_; hideReq_ = false; return r; }
     bool TakeRestoreRequest() { const bool r = restoreReq_; restoreReq_ = false; return r; }
-    bool Silent() const { return silent_; }
-
-    // 快捷键入口（main.cpp 在 !io.WantCaptureKeyboard 时调用）。
     void TogglePause();
     void ToggleSilent();
-    void EmergencyAllow();  // 30 秒全放行，再按一次提前解除
+    void Emergency();
+    bool Silent() const { return silent_; }
+    bool HandCursor() const { return hand_; }
+
+    // 托盘菜单调用
+    void RequestRestore() { restoreReq_ = true; }
 
 private:
-    bool StartBackend();
-    void PushDenyRules();
-    void ApplyConfig();
-    void BindTokenToFlow(std::uint64_t token, const Flow& flow);
-    void MaybeSave();
-    void HandleTray();
-    void SetSilent(bool on);
-    void UpdatePerf(std::uint64_t now);
+    struct AppRow {
+        std::string name, path;
+        std::uint32_t pid = 0, live = 0;
+        std::uint64_t tx = 0, rx = 0, txRate = 0, rxRate = 0, denied = 0, lastTick = 0;
+    };
+    struct IpRow {
+        std::string ip, host;
+        std::uint32_t apps = 0;
+        std::uint64_t tx = 0, rx = 0, txRate = 0, rxRate = 0, denied = 0, lastTick = 0;
+    };
+    struct ConnItem {
+        std::string name, raddr;
+        std::uint32_t pid = 0;
+        std::uint16_t rport = 0, lport = 0;
+        std::uint8_t state = 0;
+    };
+    struct PromptItem {
+        std::uint64_t token = 0;
+        std::string app, path, host, ip;
+        std::uint32_t pid = 0;
+        std::uint16_t rport = 0, proto = 0;
+        std::uint64_t deadline = 0;
+    };
+    struct Model {
+        int backendState = 0;
+        std::string backendName, backendError;
+        int mode = 0;
+        bool paused = false, elevated = false, serviceMode = false, demo = false;
+        int emergencyLeftSec = 0;
+        std::string trafficName, trafficError;
+        std::uint64_t allowed = 0, denied = 0, pending = 0, activeConns = 0, flowsSeen = 0;
+        std::uint64_t rxRate = 0, txRate = 0, totalRx = 0, totalTx = 0;
+        std::vector<float> histRx, histTx;
+        std::vector<AppRow> apps;
+        std::vector<IpRow> ips;
+        std::vector<ConnItem> conns;
+        std::vector<PromptItem> prompts;
+    };
 
-    Config cfg_;
-    Paths paths_;
-    RuleSet set_;
-    RuleTable table_;
-    Stats stats_;
-    Engine engine_;
-    Ring<FlowEvent> flows_{ 4096 };
-    Ring<PromptReq> prompts_{ 1024 };
-    std::unique_ptr<IFirewallBackend> backend_;
-    DnsSnoop dns_;
-    TrayIcon tray_;
-    PromptPanel prompt_;
-    MonitorPanel monitor_;
-    PerfSnap perf_;
-    std::uint64_t lastSaveMs_ = 0;
-    std::uint64_t lastDenyMs_ = 0;
-    std::uint64_t lastDenyWritten_ = 0;
-    std::uint64_t perfTickMs_ = 0;
-    std::uint64_t emergencyUntil_ = 0;
-    AppMode preEmergencyMode_ = AppMode::Alert;
-    bool backendStarted_ = false;
-    bool quit_ = false;
+    // ---- 数据 ----
+    void FromSnapshot(const UiSnapshot& s);
+    void SortModel();
+    void ApplyRulesText(const std::string& json);
+    void PushRules();
+    void DoSetMode(int mode);
+    void DoPause(bool on);
+    void DoEmergency();
+    void DoReset();
+    void DoAnswer(std::uint64_t token, int action, int kind, std::uint64_t ttl, bool narrow);
+    void SendCmd(const std::string& json);
+    void SetSilent(bool on);
+    void HandleTray();
+    void Toast(const std::string& msg);
+    void LaunchElevated(const wchar_t* args);
+    std::string* FocusedText();
+
+    // ---- 绘制 ----
+    void RenderSidebar(Painter& p, float w, float h);
+    void RenderHeader(Painter& p, float x, float w, float h);
+    void RenderModePopup(Painter& p, float x, float y, float w);
+    void RenderOverview(Painter& p, float x, float y, float w, float h);
+    void RenderApps(Painter& p, float x, float y, float w, float h);
+    void RenderTargets(Painter& p, float x, float y, float w, float h);
+    void RenderConnections(Painter& p, float x, float y, float w, float h);
+    void RenderRules(Painter& p, float x, float y, float w, float h);
+    void RenderSettings(Painter& p, float x, float y, float w, float h);
+    void RenderPromptModal(Painter& p, float w, float h);
+    void RenderToast(Painter& p, float w, float h);
+    void DrawIcon(Painter& p, int which, float cx, float cy, Color c);
+
+    // ---- 小部件 ----
+    bool Hover(float x, float y, float w, float h) const;
+    bool Clickable(int id, float x, float y, float w, float h);
+    bool Button(Painter& p, int id, float x, float y, float w, float h, const std::string& label,
+                Color bg, Color fg, bool ghost = false);
+    void Card(Painter& p, float x, float y, float w, float h);
+    void Chip(Painter& p, float x, float y, const std::string& label, Color fg, Color bg);
+    void Toggle(Painter& p, int id, float x, float y, bool on, bool* changed);
+    void TextField(Painter& p, int id, float x, float y, float w, float h, std::string* text,
+                   const std::string& hint);
+    void StatCard(Painter& p, float x, float y, float w, float h, const std::string& label,
+                  const std::string& value, const std::string& sub, Color dot);
+    void Scrollbar(Painter& p, float x, float y, float h, float content, float view, float scroll);
+
+    // 格式化
+    static std::string FmtBytes(std::uint64_t v);
+    static std::string FmtRate(std::uint64_t v);
+    static std::string FmtNum(std::uint64_t v);
+    static std::string FmtAgo(std::uint64_t tick, std::uint64_t now);
+    static std::string Lower(std::string s);
+    static bool Contains(const std::string& hay, const std::string& needle);
+    static const char* ModeName(int m);
+    static const char* BackendHint(int state);
+
+    // ---- 状态 ----
+    bool remote_ = false;
+    bool localInit_ = false;
+    bool demo_ = false;
+    bool rulesSynced_ = false;
     bool trayOk_ = false;
     bool silent_ = false;
-    bool startMinimized_ = false;
+    bool quit_ = false;
     bool hideReq_ = false;
     bool restoreReq_ = false;
-    AppMode preSilentMode_ = AppMode::Alert;
+    bool attention_ = false;
+    bool hadPrompts_ = false;
+    bool hand_ = false;
+    bool modeOpen_ = false;
+    bool serviceBusy_ = false;
+    bool demoPrompt_ = false;
+
+    ServiceClient client_;
+    std::unique_ptr<Runtime> runtime_;
+    std::unique_ptr<UiSnapshot> snap_;
+    std::string rulesTmp_;
+    Model model_;
+    RuleSet uiRules_;
+    Paths uiPaths_;
+    TrayIcon tray_;
+    std::string cliHome_;
+
+    UiInput in_{};
+    Painter* p_ = nullptr;
+    float w_ = 1180.0f, h_ = 780.0f;
+    int page_ = 0;
+    int pressId_ = 0;
+    int focusId_ = 0;
+    int hoverId_ = 0;
+    float contentY_ = 86.0f;
+    bool bannerShown_ = false;
+    std::string bannerText_;
+    bool bannerGood_ = false;
+
+    std::string searchApps_, searchIps_, searchConns_;
+    float appsScroll_ = 0.0f, ipsScroll_ = 0.0f, connsScroll_ = 0.0f, rulesScroll_ = 0.0f,
+          setScroll_ = 0.0f;
+    int appsSortCol_ = 3;
+    bool appsSortDesc_ = true;
+    int ipsSortCol_ = 2;
+    bool ipsSortDesc_ = true;
+
+    std::string ioPath_;
+    std::string setMsg_;
+    std::string toast_;
+    std::uint64_t toastUntil_ = 0;
+    bool autoOn_ = false;
+    std::uint64_t autoTick_ = 0;
+    std::vector<std::string> profiles_;
+    std::uint64_t profilesTick_ = 0;
+    std::uint64_t lastModelTick_ = 0;
+    std::uint64_t lastConnectTry_ = 0;
+    std::uint64_t now_ = 0;
+    std::uint64_t pageEnterTick_ = 0;
+    int preSilentMode_ = 1;
+    int promptRange_ = 0;
+    float modeBtnX_ = 0.0f, modeBtnY_ = 0.0f, modeBtnW_ = 0.0f, modeBtnH_ = 0.0f;
 };
 
 }  // namespace ssn

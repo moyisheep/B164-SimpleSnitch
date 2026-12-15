@@ -1,6 +1,7 @@
 #include "stats.h"
 
 #include <algorithm>
+#include <cstdio>
 
 #include "log.h"
 
@@ -12,6 +13,21 @@ bool ByHostTraffic(const HostStat& a, const HostStat& b) { return a.flows > b.fl
 
 }  // namespace
 
+// 人读字节串，写进调用方缓冲区：B / KB / MB / GB / TB（保留一位小数，<10 时）。
+void FormatBytes(std::uint64_t bytes, char* out, std::size_t cap) {
+    if (out == nullptr || cap == 0) return;
+    static const char* const kUnit[5] = { "B", "KB", "MB", "GB", "TB" };
+    double v = static_cast<double>(bytes);
+    int u = 0;
+    while (v >= 1024.0 && u < 4) {
+        v /= 1024.0;
+        ++u;
+    }
+    if (u == 0) std::snprintf(out, cap, "%llu B", static_cast<unsigned long long>(bytes));
+    else if (v < 10.0) std::snprintf(out, cap, "%.1f %s", v, kUnit[u]);
+    else std::snprintf(out, cap, "%.0f %s", v, kUnit[u]);
+}
+
 void Stats::Record(const FlowEvent& ev, const FlowVerdict& v) {
     if (v.privacyRuleId != SSN_INVALID_ID) {
         ++privacyHidden_;
@@ -20,23 +36,23 @@ void Stats::Record(const FlowEvent& ev, const FlowVerdict& v) {
     }
     AppStat* a = FindApp(ev.flow.pid, ev.path);
     if (a) {
-        ++a->flows;
+        a->flows += ev.count;
         a->txBytes += ev.flow.txBytes;
         a->rxBytes += ev.flow.rxBytes;
         a->lastTick = ev.flow.startTick;
-        if (v.filter == FilterAction::Deny) ++a->denied;
+        if (v.filter == FilterAction::Deny) a->denied += ev.count;
     } else {
-        ++dropped_;
+        dropped_ += ev.count;
     }
     HostStat* h = FindHost(ev.flow.host, ev.flow.raddr);
     if (h) {
-        ++h->flows;
+        h->flows += ev.count;
         h->txBytes += ev.flow.txBytes + ev.flow.rxBytes;
         h->lastTick = ev.flow.startTick;
-        if (v.filter == FilterAction::Deny) ++h->denied;
+        if (v.filter == FilterAction::Deny) h->denied += ev.count;
     }
-    if (v.filter == FilterAction::Deny) ++deniedFlows_;
-    else ++allowedFlows_;
+    if (v.filter == FilterAction::Deny) deniedFlows_ += ev.count;
+    else allowedFlows_ += ev.count;
     PushLog(ev, v, false);
 }
 

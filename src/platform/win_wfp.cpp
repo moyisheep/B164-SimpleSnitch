@@ -244,14 +244,19 @@ BackendState WfpBackend::Start(const RuleTable* table, Ring<FlowEvent>* flows,
     HANDLE sh = nullptr;
     rc = SafeEventSub(reinterpret_cast<void*>(evSub), eng, &sub, this, &sh);
     if (rc != ERROR_SUCCESS || sh == nullptr) {
+        // 非管理员：EngineOpen 可能成功，但加子层/订阅事件会被拒（rc=5）。
+        // 归为"无权限"而不是笼统的"加载失败"，界面才能给出正确指引。
+        const BackendState s = (rc == ERROR_ACCESS_DENIED) ? BackendState::NoPermission
+                                                           : BackendState::LoadFailed;
         char buf[128];
-        std::snprintf(buf, sizeof(buf), "FwpmNetEventSubscribe0 rc=%lu",
-                      static_cast<unsigned long>(rc));
+        std::snprintf(buf, sizeof(buf), "FwpmNetEventSubscribe0 rc=%lu%s",
+                      static_cast<unsigned long>(rc),
+                      (s == BackendState::NoPermission) ? "（需要管理员权限）" : "");
         reinterpret_cast<FnEngineClose>(Fn(kFnEngineClose))(eng);
         engine_ = nullptr;
-        Fail(buf, BackendState::LoadFailed);
+        Fail(buf, s);
         SSN_LOGE("wfp subscribe failed: %s", buf);
-        return BackendState::LoadFailed;
+        return s;
     }
     sub0_ = sh;
     table_ = table;
@@ -315,6 +320,8 @@ void WfpBackend::Info(BackendInfo* out) const {
     out->dropped = dropApps_.load(std::memory_order_relaxed);
     std::lock_guard<std::mutex> lk(mu_);
     out->error = err_;
+    // UI 每 500ms 取一次快照，顺带把聚合窗口里剩余的拦截次数补进统计。
+    FlushDenyAggLocked(NowMs());
 }
 
 std::unique_ptr<IFirewallBackend> CreateBackend() {

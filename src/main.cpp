@@ -1,28 +1,34 @@
-// SimpleSnitch 入口：SDL3 + Dear ImGui(OpenGL3) 装配，主循环只跑 UI 线程。
-// 用法: simple-snitch [--home <数据目录>] [--minimized]
-// 缺省数据目录 %APPDATA%\simple-snitch；--minimized 启动即进托盘（自启项会带上）。
-// 需要管理员权限才能拦截；无权限时 App::Init 内部降级为观察模式，UI 顶部红条提示。
-// 全局快捷键：F8 暂停引擎、F9 静默、F10 紧急放行 30s（ImGui 输入框聚焦时不响应）。
+// SimpleSnitch 入口：纯 SDL3（SDL_Renderer + SDL3_ttf 自绘界面），不再使用 ImGui。
+// 用法：
+//   SimpleSnitch.exe [--home <数据目录>] [--minimized] [--demo] [--log <文件>]
+//   SimpleSnitch.exe --service            控制台调试跑后台服务（需管理员）
+//   SimpleSnitch.exe --svc                Windows 服务入口（SCM 调用）
+//   SimpleSnitch.exe --install-service    安装并启动后台服务（需管理员）
+//   SimpleSnitch.exe --uninstall-service  停止并卸载后台服务（需管理员）
+// 日常使用：安装后台服务一次（SYSTEM 运行 WFP+ETW），界面以普通权限连接命名管道。
+#include <SDL3/SDL.h>
+
 #ifdef _WIN32
 #include <windows.h>
 #include <shlobj.h>
-#include <GL/gl.h>
+#include <dwmapi.h>
+#include <shellapi.h>
 #endif
-#include <cstdio>
-#include <string>
 
-#include "imgui.h"
-#include "imgui_impl_sdl3.h"
-#include "imgui_impl_opengl3.h"
-#include <SDL3/SDL.h>
+#include <cstdio>
+#include <cstdlib>
+#include <string>
 
 #include "app.h"
 #include "config.h"
+#include "gfx.h"
 #include "log.h"
+#include "service.h"
+#include "style.h"
+#include "win_autostart.h"
 
 namespace {
 
-// 取 %APPDATA%，失败返回空串（core 的 DefaultPaths 会退回 cwd）。
 std::string AppDataDir() {
 #ifdef _WIN32
     wchar_t* raw = nullptr;
@@ -39,22 +45,37 @@ std::string AppDataDir() {
     return std::string();
 }
 
-// 中文字体：微软雅黑（ttc 用 0 号字面），失败则回退 ImGui 内置字体会显示乱码但不崩。
-void LoadChineseFont() {
-    ImGuiIO& io = ImGui::GetIO();
-    ImFontConfig cfg;
-    cfg.SizePixels = 15.0f;
-    const char* const candidates[] = {
-        "C:\\Windows\\Fonts\\msyh.ttc",
-        "C:\\Windows\\Fonts\\msyh.ttf",
-        "C:\\Windows\\Fonts\\simhei.ttf",
-    };
-    for (int i = 0; i < 3; ++i) {
-        ImFont* f = io.Fonts->AddFontFromFileTTF(
-            candidates[i], 15.0f, &cfg, io.Fonts->GetGlyphRangesChineseFull());
-        if (f) { io.FontDefault = f; return; }
-    }
-    SSN_LOGW("no chinese font found, fallback to default");
+std::wstring Wide(const std::string& s) {
+    if (s.empty()) return std::wstring();
+    const int n = MultiByteToWideChar(CP_UTF8, 0, s.c_str(), static_cast<int>(s.size()), nullptr, 0);
+    std::wstring w(static_cast<std::size_t>(n > 0 ? n : 0), L'\0');
+    if (n > 0) MultiByteToWideChar(CP_UTF8, 0, s.c_str(), static_cast<int>(s.size()), w.data(), n);
+    return w;
+}
+
+void ShowBox(const std::string& text, bool err) {
+#ifdef _WIN32
+    MessageBoxW(nullptr, Wide(text).c_str(), L"SimpleSnitch",
+                MB_OK | (err ? MB_ICONERROR : MB_ICONINFORMATION));
+#else
+    std::fprintf(stderr, "%s\n", text.c_str());
+#endif
+}
+
+void DarkTitleBar(SDL_Window* win) {
+#ifdef _WIN32
+    HWND hwnd = static_cast<HWND>(
+        SDL_GetPointerProperty(SDL_GetWindowProperties(win), SDL_PROP_WINDOW_WIN32_HWND_POINTER, nullptr));
+    if (hwnd == nullptr) return;
+    BOOL dark = TRUE;
+    DwmSetWindowAttribute(hwnd, 20 /* DWMWA_USE_IMMERSIVE_DARK_MODE */, &dark, sizeof(dark));
+    const COLORREF caption = 0x001C120D;  // #0D121C（COLORREF = 0x00BBGGRR）
+    const COLORREF border = 0x003C2A1F;   // #1F2A3C
+    DwmSetWindowAttribute(hwnd, 35 /* DWMWA_CAPTION_COLOR */, &caption, sizeof(caption));
+    DwmSetWindowAttribute(hwnd, 34 /* DWMWA_BORDER_COLOR */, &border, sizeof(border));
+#else
+    (void)win;
+#endif
 }
 
 }  // namespace
@@ -63,104 +84,245 @@ int main(int argc, char** argv) {
     std::string home;
     std::string logPath;
     bool minimized = false;
+    bool demo = false;
+    bool svcConsole = false;
+    bool demoPrompt = false;
+    int startPage = 0;
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
         if (a == "--home" && i + 1 < argc) home = argv[++i];
         else if (a == "--log" && i + 1 < argc) logPath = argv[++i];
         else if (a == "--minimized") minimized = true;
+        else if (a == "--demo") demo = true;
+        else if (a == "--page" && i + 1 < argc) startPage = std::atoi(argv[++i]);
+        else if (a == "--demo-prompt") demoPrompt = true;
+        else if (a == "--svc") {
+            return ssn::RunServiceHost(false);
+        } else if (a == "--service") {
+            svcConsole = true;
+        } else if (a == "--install-service") {
+            std::string err;
+            if (ssn::InstallService(&err)) {
+                ShowBox("后台服务已安装并启动。界面现在可以普通权限运行。", false);
+                return 0;
+            }
+            ShowBox("安装失败：" + err, true);
+            return 1;
+        } else if (a == "--uninstall-service") {
+            std::string err;
+            if (ssn::UninstallService(&err)) {
+                ShowBox("后台服务已停止并卸载。", false);
+                return 0;
+            }
+            ShowBox("卸载失败：" + err, true);
+            return 1;
+        }
     }
     if (!logPath.empty()) ssn::Log::Get().SetFile(logPath.c_str());
-    if (home.empty()) home = AppDataDir();
+    if (svcConsole) {
+        return ssn::RunServiceHost(true, home);
+    }
+    if (demo) {
+        if (home.empty()) home = "simple-snitch-demo";
+    } else if (home.empty()) {
+        home = AppDataDir();
+    }
 
     ssn::App app;
-    app.SetStartMinimized(minimized);
-    if (!app.Init(home)) {
-        SDL_Log("init failed, see log");
+    if (!app.Init(home, demo, minimized)) {
+        SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_ERROR, "SimpleSnitch", "初始化失败，请查看日志", nullptr);
         return 1;
     }
-
+    app.SetStartPage(startPage);
+    app.SetDemoPrompt(demoPrompt);
     if (!SDL_Init(SDL_INIT_VIDEO)) {
-        SDL_Log("SDL_Init: %s", SDL_GetError());
+        SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_ERROR, "SimpleSnitch", SDL_GetError(), nullptr);
         return 1;
     }
-    SDL_GL_SetAttribute(SDL_GL_CONTEXT_MAJOR_VERSION, 3);
-    SDL_GL_SetAttribute(SDL_GL_CONTEXT_MINOR_VERSION, 3);
-    SDL_GL_SetAttribute(SDL_GL_DOUBLEBUFFER, 1);
-    const SDL_WindowFlags startFlags = app.StartMinimized()
-        ? (SDL_WINDOW_OPENGL | SDL_WINDOW_RESIZABLE | SDL_WINDOW_HIDDEN)
-        : (SDL_WINDOW_OPENGL | SDL_WINDOW_RESIZABLE);
-    SDL_Window* win = SDL_CreateWindow("SimpleSnitch", 1200, 760, startFlags);
+    SDL_SetHint(SDL_HINT_QUIT_ON_LAST_WINDOW_CLOSE, "0");
+    int winW = 1180, winH = 780;
+    float scale = 1.0f;
+    {
+        const SDL_DisplayID disp = SDL_GetPrimaryDisplay();
+        scale = SDL_GetDisplayContentScale(disp);
+        if (scale < 1.0f || scale > 4.0f) scale = 1.0f;
+        SDL_Rect ub;
+        if (SDL_GetDisplayUsableBounds(disp, &ub) && ub.w > 200 && ub.h > 200) {
+            const int lw = static_cast<int>(static_cast<float>(ub.w) / scale);
+            const int lh = static_cast<int>(static_cast<float>(ub.h) / scale);
+            if (winW > lw - 30) winW = lw - 30;
+            if (winH > lh - 90) winH = lh - 90;
+            if (winW < 960) winW = lw > 960 ? 960 : lw;
+            if (winH < 620) winH = lh > 620 ? 620 : lh;
+        }
+    }
+    const int pixW = static_cast<int>(static_cast<float>(winW) * scale + 0.5f);
+    const int pixH = static_cast<int>(static_cast<float>(winH) * scale + 0.5f);
+    const SDL_WindowFlags flags =
+        SDL_WINDOW_RESIZABLE | (minimized ? SDL_WINDOW_HIDDEN : static_cast<SDL_WindowFlags>(0));
+    SDL_Window* win = SDL_CreateWindow("SimpleSnitch", pixW, pixH, flags);
     if (!win) {
-        SDL_Log("CreateWindow: %s", SDL_GetError());
+        SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_ERROR, "SimpleSnitch", SDL_GetError(), nullptr);
         SDL_Quit();
         return 1;
     }
-    SDL_GLContext gl = SDL_GL_CreateContext(win);
-    if (!gl) {
-        SDL_Log("GL context: %s", SDL_GetError());
+    SDL_SetWindowMinimumSize(win, static_cast<int>(960 * scale), static_cast<int>(620 * scale));
+    SDL_Renderer* ren = SDL_CreateRenderer(win, nullptr);
+    if (!ren) {
+        SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_ERROR, "SimpleSnitch", SDL_GetError(), nullptr);
         SDL_DestroyWindow(win);
         SDL_Quit();
         return 1;
     }
-    SDL_GL_MakeCurrent(win, gl);
-    SDL_GL_SetSwapInterval(1);  // 垂直同步；隐藏窗口下 swap 由驱动节流，CPU 占用可接受
+    SDL_SetRenderVSync(ren, 0);
+    DarkTitleBar(win);
 
-    IMGUI_CHECKVERSION();
-    ImGui::CreateContext();
-    ImGuiIO& io = ImGui::GetIO();
-    io.ConfigFlags |= ImGuiConfigFlags_NavEnableKeyboard;
-    ImGui::StyleColorsDark();
-    LoadChineseFont();
-    ImGui_ImplSDL3_InitForOpenGL(win, gl);
-    ImGui_ImplOpenGL3_Init("#version 130");
+    auto updateScale = [&]() {
+        // 逻辑坐标 = 物理像素 / 系统缩放；字体按同一缩放加载，保证高分屏清晰。
+        SDL_SetRenderScale(ren, scale, scale);
+    };
+    updateScale();
+    const float dpi = scale;
+
+    ssn::Painter painter;
+    std::string perr;
+    if (!painter.Init(ren, dpi, &perr)) {
+        SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_ERROR, "SimpleSnitch", perr.c_str(), nullptr);
+        SDL_DestroyRenderer(ren);
+        SDL_DestroyWindow(win);
+        SDL_Quit();
+        return 1;
+    }
+    {
+        int ww = 0, wh = 0, pw = 0, ph = 0;
+        SDL_GetWindowSize(win, &ww, &wh);
+        SDL_GetWindowSizeInPixels(win, &pw, &ph);
+        ssn::Log::Get().Write(ssn::LogLevel::Info, "window pixels=%dx%d logical=%dx%d scale=%.2f", pw, ph,
+                              static_cast<int>(pw / scale), static_cast<int>(ph / scale), dpi);
+    }
+    SDL_Cursor* curArrow = SDL_CreateSystemCursor(SDL_SYSTEM_CURSOR_DEFAULT);
+    SDL_Cursor* curHand = SDL_CreateSystemCursor(SDL_SYSTEM_CURSOR_POINTER);
 
     bool running = true;
-    while (running) {
-        SDL_Event ev;
-        while (SDL_PollEvent(&ev)) {
-            ImGui_ImplSDL3_ProcessEvent(&ev);
-            if (ev.type == SDL_EVENT_QUIT) running = false;
-            if (ev.type == SDL_EVENT_WINDOW_CLOSE_REQUESTED &&
-                ev.window.windowID == SDL_GetWindowID(win))
-                app.OnWindowClose();  // 有托盘→隐藏；无托盘→内部置退出
-            // F8/F9/F10：文本框聚焦时 ImGui 吃掉按键，这里不重复响应。
-            if (ev.type == SDL_EVENT_KEY_DOWN && !io.WantCaptureKeyboard) {
-                if (ev.key.key == SDLK_F8) app.TogglePause();
-                else if (ev.key.key == SDLK_F9) app.ToggleSilent();
-                else if (ev.key.key == SDLK_F10) app.EmergencyAllow();
+    bool dirty = true;
+    Uint64 lastInputMs = SDL_GetTicks();
+    Uint64 lastTickMs = 0;
+    int tickCount = 0;
+    SDL_Event ev;
+
+    auto handleEvent = [&](const SDL_Event& e) {
+        switch (e.type) {
+        case SDL_EVENT_QUIT:
+            running = false;
+            break;
+        case SDL_EVENT_WINDOW_CLOSE_REQUESTED:
+            if (e.window.windowID == SDL_GetWindowID(win)) app.OnWindowClose();
+            break;
+        case SDL_EVENT_MOUSE_MOTION:
+            app.OnMouseMove(e.motion.x / scale, e.motion.y / scale);
+            lastInputMs = SDL_GetTicks();
+            dirty = true;
+            break;
+        case SDL_EVENT_MOUSE_BUTTON_DOWN:
+            if (e.button.button == SDL_BUTTON_LEFT) {
+                app.OnMouseDown(e.button.x / scale, e.button.y / scale);
+                lastInputMs = SDL_GetTicks();
+                dirty = true;
             }
+            break;
+        case SDL_EVENT_MOUSE_BUTTON_UP:
+            if (e.button.button == SDL_BUTTON_LEFT) {
+                app.OnMouseUp(e.button.x / scale, e.button.y / scale);
+                dirty = true;
+            }
+            break;
+        case SDL_EVENT_MOUSE_WHEEL:
+            app.OnWheel(e.wheel.y);
+            lastInputMs = SDL_GetTicks();
+            dirty = true;
+            break;
+        case SDL_EVENT_TEXT_INPUT:
+            app.OnText(e.text.text);
+            dirty = true;
+            break;
+        case SDL_EVENT_KEY_DOWN:
+            if (e.key.key == SDLK_F8) app.TogglePause();
+            else if (e.key.key == SDLK_F9) app.ToggleSilent();
+            else if (e.key.key == SDLK_F10) app.Emergency();
+            else app.OnKey(e.key.key, (e.key.mod & SDL_KMOD_CTRL) != 0, (e.key.mod & SDL_KMOD_SHIFT) != 0);
+            lastInputMs = SDL_GetTicks();
+            dirty = true;
+            break;
+        case SDL_EVENT_WINDOW_RESIZED:
+        case SDL_EVENT_WINDOW_RESTORED:
+        case SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED:
+            updateScale();
+            dirty = true;
+            break;
+        case SDL_EVENT_WINDOW_EXPOSED:
+            dirty = true;
+            break;
+        default:
+            break;
         }
-        if (app.ShouldQuit()) running = false;
+    };
 
-        app.Tick();
+    while (running) {
+        while (SDL_PollEvent(&ev)) handleEvent(ev);
 
-        ImGui_ImplOpenGL3_NewFrame();
-        ImGui_ImplSDL3_NewFrame();
-        ImGui::NewFrame();
-        app.Draw();  // 末尾消费托盘动作（显示/静默/退出）
-        ImGui::Render();
-        int fbW = 0, fbH = 0;
-        SDL_GetWindowSizeInPixels(win, &fbW, &fbH);
-        glViewport(0, 0, fbW, fbH);
-        glClearColor(0.08f, 0.09f, 0.11f, 1.0f);
-        glClear(GL_COLOR_BUFFER_BIT);
-        ImGui_ImplOpenGL3_RenderDrawData(ImGui::GetDrawData());
-        SDL_GL_SwapWindow(win);
-
-        if (app.TakeHideRequest()) SDL_HideWindow(win);
-        if (app.TakeRestoreRequest()) {
-            // SDL3 没有 SDL_SetWindowFocus，RaiseWindow 已足以把窗口带回前台。
+        const Uint64 nowT = SDL_GetTicks();
+        if (nowT - lastTickMs >= 30ull) {
+            lastTickMs = nowT;
+            app.Tick();
+            ++tickCount;
+            const bool visibleNow =
+                (SDL_GetWindowFlags(win) & (SDL_WINDOW_HIDDEN | SDL_WINDOW_MINIMIZED)) == 0;
+            if (visibleNow && (tickCount % 2 == 0 || app.HasPendingPrompt())) dirty = true;
+        }
+        if (app.TakeAttention()) {
             SDL_ShowWindow(win);
             SDL_RaiseWindow(win);
+            lastInputMs = SDL_GetTicks();
+            dirty = true;
         }
-        if (app.ShouldQuit()) running = false;
+        if (app.TakeRestoreRequest()) {
+            SDL_ShowWindow(win);
+            if ((SDL_GetWindowFlags(win) & SDL_WINDOW_MINIMIZED) != 0) SDL_RestoreWindow(win);
+            SDL_RaiseWindow(win);
+            lastInputMs = SDL_GetTicks();
+            dirty = true;
+        }
+        if (app.TakeHideRequest()) {
+            SDL_HideWindow(win);
+            dirty = false;
+        }
+        if (app.ShouldQuit()) break;
+
+        const bool hidden = (SDL_GetWindowFlags(win) & (SDL_WINDOW_HIDDEN | SDL_WINDOW_MINIMIZED)) != 0;
+        if (!hidden && dirty) {
+            int pw = 0, ph = 0;
+            SDL_GetWindowSizeInPixels(win, &pw, &ph);
+            const float lw = static_cast<float>(pw) / scale;
+            const float lh = static_cast<float>(ph) / scale;
+            if (lw > 10.0f && lh > 10.0f) {
+                app.Render(&painter, lw, lh);
+                SDL_RenderPresent(ren);
+                SDL_SetCursor(app.HandCursor() ? curHand : curArrow);
+                dirty = false;
+            }
+        }
+
+        const Uint64 activeNow = SDL_GetTicks();
+        const bool active = (activeNow - lastInputMs) < 600ull || app.HasPendingPrompt();
+        const int waitMs = hidden ? 120 : (active ? 8 : 42);
+        if (SDL_WaitEventTimeout(&ev, waitMs)) handleEvent(ev);
     }
 
     app.Shutdown();
-    ImGui_ImplOpenGL3_Shutdown();
-    ImGui_ImplSDL3_Shutdown();
-    ImGui::DestroyContext();
-    SDL_GL_DestroyContext(gl);
+    painter.Shutdown();
+    if (curArrow) SDL_DestroyCursor(curArrow);
+    if (curHand) SDL_DestroyCursor(curHand);
+    SDL_DestroyRenderer(ren);
     SDL_DestroyWindow(win);
     SDL_Quit();
     return 0;

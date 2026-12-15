@@ -119,6 +119,13 @@ std::uint32_t Engine::Pump(std::uint32_t maxEvents, std::uint64_t nowTick) {
     while (n < maxEvents && flows_->TryPop(&ev)) {
         ++n;
         ++flowsSeen_;
+        if (ev.denied) {  // 后端已拦截：只记账，不走规则匹配与弹窗
+            FlowVerdict v;
+            v.filter = FilterAction::Deny;
+            denied_ += ev.count;
+            if (hooks_.onVerdict) hooks_.onVerdict(ev, v);
+            continue;
+        }
         const std::uint64_t key = FlowKey(ev.flow);
         FilterAction cached = FilterAction::Ask;
         if (mode_ == AppMode::Alert && cache_.Lookup(key, nowTick, &cached)) {
@@ -132,7 +139,7 @@ std::uint32_t Engine::Pump(std::uint32_t maxEvents, std::uint64_t nowTick) {
         if (v.needsAsk) AutoDecide(&v);
         if (!v.needsAsk) {
             cache_.Insert(key, v.filter, v.filterRuleId, nowTick + cacheTtlSec_ * 1000ull);
-            if (v.filter == FilterAction::Deny) ++denied_;
+            if (v.filter == FilterAction::Deny) denied_ += ev.count;
             if (hooks_.onVerdict) hooks_.onVerdict(ev, v);
         } else {
             Ask(ev, nowTick);

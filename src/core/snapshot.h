@@ -1,0 +1,119 @@
+#pragma once
+
+// 跨进程快照：后台服务（SYSTEM）→ 界面进程（普通权限）。
+// 固定布局 POD，不含指针/STL，管道里直接整块拷贝；两端必须同版本编译。
+#include <cstdint>
+
+namespace ssn {
+
+constexpr std::uint32_t kSnapMagic = 0x53534E50u;  // 'SSNP'
+constexpr std::uint32_t kSnapVersion = 3u;
+
+constexpr int SNAP_APPS = 256;
+constexpr int SNAP_IPS = 256;
+constexpr int SNAP_CONNS = 512;
+constexpr int SNAP_PROMPTS = 8;
+constexpr int SNAP_HIST = 120;
+constexpr int SNAP_NAME = 64;
+constexpr int SNAP_PATH = 260;
+constexpr int SNAP_HOST = 128;
+constexpr int SNAP_IP = 48;
+
+struct SnapApp {
+    char name[SNAP_NAME];
+    char path[SNAP_PATH];
+    std::uint32_t pid;
+    std::uint32_t live;
+    std::uint64_t tx;
+    std::uint64_t rx;
+    std::uint64_t txRate;
+    std::uint64_t rxRate;
+    std::uint64_t denied;
+    std::uint64_t lastTick;
+};
+
+struct SnapIp {
+    char ip[SNAP_IP];
+    char host[SNAP_HOST];
+    std::uint32_t apps;
+    std::uint32_t pad;
+    std::uint64_t tx;
+    std::uint64_t rx;
+    std::uint64_t txRate;
+    std::uint64_t rxRate;
+    std::uint64_t denied;
+    std::uint64_t lastTick;
+};
+
+struct SnapConn {
+    char name[SNAP_NAME];
+    std::uint32_t pid;
+    std::uint16_t rport;
+    std::uint16_t lport;
+    char raddr[SNAP_IP];
+    std::uint8_t state;
+    std::uint8_t proto;
+    std::uint16_t pad;
+};
+
+struct SnapPrompt {
+    std::uint64_t token;
+    char app[SNAP_NAME];
+    char path[SNAP_PATH];
+    char host[SNAP_HOST];
+    char ip[SNAP_IP];
+    std::uint32_t pid;
+    std::uint16_t rport;
+    std::uint16_t proto;
+    std::uint64_t deadlineTick;
+};
+
+struct UiSnapshot {
+    std::uint32_t magic;
+    std::uint32_t version;
+    std::int32_t backendState;
+    std::int32_t mode;
+    std::uint32_t paused;
+    std::uint32_t emergencyLeftSec;
+    std::uint32_t elevated;
+    std::uint32_t serviceMode;
+    std::uint32_t demo;
+    std::uint32_t appCount;
+    std::uint32_t ipCount;
+    std::uint32_t connCount;
+    std::uint32_t promptCount;
+    std::uint32_t histCount;
+    std::uint32_t pad0;
+    char backendName[32];
+    char backendError[SNAP_HOST];
+    char trafficName[32];
+    char trafficError[SNAP_HOST];
+    std::uint64_t allowedFlows;
+    std::uint64_t deniedFlows;
+    std::uint64_t pending;
+    std::uint64_t activeConns;
+    std::uint64_t flowsSeen;
+    std::uint64_t rxRate;
+    std::uint64_t txRate;
+    std::uint64_t totalRx;
+    std::uint64_t totalTx;
+    std::uint64_t trafficDropped;
+    std::uint32_t histRx[SNAP_HIST];
+    std::uint32_t histTx[SNAP_HIST];
+    SnapApp apps[SNAP_APPS];
+    SnapIp ips[SNAP_IPS];
+    SnapConn conns[SNAP_CONNS];
+    SnapPrompt prompts[SNAP_PROMPTS];
+};
+
+// 管道消息：先 8 字节头（kind + len），再负载。命名管道为消息模式，一次 WriteFile 一条消息。
+constexpr std::uint32_t kPipeSnap = 1;   // 服务 → UI：UiSnapshot
+constexpr std::uint32_t kPipeCmd = 2;    // UI → 服务：UTF-8 JSON 命令
+constexpr std::uint32_t kPipeRules = 3;  // 服务 → UI：rules JSON（响应 get_rules）
+
+struct PipeHdr {
+    std::uint32_t kind;
+    std::uint32_t len;
+};
+
+}  // namespace ssn

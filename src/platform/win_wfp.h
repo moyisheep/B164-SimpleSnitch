@@ -133,6 +133,18 @@ private:
     void PurgeFiltersLocked();
     void EvictLocked();
     std::unordered_map<std::string, AppEnt> denies_;  // 黑名单条目（按路径字符串）
+    // 黑名单 BLOCK filter 的命中记账：此前只认兜底块的 filterId，黑名单模式（默认）下
+    // 被拦连接完全不进统计。按 filterId 反查程序路径，短窗口聚合后入环（denied=true）。
+    // mutable：Info() 是 const 接口，顺带把聚合窗口内剩余次数补记进统计。
+    mutable std::unordered_map<std::uint64_t, std::string> denyByFilter_;  // filterId -> 程序路径
+    struct DenyAgg {                                   // 每个 filterId 一个聚合窗口
+        std::uint32_t pending = 0;
+        std::uint64_t lastMs = 0;
+    };
+    mutable std::unordered_map<std::uint64_t, DenyAgg> denyAgg_;
+    // 返回 true 表示该事件属于黑名单 filter（已记账或已并入聚合窗口）。
+    bool PushDenyHitLocked(std::uint64_t filterId, const void* hdr) const;
+    void FlushDenyAggLocked(std::uint64_t nowMs) const;  // 流量停下后把窗口内剩余次数补进统计
     bool strict_ = false;                             // 严格模式：挂无条件兜底块
     bool GetAppIdBlob(AppEnt& e);  // 仅事件缺 blob 时按 DOS 路径兜底生成
     // hdr 实为 const FWPM_NET_EVENT_HEADER1*：事件不带 pid，五元组反查补齐。

@@ -1,15 +1,9 @@
 {
   "name": "simplesnitch",
-  "version-string": "0.1.0",
+  "version-string": "0.2.0",
   "dependencies": [
     "sdl3",
-    {
-      "name": "imgui",
-      "features": [
-        "sdl3-binding",
-        "opengl3-binding"
-      ]
-    },
+    "sdl3-ttf",
     "nlohmann-json"
   ]
 }
