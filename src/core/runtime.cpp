@@ -3,11 +3,15 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <filesystem>
 #include <memory>
 
+#include "backup.h"
 #include "dns_snoop.h"
 #include "log.h"
 #include "store.h"
+
+#include "nlohmann/json.hpp"
 #ifdef _WIN32
 #include "win_autostart.h"
 #include "win_procinfo.h"
@@ -93,6 +97,7 @@ bool Runtime::Init(const std::string& cliHome, bool demo) {
     hooks.onVerdict = [this](const FlowEvent& ev, const FlowVerdict& v) {
         stats_.Record(ev, v);
         traffic_.NoteFlow(ev, v, ev.flow.startTick ? ev.flow.startTick : NowMs());
+        if (v.filterRuleId != SSN_INVALID_ID) rulesDirty_ = true;  // 命中计数落盘
 #ifdef _WIN32
         if (std::strcmp(backend_->Name(), "wfp") == 0)
             static_cast<WfpBackend*>(backend_.get())->OnVerdict(ev, v);
@@ -129,15 +134,23 @@ bool Runtime::Init(const std::string& cliHome, bool demo) {
         demoHosts_[0x681084E5u] = "chat.openai.com";     // 104.16.132.229
         demoHosts_[0x2D2D4359u] = "steamcontent.com";    // 45.45.67.89
         demoHosts_[0x01010101u] = "localhost";           // 1.1.1.1 placeholder
+        demoHosts6_.clear();
+        demoHosts6_["2001:4860:4860::8888"] = "dns.google";
+        demoHosts6_["2400:3200::1"] = "dns.alidns.com";
+        demoHosts6_["2606:4700:4700::1111"] = "cloudflare-dns.com";
     }
 
-    traffic_.SetHostLookup([this](std::uint32_t ip) -> std::string {
+    traffic_.SetHostLookup([this](const IpAddr& ip) -> std::string {
         if (!cfg_.resolveHostnames) return std::string();
         if (demo_) {
-            auto it = demoHosts_.find(ip);
+            if (ip.v6) {
+                auto it6 = demoHosts6_.find(FormatIp(ip));
+                return it6 == demoHosts6_.end() ? std::string() : it6->second;
+            }
+            auto it = demoHosts_.find(ip.V4());
             return it == demoHosts_.end() ? std::string() : it->second;
         }
-        return dnsIndex_.Lookup(ip);
+        return dnsIndex_.Lookup(ip);  // 只读本机 DNS 缓存，不发起网络查询
     });
     traffic_.SetProcLookup([this](std::uint32_t pid, std::string* path) -> bool {
         if (demo_) {
@@ -161,6 +174,13 @@ bool Runtime::Init(const std::string& cliHome, bool demo) {
 
     dnsTick_ = NowMs();
     if (cfg_.resolveHostnames) dnsIndex_.Poll(dnsTick_);
+    {
+        std::string herr;
+        if (!history_.Open((std::filesystem::path(paths_.root) / "history.db").string(), &herr))
+            SSN_LOGW("history db open failed: %s", herr.c_str());
+        else
+            SSN_LOGI("history db ready file=%s", history_.File().c_str());
+    }
     if (!demo_) {
         trafficSrc_ = MakeTrafficSource();
         if (trafficSrc_ && trafficSrc_->Start()) {
@@ -264,6 +284,11 @@ void Runtime::Tick(std::uint64_t now) {
         for (const TrafficDelta& d : deltaScratch_) traffic_.Record(d, now);
     }
     traffic_.Tick(now);
+    if (histTick_ == 0) histTick_ = now;
+    if (now - histTick_ >= 1000ull) {
+        histTick_ = now;
+        history_.Sample(now, traffic_);
+    }
 
     if (now - dnsTick_ >= 3000ull) {
         dnsTick_ = now;
@@ -357,6 +382,11 @@ bool Runtime::ReplaceRulesJson(const std::string& json, std::string* err) {
         if (err) *err = rep.error;
         return false;
     }
+    // 保留服务端已累计的命中计数（界面编辑规则时不会把统计覆盖掉）。
+    for (Rule& nr : tmp.RulesMut()) {
+        Rule old;
+        if (set_.Find(nr.id, &old)) nr.stats = old.stats;
+    }
     set_ = tmp;
     set_.SetDefaultFilter(cfg_.defaultFilter);
     set_.SetObserveOnly(cfg_.observeOnly);
@@ -396,7 +426,14 @@ void Runtime::InjectDemo(std::uint64_t now) {
     static const std::uint16_t kDemoPorts[8] = { 443, 443, 443, 443, 80, 53, 8443, 5228 };
     d.rport = kDemoPorts[rnd() % 8];
     d.proto = (d.rport == 53) ? 17 : 6;
-    d.raddr = kIps[ii];
+    if (rnd() % 5 == 0) {
+        // 约 20% 的演示流量走 IPv6，用来展示 IPv6 目标与本地 DNS 缓存解析。
+        static const char* const kIps6[3] = { "2001:4860:4860::8888", "2400:3200::1",
+                                              "2606:4700:4700::1111" };
+        ParseIp(kIps6[rnd() % 3], &d.raddr);
+    } else {
+        d.raddr = IpAddr::FromV4(kIps[ii]);
+    }
     d.dir = 1;
     d.bytes = rx;
     traffic_.Record(d, now);
@@ -503,6 +540,10 @@ void Runtime::FillSnapshot(UiSnapshot* s, std::uint64_t now) {
         o.rxRate = a.rxRate;
         o.denied = a.denied;
         o.lastTick = a.lastTick;
+        for (int k = 0; k < SNAP_SPARK && k < kAppSparkPoints; ++k) {
+            o.sparkRx[k] = a.sparkRx[k];
+            o.sparkTx[k] = a.sparkTx[k];
+        }
     }
 
     std::vector<TrafficIpRow> ips;
@@ -557,6 +598,29 @@ void Runtime::FillSnapshot(UiSnapshot* s, std::uint64_t now) {
         o.proto = static_cast<std::uint8_t>(c.proto);
     }
 
+    // 长期历史概要 + 最近 30 天日流量
+    {
+        const HistorySummary hs = history_.Summary();
+        s->histReady = hs.ready ? 1u : 0u;
+        s->histDbBytes = hs.dbBytes;
+        s->histDays = hs.days;
+        s->todayRx = hs.todayRx;
+        s->todayTx = hs.todayTx;
+        s->weekRx = hs.weekRx;
+        s->weekTx = hs.weekTx;
+        s->monthRx = hs.monthRx;
+        s->monthTx = hs.monthTx;
+        std::vector<HistoryDayPoint> dp;
+        if (history_.QueryDays(30, &dp)) {
+            const std::size_t nd = dp.size() < 30 ? dp.size() : 30;
+            s->histDailyCount = static_cast<std::uint32_t>(nd);
+            for (std::size_t i = 0; i < nd; ++i) {
+                s->histDailyRx[i] = dp[i].rx;
+                s->histDailyTx[i] = dp[i].tx;
+            }
+        }
+    }
+
     const std::size_t np = engine_.PendingCount() < SNAP_PROMPTS ? engine_.PendingCount() : SNAP_PROMPTS;
     s->promptCount = static_cast<std::uint32_t>(np);
     for (std::size_t i = 0; i < np; ++i) {
@@ -591,9 +655,218 @@ void Runtime::Shutdown() {
         backend_->Stop();
         SSN_LOGI("backend stopped");
     }
+    history_.Flush();
+    history_.Close();
     std::string err;
     if (!Store::SaveRules(set_, paths_, &err)) SSN_LOGE("exit save rules: %s", err.c_str());
     if (!Store::SaveConfig(cfg_, paths_, &err)) SSN_LOGE("exit save config: %s", err.c_str());
+}
+
+// ---------------- 备份 / 恢复 / 详情查询 ----------------
+
+bool Runtime::BackupTo(const std::string& file, std::string* msg) {
+    if (file.empty()) {
+        if (msg) *msg = "备份路径为空";
+        return false;
+    }
+    std::string snap;
+    std::string err;
+    const std::string snapFile = file + ".snap.tmp";
+    const bool snapOk = history_.Ready() && history_.SnapshotTo(snapFile, &err);
+    const bool ok = Backup::Create(paths_, file, snapOk ? snapFile : std::string(), &err);
+    std::error_code ec;
+    std::filesystem::remove(snapFile, ec);
+    if (!ok) {
+        if (msg) *msg = "备份失败：" + err;
+        SSN_LOGW("backup failed: %s", err.c_str());
+        return false;
+    }
+    if (msg) *msg = "已备份到 " + file;
+    SSN_LOGI("backup ok file=%s snap=%d", file.c_str(), snapOk ? 1 : 0);
+    return true;
+}
+
+bool Runtime::RestoreFrom(const std::string& file, std::string* msg) {
+    if (file.empty()) {
+        if (msg) *msg = "恢复路径为空";
+        return false;
+    }
+    const std::string dbFile = (std::filesystem::path(paths_.root) / "history.db").string();
+    history_.Close();
+    std::string err;
+    if (!Backup::Restore(paths_, file, &err)) {
+        std::string reopenErr;
+        history_.Open(dbFile, &reopenErr);
+        if (msg) *msg = "恢复失败：" + err;
+        SSN_LOGW("restore failed: %s", err.c_str());
+        return false;
+    }
+    // 重新加载配置与规则并生效。
+    Config nc;
+    std::string e;
+    if (Store::LoadConfig(&nc, paths_, &e)) {
+        nc.Clamp();
+        cfg_ = nc;
+    }
+    cfgDirty_ = false;
+    RuleSet ns;
+    Store::LoadRules(&ns, paths_);
+    ns.SetDefaultFilter(cfg_.defaultFilter);
+    ns.SetObserveOnly(cfg_.observeOnly);
+    set_ = ns;
+    rulesDirty_ = false;
+    PublishRules();
+    ApplyConfig();
+    dnsTick_ = 0;
+    std::string herr;
+    history_.Open(dbFile, &herr);
+    if (msg) *msg = "已从备份恢复";
+    SSN_LOGI("restore ok file=%s history=%d", file.c_str(), history_.Ready() ? 1 : 0);
+    return true;
+}
+
+std::string Runtime::AppDetailJson(const std::string& ident) {
+    nlohmann::json j;
+    TrafficAppDetail d;
+    if (!traffic_.AppDetail(ident, &d) || !d.found) {
+        j["ok"] = false;
+        j["kind"] = "app_detail";
+        return j.dump();
+    }
+    j["ok"] = true;
+    j["kind"] = "app_detail";
+    j["name"] = d.name;
+    j["path"] = d.path;
+    j["pid"] = d.pid;
+    j["tx"] = d.tx;
+    j["rx"] = d.rx;
+    j["txRate"] = d.txRate;
+    j["rxRate"] = d.rxRate;
+    j["denied"] = d.denied;
+    j["flows"] = d.flows;
+    std::uint32_t live = 0;
+    nlohmann::json conns = nlohmann::json::array();
+    for (const ConnRow& c : conns_) {
+        if (c.name != d.name && c.pid != d.pid) continue;
+        if (c.name == d.name) ++live;
+        nlohmann::json cj;
+        cj["raddr"] = FormatIp(IpAddr::FromV4(c.raddr));
+        cj["rport"] = c.rport;
+        cj["lport"] = c.lport;
+        cj["proto"] = c.proto;
+        cj["state"] = c.state;
+        conns.push_back(cj);
+    }
+    j["live"] = live;
+    j["conns"] = conns;
+    nlohmann::json ips = nlohmann::json::array();
+    for (const TrafficPairRow& p : d.ips) {
+        nlohmann::json pj;
+        pj["ip"] = p.ipStr;
+        pj["host"] = p.host;
+        pj["rx"] = p.rx;
+        pj["tx"] = p.tx;
+        pj["denied"] = p.denied;
+        pj["rport"] = p.rport;
+        ips.push_back(pj);
+    }
+    j["ips"] = ips;
+    nlohmann::json ports = nlohmann::json::array();
+    for (const TrafficAppPortRow& p : d.ports) {
+        nlohmann::json pj;
+        pj["port"] = p.port;
+        pj["bytes"] = p.bytes;
+        ports.push_back(pj);
+    }
+    j["ports"] = ports;
+    // 近 14 天历史（来自 SQLite）
+    std::vector<HistoryDayPoint> hist;
+    if (!d.path.empty()) history_.QueryAppDays(d.path, 14, &hist);
+    nlohmann::json hj = nlohmann::json::array();
+    for (const HistoryDayPoint& p : hist) {
+        nlohmann::json x;
+        x["day"] = p.day;
+        x["rx"] = p.rx;
+        x["tx"] = p.tx;
+        hj.push_back(x);
+    }
+    j["history"] = hj;
+    return j.dump();
+}
+
+std::string Runtime::IpDetailJson(const std::string& ip) {
+    nlohmann::json j;
+    TrafficIpDetail d;
+    if (!traffic_.IpDetail(ip, &d) || !d.found) {
+        j["ok"] = false;
+        j["kind"] = "ip_detail";
+        return j.dump();
+    }
+    j["ok"] = true;
+    j["kind"] = "ip_detail";
+    j["ip"] = d.ip;
+    j["host"] = d.host;
+    j["tx"] = d.tx;
+    j["rx"] = d.rx;
+    j["txRate"] = d.txRate;
+    j["rxRate"] = d.rxRate;
+    j["denied"] = d.denied;
+    nlohmann::json apps = nlohmann::json::array();
+    for (const TrafficIpAppRow& a : d.apps) {
+        nlohmann::json aj;
+        aj["name"] = a.name;
+        aj["path"] = a.path;
+        aj["rx"] = a.rx;
+        aj["tx"] = a.tx;
+        aj["denied"] = a.denied;
+        apps.push_back(aj);
+    }
+    j["apps"] = apps;
+    nlohmann::json ports = nlohmann::json::array();
+    for (const TrafficAppPortRow& p : d.ports) {
+        nlohmann::json pj;
+        pj["port"] = p.port;
+        pj["bytes"] = p.bytes;
+        ports.push_back(pj);
+    }
+    j["ports"] = ports;
+    nlohmann::json conns = nlohmann::json::array();
+    for (const ConnRow& c : conns_) {
+        if (FormatIp(IpAddr::FromV4(c.raddr)) != d.ip) continue;
+        nlohmann::json cj;
+        cj["name"] = c.name;
+        cj["pid"] = c.pid;
+        cj["rport"] = c.rport;
+        cj["lport"] = c.lport;
+        cj["proto"] = c.proto;
+        cj["state"] = c.state;
+        conns.push_back(cj);
+    }
+    j["conns"] = conns;
+    return j.dump();
+}
+
+std::string Runtime::HistorySummaryJson() {
+    const HistorySummary s = history_.Summary();
+    nlohmann::json j;
+    j["ok"] = s.ready;
+    j["kind"] = "history";
+    j["dbBytes"] = s.dbBytes;
+    j["days"] = s.days;
+    j["todayRx"] = s.todayRx;
+    j["todayTx"] = s.todayTx;
+    j["weekRx"] = s.weekRx;
+    j["weekTx"] = s.weekTx;
+    j["monthRx"] = s.monthRx;
+    j["monthTx"] = s.monthTx;
+    j["totalRx"] = s.totalRx;
+    j["totalTx"] = s.totalTx;
+    j["oldestDay"] = s.oldestDay;
+    j["newestDay"] = s.newestDay;
+    j["appRows"] = s.appRows;
+    j["targetRows"] = s.targetRows;
+    j["portRows"] = s.portRows;
+    return j.dump();
 }
 
 }  // namespace ssn

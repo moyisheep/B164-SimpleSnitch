@@ -49,7 +49,8 @@ class DecisionCache {
 public:
     explicit DecisionCache(int bits = 12);
 
-    bool Lookup(std::uint64_t key, std::uint64_t nowTick, FilterAction* out);
+    bool Lookup(std::uint64_t key, std::uint64_t nowTick, FilterAction* out,
+                std::uint64_t* ruleId = nullptr);
     void Insert(std::uint64_t key, FilterAction a, std::uint64_t ruleId,
                 std::uint64_t expireTick);
     void Clear();

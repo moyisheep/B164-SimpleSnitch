@@ -1,11 +1,13 @@
 #pragma once
 
-// IP → 主机名索引：轮询系统 DNS 解析缓存（dnsapi!DnsGetCacheDataTable），
-// 普通权限可用、不依赖 WinDivert 驱动。只保留 A 记录（IPv4）。
+// IP → 主机名索引：只读取本机 DNS 解析缓存（dnsapi!DnsGetCacheDataTable），
+// 普通权限可用、不联网查询、不依赖 WinDivert 驱动。支持 A（IPv4）与 AAAA（IPv6）记录。
 #include <cstdint>
 #include <mutex>
 #include <string>
 #include <unordered_map>
+
+#include "traffic.h"
 
 namespace ssn {
 
@@ -13,7 +15,7 @@ class DnsIndex {
 public:
     // 建议 3~5 秒一次；nowMs 用 steady_clock 毫秒。
     void Poll(std::uint64_t nowMs);
-    std::string Lookup(std::uint32_t ip) const;
+    std::string Lookup(const IpAddr& ip) const;
     std::size_t Count() const;
     const char* Error() const;
     void Clear();
@@ -26,7 +28,7 @@ private:
     bool LoadApi();
 
     mutable std::mutex mu_;
-    std::unordered_map<std::uint32_t, Ent> map_;
+    std::unordered_map<IpAddr, Ent, IpAddrHash> map_;
     void* dnsapi_ = nullptr;
     void* fnGet_ = nullptr;
     void* fnFree_ = nullptr;

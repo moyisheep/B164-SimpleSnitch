@@ -77,11 +77,19 @@ void DnsIndex::Poll(std::uint64_t nowMs) {
     }
     std::lock_guard<std::mutex> lk(mu_);
     for (PDNS_RECORDW r = list; r != nullptr; r = r->pNext) {
-        if (r->wType != DNS_TYPE_A || r->pName == nullptr) continue;
-        const std::uint32_t raw = static_cast<std::uint32_t>(r->Data.A.IpAddress);
-        const std::uint32_t ip = ((raw & 0xFFu) << 24) | ((raw & 0xFF00u) << 8) |
-                                 ((raw >> 8) & 0xFF00u) | ((raw >> 24) & 0xFFu);
-        if (ip == 0) continue;
+        if (r->pName == nullptr) continue;
+        if (r->wType != DNS_TYPE_A && r->wType != DNS_TYPE_AAAA) continue;
+        IpAddr ip;
+        if (r->wType == DNS_TYPE_A) {
+            const std::uint32_t raw = static_cast<std::uint32_t>(r->Data.A.IpAddress);
+            ip = IpAddr::FromV4(((raw & 0xFFu) << 24) | ((raw & 0xFF00u) << 8) |
+                                ((raw >> 8) & 0xFF00u) | ((raw >> 24) & 0xFFu));
+            if (ip.IsZero()) continue;
+        } else {
+            ip.v6 = 1;
+            std::memcpy(ip.b, &r->Data.AAAA.Ip6Address, 16);
+            if (ip.IsZero()) continue;
+        }
         std::string host = LowerAscii(WideToUtf8(r->pName));
         while (!host.empty() && host.back() == '.') host.pop_back();
         if (host.empty()) continue;
@@ -108,7 +116,7 @@ void DnsIndex::Poll(std::uint64_t nowMs) {
 #endif
 }
 
-std::string DnsIndex::Lookup(std::uint32_t ip) const {
+std::string DnsIndex::Lookup(const IpAddr& ip) const {
     std::lock_guard<std::mutex> lk(mu_);
     auto it = map_.find(ip);
     if (it == map_.end()) return std::string();

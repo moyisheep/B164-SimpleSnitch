@@ -44,6 +44,8 @@ json RuleToJson(const Rule& r) {
     j["netKind"] = ToString(s.netKind); j["netValue"] = s.netValue;
     // Ipv4 按主机字节序存整数（192.168.1.7 -> 0xC0A80107），避免点分解析歧义。
     j["netAddr"] = s.net.addr; j["netPrefix"] = PrefixBits(s.net.mask);
+    j["hits"] = r.stats.hits;
+    j["lastUsedTick"] = r.stats.lastUsedTick;
     json pt = json::array();
     for (std::size_t i = 0; i < s.ports.size(); ++i)
         pt.push_back(json({ { "lo", s.ports[i].lo }, { "hi", s.ports[i].hi } }));
@@ -70,6 +72,8 @@ Rule RuleFromJson(const json& j) {
     s.net.addr = JGet<Ipv4>(j, "netAddr", 0);
     s.net.mask = MaskFromPrefix(JGet<int>(j, "netPrefix", 32));
     s.profileTag = JGet<std::uint32_t>(j, "profileTag", kProfileAny);
+    r.stats.hits = JGet<std::uint64_t>(j, "hits", 0ull);
+    r.stats.lastUsedTick = JGet<std::uint64_t>(j, "lastUsedTick", 0ull);
     if (j.is_object() && j.contains("ports") && j.at("ports").is_array()) {
         for (const json& q : j.at("ports")) {
             if (s.ports.size() >= SSN_MAX_PORTS) break;

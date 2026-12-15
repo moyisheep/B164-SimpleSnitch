@@ -31,7 +31,8 @@ DecisionCache::DecisionCache(int bits)
     mask_ -= 1;
 }
 
-bool DecisionCache::Lookup(std::uint64_t key, std::uint64_t nowTick, FilterAction* out) {
+bool DecisionCache::Lookup(std::uint64_t key, std::uint64_t nowTick, FilterAction* out,
+                           std::uint64_t* ruleId) {
     const std::size_t start = static_cast<std::size_t>(key & mask_);
     for (std::size_t n = 0; n < kProbe; ++n) {
         CacheEnt& e = tab_[(start + n) & mask_];
@@ -46,6 +47,7 @@ bool DecisionCache::Lookup(std::uint64_t key, std::uint64_t nowTick, FilterActio
             return false;
         }
         if (out) *out = e.action;
+        if (ruleId) *ruleId = e.ruleId;
         ++hits_;
         return true;
     }
@@ -128,14 +130,18 @@ std::uint32_t Engine::Pump(std::uint32_t maxEvents, std::uint64_t nowTick) {
         }
         const std::uint64_t key = FlowKey(ev.flow);
         FilterAction cached = FilterAction::Ask;
-        if (mode_ == AppMode::Alert && cache_.Lookup(key, nowTick, &cached)) {
+        std::uint64_t cachedRule = SSN_INVALID_ID;
+        if (mode_ == AppMode::Alert && cache_.Lookup(key, nowTick, &cached, &cachedRule)) {
+            if (cachedRule != SSN_INVALID_ID && set_) set_->BumpHit(cachedRule, nowTick);
             FlowVerdict v;
             v.filter = cached;
+            v.filterRuleId = cachedRule;
             v.needsAsk = false;
             if (hooks_.onVerdict) hooks_.onVerdict(ev, v);
             continue;
         }
         FlowVerdict v = Decide(ev);
+        if (v.filterRuleId != SSN_INVALID_ID && set_) set_->BumpHit(v.filterRuleId, nowTick);
         if (v.needsAsk) AutoDecide(&v);
         if (!v.needsAsk) {
             cache_.Insert(key, v.filter, v.filterRuleId, nowTick + cacheTtlSec_ * 1000ull);

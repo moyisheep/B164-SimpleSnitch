@@ -6,7 +6,12 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <ctime>
+#include <filesystem>
+#include <fstream>
 
+#include "conntab.h"
+#include "i18n.h"
 #include "log.h"
 #include "nlohmann/json.hpp"
 #include "store.h"
@@ -41,6 +46,21 @@ bool App::Init(const std::string& cliHome, bool demo, bool minimized) {
     std::string err;
     EnsureRootDirs(uiPaths_, &err);
     now_ = NowMs();
+    LoadUiPrefs();
+    {
+        std::time_t t = std::time(nullptr);
+        std::tm tm;
+#ifdef _WIN32
+        localtime_s(&tm, &t);
+#else
+        localtime_r(&t, &tm);
+#endif
+        char stamp[32];
+        std::strftime(stamp, sizeof(stamp), "%Y%m%d_%H%M", &tm);
+        const std::filesystem::path root(uiPaths_.root);
+        backupPath_ = (root / (std::string("backup_") + stamp + ".ssnbak")).string();
+        exportPath_ = (root / (std::string("stats_") + stamp + ".csv")).string();
+    }
 
     if (demo_) {
         runtime_.reset(new Runtime());
@@ -105,11 +125,40 @@ void App::Tick() {
             }
         }
         if (client_.Connected()) {
-            for (int i = 0; i < 8; ++i) {
-                const int r = client_.Poll(snap_.get(), &rulesTmp_);
+            for (int i = 0; i < 16; ++i) {
+                std::string reply;
+                const int r = client_.Poll(snap_.get(), &rulesTmp_, &reply);
                 if (r <= 0) break;
-                if (r == static_cast<int>(kPipeSnap)) FromSnapshot(*snap_);
-                else if (r == static_cast<int>(kPipeRules)) ApplyRulesText(rulesTmp_);
+                if (r == static_cast<int>(kPipeSnap)) {
+                    FromSnapshot(*snap_);
+                } else if (r == static_cast<int>(kPipeRules)) {
+                    ApplyRulesText(rulesTmp_);
+                } else if (r == static_cast<int>(kPipeReply)) {
+                    try {
+                        const nlohmann::json j = nlohmann::json::parse(reply);
+                        const int req = j.value("req", 0);
+                        const std::string kind = j.value("kind", std::string());
+                        const std::string msg = j.value("msg", std::string());
+                        if (req != 0 && req == detailReq_) {
+                            detailReq_ = 0;
+                            ApplyDetailReply(reply);
+                        } else if (kind == "backup" && req == backupReq_) {
+                            backupReq_ = 0;
+                            dataMsg_ = msg;
+                            Toast(msg);
+                        } else if (kind == "restore" && req == restoreReqId_) {
+                            restoreReqId_ = 0;
+                            dataMsg_ = msg;
+                            Toast(msg);
+                            if (j.value("ok", false)) {
+                                rulesSynced_ = false;
+                                lastRulesSync_ = 0;
+                                client_.Send("{\"cmd\":\"get_rules\"}");
+                            }
+                        }
+                    } catch (...) {
+                    }
+                }
             }
         }
     } else if (runtime_) {
@@ -118,6 +167,33 @@ void App::Tick() {
             lastModelTick_ = now_;
             runtime_->FillSnapshot(snap_.get(), now_);
             FromSnapshot(*snap_);
+        }
+    }
+    // 详情页数据刷新（本地直接查询，远程走管道）。
+    if (detailKind_ != 0 && (now_ - detailTick_ >= 600ull || detailTick_ == 0)) {
+        detailTick_ = now_;
+        if (remote_) {
+            if (detailReq_ == 0 && client_.Connected()) {
+                nlohmann::json j;
+                j["cmd"] = detailKind_ == 1 ? "app_detail" : "ip_detail";
+                if (detailKind_ == 1) j["ident"] = detailKey_;
+                else j["ip"] = detailKey_;
+                j["req"] = ++reqSeq_;
+                detailReq_ = reqSeq_;
+                SendCmd(j.dump());
+            }
+        } else if (runtime_) {
+            ApplyDetailReply(detailKind_ == 1 ? runtime_->AppDetailJson(detailKey_)
+                                              : runtime_->IpDetailJson(detailKey_));
+        }
+    }
+    // 规则页停留时定期同步命中计数。
+    if (page_ == 5 && detailKind_ == 0 && rulesSynced_ && now_ - lastRulesSync_ >= 2000ull) {
+        lastRulesSync_ = now_;
+        if (remote_) {
+            if (client_.Connected()) SendCmd("{\"cmd\":\"get_rules\"}");
+        } else if (runtime_) {
+            ApplyRulesText(runtime_->RulesJson());
         }
     }
     HandleTray();
@@ -164,6 +240,20 @@ void App::FromSnapshot(const UiSnapshot& s) {
     m.peakTx = s.peakTxRate;
     m.trafficDropped = s.trafficDropped;
     m.dnsHosts = s.dnsHosts;
+    m.histReady = s.histReady != 0;
+    m.histDbBytes = s.histDbBytes;
+    m.histDays = s.histDays;
+    m.todayRx = s.todayRx;
+    m.todayTx = s.todayTx;
+    m.weekRx = s.weekRx;
+    m.weekTx = s.weekTx;
+    m.monthRx = s.monthRx;
+    m.monthTx = s.monthTx;
+    {
+        const int dn = static_cast<int>(s.histDailyCount < 30 ? s.histDailyCount : 30);
+        m.histDailyRx.assign(s.histDailyRx, s.histDailyRx + dn);
+        m.histDailyTx.assign(s.histDailyTx, s.histDailyTx + dn);
+    }
     const int hn = static_cast<int>(s.histCount < SNAP_HIST ? s.histCount : SNAP_HIST);
     m.histRx.assign(s.histRx, s.histRx + hn);
     m.histTx.assign(s.histTx, s.histTx + hn);
@@ -186,6 +276,10 @@ void App::FromSnapshot(const UiSnapshot& s) {
         r.rxRate = a.rxRate;
         r.denied = a.denied;
         r.lastTick = a.lastTick;
+        for (int k = 0; k < SNAP_SPARK; ++k) {
+            r.sparkRx[k] = a.sparkRx[k];
+            r.sparkTx[k] = a.sparkTx[k];
+        }
         m.apps.push_back(std::move(r));
     }
     m.ips.reserve(s.ipCount);
@@ -280,6 +374,7 @@ void App::SortModel() {
         case 7: cmp = CmpNum(a.tx, b.tx); break;
         case 8: cmp = CmpNum(a.denied, b.denied); break;
         case 9: cmp = CmpNum(a.lastTick, b.lastTick); break;
+        case 10: cmp = CmpNum(a.rxRate + a.txRate, b.rxRate + b.txRate); break;
         default: cmp = CmpNum(a.rx, b.rx); break;
         }
         return desc ? (cmp > 0) : (cmp < 0);
@@ -345,7 +440,7 @@ void App::PushRules() {
         SendCmd(j.dump());
     } else if (runtime_) {
         std::string err;
-        if (!runtime_->ReplaceRulesJson(json, &err)) Toast("规则保存失败：" + err);
+        if (!runtime_->ReplaceRulesJson(json, &err)) Toast(TR("规则保存失败：") + err);
     }
 }
 
@@ -385,7 +480,7 @@ void App::DoEmergency() {
 void App::DoReset() {
     if (remote_) SendCmd("{\"cmd\":\"reset\"}");
     else if (runtime_) runtime_->ResetStats();
-    Toast("统计已清空");
+    Toast(TR("统计已清空"));
 }
 
 void App::DoSetResolve(bool on) {
@@ -399,7 +494,448 @@ void App::DoSetResolve(bool on) {
     }
     model_.resolveHostnames = on;
     if (!on) model_.ipHost.clear();
-    Toast(on ? "已开启域名解析" : "已关闭域名解析，仅显示 IP");
+    Toast(on ? TR("已开启域名解析") : TR("已关闭域名解析，仅显示 IP"));
+}
+
+void App::LoadUiPrefs() {
+    std::string text, err;
+    const std::string file = (std::filesystem::path(uiPaths_.root) / "ui.json").string();
+    if (Store::ReadText(file, &text, &err)) {
+        try {
+            const nlohmann::json j = nlohmann::json::parse(text);
+            theme_ = j.value("theme", 0) == 1 ? 1 : 0;
+            const std::string l = j.value("lang", std::string("zh"));
+            lang_ = (l == "en") ? 1 : 0;
+        } catch (...) {
+        }
+    }
+    ui::SetTheme(theme_);
+    SetLang(lang_ == 1 ? Lang::En : Lang::Zh);
+}
+
+void App::SaveUiPrefs() {
+    nlohmann::json j;
+    j["theme"] = theme_;
+    j["lang"] = lang_ == 1 ? "en" : "zh";
+    std::string err;
+    Store::AtomicWrite((std::filesystem::path(uiPaths_.root) / "ui.json").string(), j.dump(2), &err);
+}
+
+void App::DoSetTheme(int theme) {
+    theme_ = (theme == 1) ? 1 : 0;
+    ui::SetTheme(theme_);
+    themeChanged_ = true;
+    SaveUiPrefs();
+    Toast(theme_ == 1 ? TR("已切换到浅色主题") : TR("已切换到深色主题"));
+}
+
+void App::DoSetLang(int lang) {
+    lang_ = (lang == 1) ? 1 : 0;
+    SetLang(lang_ == 1 ? Lang::En : Lang::Zh);
+    SaveUiPrefs();
+    Toast(lang_ == 1 ? TR("Language: English") : TR("语言：简体中文"));
+}
+
+void App::DoBackup() {
+    if (backupPath_.empty()) {
+        Toast(TR("请先填写备份文件路径"));
+        return;
+    }
+    dataMsg_ = TR("正在备份…");
+    if (remote_) {
+        nlohmann::json j;
+        j["cmd"] = "backup";
+        j["path"] = backupPath_;
+        j["req"] = ++reqSeq_;
+        backupReq_ = reqSeq_;
+        SendCmd(j.dump());
+    } else if (runtime_) {
+        std::string msg;
+        runtime_->BackupTo(backupPath_, &msg);
+        dataMsg_ = msg;
+        Toast(msg);
+    } else {
+        dataMsg_ = TR("当前没有可用的数据源");
+    }
+}
+
+void App::DoRestore() {
+    if (backupPath_.empty()) {
+        Toast(TR("请先填写备份文件路径"));
+        return;
+    }
+    if (!restoreArmed_ || now_ > restoreArmUntil_) {
+        restoreArmed_ = true;
+        restoreArmUntil_ = now_ + 6000ull;
+        Toast(TR("再次点击「恢复」确认：将覆盖当前配置、规则与历史数据"));
+        return;
+    }
+    restoreArmed_ = false;
+    dataMsg_ = TR("正在恢复…");
+    if (remote_) {
+        nlohmann::json j;
+        j["cmd"] = "restore";
+        j["path"] = backupPath_;
+        j["req"] = ++reqSeq_;
+        restoreReqId_ = reqSeq_;
+        SendCmd(j.dump());
+    } else if (runtime_) {
+        std::string msg;
+        runtime_->RestoreFrom(backupPath_, &msg);
+        dataMsg_ = msg;
+        Toast(msg);
+        rulesSynced_ = false;
+        lastRulesSync_ = 0;
+        LoadUiPrefs();
+    } else {
+        dataMsg_ = TR("当前没有可用的数据源");
+    }
+}
+
+void App::DoExport(bool json) {
+    std::string path = exportPath_;
+    if (path.empty()) {
+        Toast(TR("请先填写导出文件路径"));
+        return;
+    }
+    {
+        // 扩展名自动校正：CSV/JSON 各自匹配，避免 JSON 内容写进 .csv 文件。
+        const std::size_t dot = path.find_last_of('.');
+        const std::size_t slash = path.find_last_of("/\\");
+        const bool hasExt = dot != std::string::npos && (slash == std::string::npos || dot > slash);
+        if (!json) {
+            if (!hasExt) path += ".csv";
+            else if (path.compare(dot, path.size() - dot, ".json") == 0) path = path.substr(0, dot) + ".csv";
+        } else {
+            if (!hasExt) path += ".json";
+            else if (path.compare(dot, path.size() - dot, ".csv") == 0) path = path.substr(0, dot) + ".json";
+        }
+    }
+    const std::string bom = "\xEF\xBB\xBF";
+    std::string out;
+    if (json) {
+        nlohmann::json j;
+        j["format"] = "simplesnitch-stats";
+        j["version"] = 1;
+        j["generatedAt"] = static_cast<std::uint64_t>(std::time(nullptr));
+        nlohmann::json sum;
+        sum["rxRate"] = model_.rxRate;
+        sum["txRate"] = model_.txRate;
+        sum["totalRx"] = model_.totalRx;
+        sum["totalTx"] = model_.totalTx;
+        sum["tcpRx"] = model_.tcpRx;
+        sum["tcpTx"] = model_.tcpTx;
+        sum["udpRx"] = model_.udpRx;
+        sum["udpTx"] = model_.udpTx;
+        sum["allowedFlows"] = model_.allowed;
+        sum["deniedFlows"] = model_.denied;
+        sum["pending"] = model_.pending;
+        sum["activeConns"] = model_.activeConns;
+        sum["peakRxRate"] = model_.peakRx;
+        sum["peakTxRate"] = model_.peakTx;
+        j["summary"] = sum;
+        nlohmann::json apps = nlohmann::json::array();
+        for (const AppRow& a : model_.apps) {
+            nlohmann::json x;
+            x["name"] = a.name;
+            x["path"] = a.path;
+            x["pid"] = a.pid;
+            x["rx"] = a.rx;
+            x["tx"] = a.tx;
+            x["rxRate"] = a.rxRate;
+            x["txRate"] = a.txRate;
+            x["denied"] = a.denied;
+            x["connections"] = a.live;
+            x["targets"] = a.ips;
+            x["topPort"] = a.topPort;
+            apps.push_back(x);
+        }
+        j["apps"] = apps;
+        nlohmann::json ips = nlohmann::json::array();
+        for (const IpRow& a : model_.ips) {
+            nlohmann::json x;
+            x["ip"] = a.ip;
+            x["host"] = a.host;
+            x["rx"] = a.rx;
+            x["tx"] = a.tx;
+            x["denied"] = a.denied;
+            x["apps"] = a.apps;
+            x["topPort"] = a.topPort;
+            ips.push_back(x);
+        }
+        j["targets"] = ips;
+        nlohmann::json ports = nlohmann::json::array();
+        for (const PortRow& a : model_.ports) {
+            nlohmann::json x;
+            x["port"] = a.port;
+            x["apps"] = a.apps;
+            x["rx"] = a.rx;
+            x["tx"] = a.tx;
+            x["tcpBytes"] = a.tcpBytes;
+            x["udpBytes"] = a.udpBytes;
+            x["denied"] = a.denied;
+            ports.push_back(x);
+        }
+        j["ports"] = ports;
+        nlohmann::json conns = nlohmann::json::array();
+        for (const ConnItem& c : model_.conns) {
+            nlohmann::json x;
+            x["program"] = c.name;
+            x["pid"] = c.pid;
+            x["proto"] = c.proto == 17 ? "UDP" : "TCP";
+            x["remoteAddress"] = c.raddr;
+            x["remotePort"] = c.rport;
+            x["localAddress"] = c.laddr;
+            x["localPort"] = c.lport;
+            x["state"] = TR(TcpStateName(c.state));
+            conns.push_back(x);
+        }
+        j["connections"] = conns;
+        out = j.dump(2);
+    } else {
+        out = bom;
+        auto row = [&](const std::string& a, const std::string& b, const std::string& c) {
+            out += a + "," + b + "," + c + "\r\n";
+        };
+        auto q = [](const std::string& s) {
+            std::string r = "\"";
+            for (char c : s) {
+                if (c == '"') r += "\"\"";
+                else r += c;
+            }
+            r += "\"";
+            return r;
+        };
+        out += "section,metric,value\r\n";
+        row("summary", "totalRx", std::to_string(model_.totalRx));
+        row("summary", "totalTx", std::to_string(model_.totalTx));
+        row("summary", "rxRate", std::to_string(model_.rxRate));
+        row("summary", "txRate", std::to_string(model_.txRate));
+        row("summary", "tcpRx", std::to_string(model_.tcpRx));
+        row("summary", "tcpTx", std::to_string(model_.tcpTx));
+        row("summary", "udpRx", std::to_string(model_.udpRx));
+        row("summary", "udpTx", std::to_string(model_.udpTx));
+        row("summary", "allowedFlows", std::to_string(model_.allowed));
+        row("summary", "deniedFlows", std::to_string(model_.denied));
+        row("summary", "activeConns", std::to_string(model_.activeConns));
+        out += "\r\n";
+        out += "program,path,pid,rx,tx,rxRate,txRate,denied,connections,targets,topPort\r\n";
+        for (const AppRow& a : model_.apps) {
+            out += q(a.name) + "," + q(a.path) + "," + std::to_string(a.pid) + "," + std::to_string(a.rx) +
+                   "," + std::to_string(a.tx) + "," + std::to_string(a.rxRate) + "," +
+                   std::to_string(a.txRate) + "," + std::to_string(a.denied) + "," +
+                   std::to_string(a.live) + "," + std::to_string(a.ips) + "," +
+                   std::to_string(a.topPort) + "\r\n";
+        }
+        out += "\r\n";
+        out += "ip,host,rx,tx,denied,apps,topPort\r\n";
+        for (const IpRow& a : model_.ips) {
+            out += q(a.ip) + "," + q(a.host) + "," + std::to_string(a.rx) + "," + std::to_string(a.tx) +
+                   "," + std::to_string(a.denied) + "," + std::to_string(a.apps) + "," +
+                   std::to_string(a.topPort) + "\r\n";
+        }
+        out += "\r\n";
+        out += "port,apps,rx,tx,tcpBytes,udpBytes,denied\r\n";
+        for (const PortRow& a : model_.ports) {
+            out += std::to_string(a.port) + "," + std::to_string(a.apps) + "," + std::to_string(a.rx) + "," +
+                   std::to_string(a.tx) + "," + std::to_string(a.tcpBytes) + "," +
+                   std::to_string(a.udpBytes) + "," + std::to_string(a.denied) + "\r\n";
+        }
+        out += "\r\n";
+        out += "program,pid,proto,remoteAddress,remotePort,localAddress,localPort,state\r\n";
+        for (const ConnItem& c : model_.conns) {
+            out += q(c.name) + "," + std::to_string(c.pid) + "," + (c.proto == 17 ? "UDP" : "TCP") + "," +
+                   q(c.raddr) + "," + std::to_string(c.rport) + "," + q(c.laddr) + "," +
+                   std::to_string(c.lport) + "," + q(TR(TcpStateName(c.state))) + "\r\n";
+        }
+    }
+    std::ofstream f(path, std::ios::binary | std::ios::trunc);
+    if (!f) {
+        exportMsg_ = TR("导出失败：无法写入 ") + path;
+        Toast(exportMsg_);
+        return;
+    }
+    f.write(out.data(), static_cast<std::streamsize>(out.size()));
+    f.close();
+    if (!f) {
+        exportMsg_ = TR("导出失败：写入不完整");
+        Toast(exportMsg_);
+        return;
+    }
+    exportMsg_ = TR("已导出到 ") + path;
+    Toast(exportMsg_);
+}
+
+void App::OpenAppDetail(const std::string& ident) {
+    // 从目标详情跳转过来时记录返回位置；从连接页跳转则返回连接页。
+    if (detailKind_ == 2 && page_ == 3) {
+        detailBackPage_ = page_;
+        detailBackKind_ = detailKind_;
+        detailBackKey_ = detailKey_;
+    } else if (detailKind_ != 1) {
+        detailBackKind_ = 0;
+    }
+    page_ = 2;
+    detailKind_ = 1;
+    detailKey_ = ident;
+    detailReq_ = 0;
+    detailTick_ = 0;
+    appDetail_ = AppDetailData();
+    appDetailScroll_ = 0.0f;
+    RequestDetail(true);
+}
+
+void App::OpenIpDetail(const std::string& ip) {
+    if (detailKind_ == 1 && page_ == 2) {
+        detailBackPage_ = page_;
+        detailBackKind_ = detailKind_;
+        detailBackKey_ = detailKey_;
+    } else if (detailKind_ != 2) {
+        detailBackKind_ = 0;
+    }
+    page_ = 3;
+    detailKind_ = 2;
+    detailKey_ = ip;
+    detailReq_ = 0;
+    detailTick_ = 0;
+    ipDetail_ = IpDetailData();
+    ipDetailScroll_ = 0.0f;
+    RequestDetail(true);
+}
+
+void App::GoBackDetail() {
+    if (detailBackKind_ != 0) {
+        page_ = detailBackPage_;
+        detailKind_ = detailBackKind_;
+        detailKey_ = detailBackKey_;
+        detailBackKind_ = 0;
+        detailReq_ = 0;
+        detailTick_ = 0;
+        RequestDetail(true);
+        return;
+    }
+    detailKind_ = 0;
+}
+
+void App::RequestDetail(bool force) {
+    (void)force;
+    if (detailKind_ == 0) return;
+    detailTick_ = 0;
+    if (remote_) {
+        if (detailReq_ == 0 && client_.Connected()) {
+            nlohmann::json j;
+            j["cmd"] = detailKind_ == 1 ? "app_detail" : "ip_detail";
+            if (detailKind_ == 1) j["ident"] = detailKey_;
+            else j["ip"] = detailKey_;
+            j["req"] = ++reqSeq_;
+            detailReq_ = reqSeq_;
+            SendCmd(j.dump());
+        }
+    } else if (runtime_) {
+        ApplyDetailReply(detailKind_ == 1 ? runtime_->AppDetailJson(detailKey_)
+                                          : runtime_->IpDetailJson(detailKey_));
+    }
+}
+
+void App::ApplyDetailReply(const std::string& json) {
+    try {
+        const nlohmann::json j = nlohmann::json::parse(json);
+        const std::string kind = j.value("kind", std::string());
+        if (kind == "app_detail") {
+            AppDetailData d;
+            d.ok = j.value("ok", false);
+            d.name = j.value("name", std::string());
+            d.path = j.value("path", std::string());
+            d.pid = j.value("pid", 0u);
+            d.live = j.value("live", 0u);
+            d.tx = j.value("tx", 0ull);
+            d.rx = j.value("rx", 0ull);
+            d.txRate = j.value("txRate", 0ull);
+            d.rxRate = j.value("rxRate", 0ull);
+            d.denied = j.value("denied", 0ull);
+            d.flows = j.value("flows", 0ull);
+            if (j.contains("ips") && j.at("ips").is_array()) {
+                for (const auto& x : j.at("ips")) {
+                    DetailPair p;
+                    p.ip = x.value("ip", std::string());
+                    p.host = x.value("host", std::string());
+                    p.rx = x.value("rx", 0ull);
+                    p.tx = x.value("tx", 0ull);
+                    p.denied = x.value("denied", 0ull);
+                    p.rport = static_cast<std::uint16_t>(x.value("rport", 0));
+                    d.ips.push_back(std::move(p));
+                }
+            }
+            if (j.contains("ports") && j.at("ports").is_array()) {
+                for (const auto& x : j.at("ports")) {
+                    DetailPort p;
+                    p.port = static_cast<std::uint16_t>(x.value("port", 0));
+                    p.bytes = x.value("bytes", 0ull);
+                    d.ports.push_back(p);
+                }
+            }
+            if (j.contains("conns") && j.at("conns").is_array()) {
+                for (const auto& x : j.at("conns")) {
+                    DetailConn c;
+                    c.raddr = x.value("raddr", std::string());
+                    c.rport = static_cast<std::uint16_t>(x.value("rport", 0));
+                    c.lport = static_cast<std::uint16_t>(x.value("lport", 0));
+                    c.proto = static_cast<std::uint8_t>(x.value("proto", 0));
+                    c.state = static_cast<std::uint8_t>(x.value("state", 0));
+                    d.conns.push_back(std::move(c));
+                }
+            }
+            if (j.contains("history") && j.at("history").is_array()) {
+                for (const auto& x : j.at("history")) {
+                    d.hist.emplace_back(x.value("rx", 0ull), x.value("tx", 0ull));
+                }
+            }
+            appDetail_ = std::move(d);
+        } else if (kind == "ip_detail") {
+            IpDetailData d;
+            d.ok = j.value("ok", false);
+            d.ip = j.value("ip", std::string());
+            d.host = j.value("host", std::string());
+            d.tx = j.value("tx", 0ull);
+            d.rx = j.value("rx", 0ull);
+            d.txRate = j.value("txRate", 0ull);
+            d.rxRate = j.value("rxRate", 0ull);
+            d.denied = j.value("denied", 0ull);
+            if (j.contains("apps") && j.at("apps").is_array()) {
+                for (const auto& x : j.at("apps")) {
+                    DetailAppRef a;
+                    a.name = x.value("name", std::string());
+                    a.path = x.value("path", std::string());
+                    a.rx = x.value("rx", 0ull);
+                    a.tx = x.value("tx", 0ull);
+                    a.denied = x.value("denied", 0ull);
+                    d.apps.push_back(std::move(a));
+                }
+            }
+            if (j.contains("ports") && j.at("ports").is_array()) {
+                for (const auto& x : j.at("ports")) {
+                    DetailPort p;
+                    p.port = static_cast<std::uint16_t>(x.value("port", 0));
+                    p.bytes = x.value("bytes", 0ull);
+                    d.ports.push_back(p);
+                }
+            }
+            if (j.contains("conns") && j.at("conns").is_array()) {
+                for (const auto& x : j.at("conns")) {
+                    DetailConn c;
+                    c.name = x.value("name", std::string());
+                    c.pid = x.value("pid", 0u);
+                    c.rport = static_cast<std::uint16_t>(x.value("rport", 0));
+                    c.lport = static_cast<std::uint16_t>(x.value("lport", 0));
+                    c.proto = static_cast<std::uint8_t>(x.value("proto", 0));
+                    c.state = static_cast<std::uint8_t>(x.value("state", 0));
+                    d.conns.push_back(std::move(c));
+                }
+            }
+            ipDetail_ = std::move(d);
+        }
+    } catch (...) {
+    }
 }
 
 void App::DoAnswer(std::uint64_t token, int action, int kind, std::uint64_t ttl, bool narrow) {
@@ -433,7 +969,7 @@ void App::SetSilent(bool on) {
     silent_ = on;
     if (trayOk_) {
         tray_.SetSilent(on);
-        tray_.SetTip(on ? "SimpleSnitch（静默）" : "SimpleSnitch");
+        tray_.SetTip(on ? (std::string("SimpleSnitch") + TR("（静默）")).c_str() : "SimpleSnitch");
     }
     if (on) {
         preSilentMode_ = model_.mode;
@@ -453,15 +989,15 @@ void App::Toast(const std::string& msg) {
 void App::LaunchElevated(const wchar_t* args) {
     const std::wstring exe = ToWide(ExePathUtf8());
     if (exe.empty()) {
-        Toast("找不到程序路径");
+        Toast(TR("找不到程序路径"));
         return;
     }
     const HINSTANCE r = ShellExecuteW(nullptr, L"runas", exe.c_str(), args, nullptr, SW_SHOWNORMAL);
     if (reinterpret_cast<std::intptr_t>(r) <= 32) {
-        Toast("已取消或缺少管理员权限");
+        Toast(TR("已取消或缺少管理员权限"));
     } else {
         serviceBusy_ = true;
-        Toast("已请求管理员操作，请在弹出的窗口确认");
+        Toast(TR("已请求管理员操作，请在弹出的窗口确认"));
     }
 }
 
@@ -471,6 +1007,8 @@ std::string* App::FocusedText() {
     case ui::kIdSearchIps: return &searchIps_;
     case ui::kIdSearchConns: return &searchConns_;
     case ui::kIdIoPath: return &ioPath_;
+    case ui::kIdBackupPath: return &backupPath_;
+    case ui::kIdExportPath: return &exportPath_;
     default: return nullptr;
     }
 }
@@ -507,6 +1045,10 @@ void App::OnText(const char* utf8) {
 void App::OnKey(int sdlKey, bool ctrl, bool shift) {
     (void)ctrl;
     (void)shift;
+    if (sdlKey == SDLK_ESCAPE && focusId_ == 0 && detailKind_ != 0) {
+        GoBackDetail();
+        return;
+    }
     if (focusId_ == 0) return;
     std::string* s = FocusedText();
     if (!s) {
@@ -556,12 +1098,10 @@ std::string App::FmtNum(std::uint64_t v) {
 std::string App::FmtAgo(std::uint64_t tick, std::uint64_t now) {
     if (tick == 0 || now <= tick) return "-";
     const std::uint64_t s = (now - tick) / 1000ull;
-    char buf[32];
-    if (s < 60ull) std::snprintf(buf, sizeof(buf), "%llu 秒前", static_cast<unsigned long long>(s));
-    else if (s < 3600ull) std::snprintf(buf, sizeof(buf), "%llu 分钟前", static_cast<unsigned long long>(s / 60ull));
-    else if (s < 86400ull) std::snprintf(buf, sizeof(buf), "%llu 小时前", static_cast<unsigned long long>(s / 3600ull));
-    else std::snprintf(buf, sizeof(buf), "%llu 天前", static_cast<unsigned long long>(s / 86400ull));
-    return std::string(buf);
+    if (s < 60ull) return std::to_string(s) + TR(" 秒前");
+    if (s < 3600ull) return std::to_string(s / 60ull) + TR(" 分钟前");
+    if (s < 86400ull) return std::to_string(s / 3600ull) + TR(" 小时前");
+    return std::to_string(s / 86400ull) + TR(" 天前");
 }
 
 std::string App::Lower(std::string s) {
@@ -576,20 +1116,20 @@ bool App::Contains(const std::string& hay, const std::string& needle) {
     return Lower(hay).find(Lower(needle)) != std::string::npos;
 }
 
-const char* App::ModeName(int m) {
+std::string App::ModeName(int m) {
     static const char* const k[5] = { "弹窗询问", "静默放行", "静默拒绝", "只观察", "关闭" };
-    return (m >= 0 && m < 5) ? k[m] : "?";
+    return (m >= 0 && m < 5) ? TR(k[m]) : std::string("?");
 }
 
-const char* App::BackendHint(int state) {
+std::string App::BackendHint(int state) {
     switch (state) {
-    case 0: return "拦截工作中";
-    case 1: return "需要管理员权限才能拦截";
-    case 2: return "后端组件缺失";
-    case 3: return "后端初始化失败";
-    case 4: return "驱动未通过签名策略";
-    case 5: return "已有实例占用";
-    default: return "已停止";
+    case 0: return TR("拦截工作中");
+    case 1: return TR("需要管理员权限才能拦截");
+    case 2: return TR("后端组件缺失");
+    case 3: return TR("后端初始化失败");
+    case 4: return TR("驱动未通过签名策略");
+    case 5: return TR("已有实例占用");
+    default: return TR("已停止");
     }
 }
 
@@ -668,8 +1208,8 @@ bool App::Button(Painter& p, int id, float x, float y, float w, float h, const s
 }
 
 void App::Card(Painter& p, float x, float y, float w, float h) {
-    p.FillRoundRect(x, y, w, h, 14.0f, ui::kCard);
-    p.StrokeRoundRect(x, y, w, h, 14.0f, 1.0f, ui::kBorder);
+    p.FillRoundRect(x, y, w, h, 14.0f, kCard);
+    p.StrokeRoundRect(x, y, w, h, 14.0f, 1.0f, kBorder);
 }
 
 void App::Chip(Painter& p, float x, float y, const std::string& label, Color fg, Color bg) {
@@ -681,7 +1221,7 @@ void App::Chip(Painter& p, float x, float y, const std::string& label, Color fg,
 void App::Toggle(Painter& p, int id, float x, float y, bool on, bool* changed) {
     const float w = 34.0f, h = 18.0f;
     const bool clicked = Clickable(id, x - 4.0f, y - 4.0f, w + 8.0f, h + 8.0f);
-    p.FillRoundRect(x, y, w, h, h * 0.5f, on ? ui::kAccent : Hex(0x2A3548));
+    p.FillRoundRect(x, y, w, h, h * 0.5f, on ? kAccent : kToggleOff);
     const float kx = on ? (x + w - h + 2.0f) : (x + 2.0f);
     p.FillCircle(kx + h * 0.5f - 2.0f, y + h * 0.5f, h * 0.5f - 2.2f, Hex(0xFFFFFF));
     if (clicked && changed) *changed = true;
@@ -703,20 +1243,20 @@ void App::TextField(Painter& p, int id, float x, float y, float w, float h, std:
         }
     }
     const bool focused = (focusId_ == id);
-    p.FillRoundRect(x, y, w, h, 9.0f, ui::kSurface2);
-    p.StrokeRoundRect(x, y, w, h, 9.0f, 1.0f, focused ? ui::kAccent : (hit ? ui::kBorderHi : ui::kBorder));
+    p.FillRoundRect(x, y, w, h, 9.0f, kSurface2);
+    p.StrokeRoundRect(x, y, w, h, 9.0f, 1.0f, focused ? kAccent : (hit ? kBorderHi : kBorder));
     const float ix = x + 14.0f, iy = y + h * 0.5f - 1.0f;
-    p.Ring(ix, iy, 4.5f, 1.4f, focused ? ui::kAccent : ui::kFaint);
-    p.Line(ix + 3.2f, iy + 3.2f, ix + 6.5f, iy + 6.5f, 1.6f, focused ? ui::kAccent : ui::kFaint);
+    p.Ring(ix, iy, 4.5f, 1.4f, focused ? kAccent : kFaint);
+    p.Line(ix + 3.2f, iy + 3.2f, ix + 6.5f, iy + 6.5f, 1.6f, focused ? kAccent : kFaint);
     const float ty = y + (h - p.TextHeight(Font::Body)) * 0.5f;
     const float tx = x + 28.0f;
     if (text->empty()) {
-        p.DrawText(Font::Body, hint, tx, ty, ui::kFaint);
+        p.DrawText(Font::Body, hint, tx, ty, kFaint);
     } else {
         const std::string shown = p.Fit(Font::Body, *text, w - 40.0f);
-        const float tw = p.DrawText(Font::Body, shown, tx, ty, ui::kText);
+        const float tw = p.DrawText(Font::Body, shown, tx, ty, kText);
         if (focused && shown == *text && (now_ % 1000ull) < 620ull) {
-            p.FillRect(tx + tw + 1.5f, y + 8.0f, 1.5f, h - 16.0f, ui::kAccent);
+            p.FillRect(tx + tw + 1.5f, y + 8.0f, 1.5f, h - 16.0f, kAccent);
         }
     }
 }
@@ -725,19 +1265,19 @@ void App::StatCard(Painter& p, float x, float y, float w, float h, const std::st
                    const std::string& value, const std::string& sub, Color dot) {
     Card(p, x, y, w, h);
     p.FillCircle(x + 18.0f, y + 19.0f, 3.2f, dot);
-    p.DrawText(Font::Small, label, x + 28.0f, y + 11.0f, ui::kDim);
-    p.DrawText(Font::Hero, value, x + 16.0f, y + 30.0f, ui::kText);
-    p.DrawText(Font::Small, sub, x + 16.0f, y + h - 24.0f, ui::kFaint);
+    p.DrawText(Font::Small, label, x + 28.0f, y + 11.0f, kDim);
+    p.DrawText(Font::Hero, value, x + 16.0f, y + 30.0f, kText);
+    p.DrawText(Font::Small, sub, x + 16.0f, y + h - 24.0f, kFaint);
 }
 
 void App::Scrollbar(Painter& p, float x, float y, float h, float content, float view, float scroll) {
     if (content <= view || view <= 0.0f) return;
     const float trackX = x - 8.0f;
-    p.FillRoundRect(trackX, y, 4.0f, h, 2.0f, WithA(ui::kBorder, 160));
+    p.FillRoundRect(trackX, y, 4.0f, h, 2.0f, WithA(kBorder, 160));
     const float th = h * (view / content);
     const float maxScroll = content - view;
     const float ty = y + (h - th) * (maxScroll > 0.0f ? (scroll / maxScroll) : 0.0f);
-    p.FillRoundRect(trackX, ty, 4.0f, th < 18.0f ? 18.0f : th, 2.0f, ui::kBorderHi);
+    p.FillRoundRect(trackX, ty, 4.0f, th < 18.0f ? 18.0f : th, 2.0f, kBorderHi);
 }
 
 // ---------------- 图标 ----------------
@@ -776,8 +1316,8 @@ void App::DrawIcon(Painter& p, int which, float cx, float cy, Color c) {
             { cx, cy + 8.0f }, { cx - 7.0f, cy + 1.0f }, { cx - 7.0f, cy - 5.0f },
         };
         p.FillPolygon(pts, c);
-        p.Line(cx - 3.0f, cy - 0.5f, cx - 0.8f, cy + 2.0f, 1.5f, ui::kSidebar);
-        p.Line(cx - 0.8f, cy + 2.0f, cx + 3.4f, cy - 2.6f, 1.5f, ui::kSidebar);
+        p.Line(cx - 3.0f, cy - 0.5f, cx - 0.8f, cy + 2.0f, 1.5f, kSidebar);
+        p.Line(cx - 0.8f, cy + 2.0f, cx + 3.4f, cy - 2.6f, 1.5f, kSidebar);
         break;
     }
     default:
@@ -795,13 +1335,13 @@ void App::DrawIcon(Painter& p, int which, float cx, float cy, Color c) {
 
 void App::RenderSidebar(Painter& p, float w, float h) {
     (void)w;
-    p.FillRect(0, 0, ui::kSidebarW, h, ui::kSidebar);
-    p.FillRect(ui::kSidebarW - 1.0f, 0, 1.0f, h, ui::kBorder);
+    p.FillRect(0, 0, ui::kSidebarW, h, kSidebar);
+    p.FillRect(ui::kSidebarW - 1.0f, 0, 1.0f, h, kBorder);
 
-    p.FillRoundRect(18.0f, 20.0f, 32.0f, 32.0f, 10.0f, ui::kAccent);
+    p.FillRoundRect(18.0f, 20.0f, 32.0f, 32.0f, 10.0f, kAccent);
     p.DrawTextCenter(Font::Large, "S", 34.0f, 26.0f, Rgba(255, 255, 255));
-    p.DrawText(Font::Medium, "SimpleSnitch", 60.0f, 22.0f, ui::kText);
-    p.DrawText(Font::Small, "流量与连接监视器", 60.0f, 42.0f, ui::kFaint);
+    p.DrawText(Font::Medium, "SimpleSnitch", 60.0f, 22.0f, kText);
+    p.DrawText(Font::Small, p.Fit(Font::Small, TR("流量与连接监视器"), ui::kSidebarW - 68.0f), 60.0f, 42.0f, kFaint);
 
     static const char* const kNav[7] = { "概览", "统计", "应用", "目标", "连接", "规则", "设置" };
     for (int i = 0; i < 7; ++i) {
@@ -810,40 +1350,42 @@ void App::RenderSidebar(Painter& p, float w, float h) {
         const bool active = (page_ == i);
         const bool hit = Hover(x, y, ww, hh);
         if (active) {
-            p.FillRoundRect(x, y, ww, hh, 9.0f, ui::kSurface2);
-            p.FillRoundRect(x, y + 10.0f, 3.0f, 18.0f, 1.5f, ui::kAccent);
+            p.FillRoundRect(x, y, ww, hh, 9.0f, kSurface2);
+            p.FillRoundRect(x, y + 10.0f, 3.0f, 18.0f, 1.5f, kAccent);
         } else if (hit) {
-            p.FillRoundRect(x, y, ww, hh, 9.0f, ui::kCard);
+            p.FillRoundRect(x, y, ww, hh, 9.0f, kCard);
         }
         if (Clickable(ui::kIdNav + i, x, y, ww, hh)) {
             if (page_ != i) {
                 page_ = i;
+                detailKind_ = 0;
+                detailBackKind_ = 0;
                 focusId_ = 0;
                 modeOpen_ = false;
                 pageEnterTick_ = now_;
             }
         }
-        const Color fg = active ? ui::kText : (hit ? ui::kText : ui::kDim);
-        DrawIcon(p, i, x + 24.0f, y + hh * 0.5f, active ? ui::kAccent : fg);
+        const Color fg = active ? kText : (hit ? kText : kDim);
+        DrawIcon(p, i, x + 24.0f, y + hh * 0.5f, active ? kAccent : fg);
         const float ty = y + (hh - p.TextHeight(Font::Medium)) * 0.5f;
-        p.DrawText(Font::Medium, kNav[i], x + 44.0f, ty, fg);
+        p.DrawText(Font::Medium, TR(kNav[i]), x + 44.0f, ty, fg);
     }
 
     const float by = h - 84.0f;
-    p.FillRoundRect(12.0f, by, ui::kSidebarW - 24.0f, 64.0f, 12.0f, ui::kCard);
-    p.StrokeRoundRect(12.0f, by, ui::kSidebarW - 24.0f, 64.0f, 12.0f, 1.0f, ui::kBorder);
+    p.FillRoundRect(12.0f, by, ui::kSidebarW - 24.0f, 64.0f, 12.0f, kCard);
+    p.StrokeRoundRect(12.0f, by, ui::kSidebarW - 24.0f, 64.0f, 12.0f, 1.0f, kBorder);
     const bool ok = (model_.backendState == 0);
     const bool noPerm = (model_.backendState == 1);
-    const Color dot = ok ? ui::kAllow : (noPerm ? ui::kWarn : ui::kDeny);
+    const Color dot = ok ? kAllow : (noPerm ? kWarn : kDeny);
     p.FillCircle(28.0f, by + 22.0f, 4.0f, dot);
-    p.DrawText(Font::Medium, ok ? "防护中" : (noPerm ? "仅观察（未提权）" : "未在拦截"), 40.0f, by + 12.0f,
-               ui::kText);
+    p.DrawText(Font::Medium, ok ? TR("防护中") : (noPerm ? TR("仅观察（未提权）") : TR("未在拦截")), 40.0f, by + 12.0f,
+               kText);
     std::string sub;
-    if (demo_) sub = "演示数据 · 界面预览";
-    else if (remote_) sub = "后台服务 · 已连接";
-    else if (model_.elevated) sub = "本机运行 · 管理员";
-    else sub = "本机运行 · 普通权限";
-    p.DrawText(Font::Small, sub, 20.0f, by + 38.0f, ui::kFaint);
+    if (demo_) sub = TR("演示数据 · 界面预览");
+    else if (remote_) sub = TR("后台服务 · 已连接");
+    else if (model_.elevated) sub = TR("本机运行 · 管理员");
+    else sub = TR("本机运行 · 普通权限");
+    p.DrawText(Font::Small, sub, 20.0f, by + 38.0f, kFaint);
 }
 
 void App::RenderHeader(Painter& p, float x, float w, float h) {
@@ -858,29 +1400,31 @@ void App::RenderHeader(Painter& p, float x, float w, float h) {
         "放行与拦截规则",
         "后台服务、流量解析、启动项与规则导入导出",
     };
-    p.DrawText(Font::Title, kTitle[page_], x, 20.0f, ui::kText);
-    p.DrawText(Font::Small, kSub[page_], x, 50.0f, ui::kFaint);
+    p.DrawText(Font::Title, TR(kTitle[page_]), x, 20.0f, kText);
+    p.DrawText(Font::Small, TR(kSub[page_]), x, 50.0f, kFaint);
 
     const float right = w - 24.0f;
     const float bw = 52.0f, bh = 32.0f, by = 24.0f;
     if (model_.paused) {
-        if (Button(p, ui::kIdPause, right - bw, by, bw, bh, "继续", ui::kWarn, Hex(0x1A1406), false)) {
+        if (Button(p, ui::kIdPause, right - bw, by, bw, bh, TR("继续"), kWarn, kOnWarn, false)) {
             TogglePause();
         }
     } else {
-        if (Button(p, ui::kIdPause, right - bw, by, bw, bh, "暂停", ui::kText, ui::kDim, true)) {
+        if (Button(p, ui::kIdPause, right - bw, by, bw, bh, TR("暂停"), kText, kDim, true)) {
             TogglePause();
         }
     }
     const float ex = right - bw - 8.0f - bw;
     if (model_.emergencyLeftSec > 0) {
         char lab[24];
-        std::snprintf(lab, sizeof(lab), "解除 %d", model_.emergencyLeftSec);
-        if (Button(p, ui::kIdEmergency, ex, by, bw, bh, lab, ui::kWarn, Hex(0x1A1406), false)) Emergency();
+        std::snprintf(lab, sizeof(lab), "%s %d", TR("解除").c_str(), model_.emergencyLeftSec);
+        if (Button(p, ui::kIdEmergency, ex, by, bw, bh, lab, kWarn, kOnWarn, false)) Emergency();
     } else {
-        if (Button(p, ui::kIdEmergency, ex, by, bw, bh, "应急", ui::kWarn, ui::kWarn, true)) Emergency();
+        if (Button(p, ui::kIdEmergency, ex, by, bw, bh, TR("应急"), kWarn, kWarn, true)) Emergency();
     }
-    const float mw = 126.0f;
+    const std::string modeLabel = ModeName(model_.mode);
+    float mw = p.TextWidth(Font::Medium, modeLabel) + 52.0f;
+    if (mw < 126.0f) mw = 126.0f;
     const float mx = ex - 8.0f - mw;
     modeBtnX_ = mx;
     modeBtnY_ = by;
@@ -888,20 +1432,20 @@ void App::RenderHeader(Painter& p, float x, float w, float h) {
     modeBtnH_ = bh;
     const bool mhit = Hover(mx, by, mw, bh);
     if (Clickable(ui::kIdModeBtn, mx, by, mw, bh)) modeOpen_ = !modeOpen_;
-    p.FillRoundRect(mx, by, mw, bh, 8.0f, modeOpen_ ? ui::kSurface2 : (mhit ? ui::kCardHover : ui::kCard));
-    p.StrokeRoundRect(mx, by, mw, bh, 8.0f, 1.0f, modeOpen_ ? ui::kAccent : (mhit ? ui::kBorderHi : ui::kBorder));
+    p.FillRoundRect(mx, by, mw, bh, 8.0f, modeOpen_ ? kSurface2 : (mhit ? kCardHover : kCard));
+    p.StrokeRoundRect(mx, by, mw, bh, 8.0f, 1.0f, modeOpen_ ? kAccent : (mhit ? kBorderHi : kBorder));
     p.FillCircle(mx + 15.0f, by + bh * 0.5f, 3.2f,
-                 model_.mode == 1 ? ui::kAllow : (model_.mode == 2 ? ui::kDeny : (model_.mode == 3 ? ui::kAccent : ui::kWarn)));
+                 model_.mode == 1 ? kAllow : (model_.mode == 2 ? kDeny : (model_.mode == 3 ? kAccent : kWarn)));
     const float mty = by + (bh - p.TextHeight(Font::Medium)) * 0.5f;
-    p.DrawText(Font::Medium, ModeName(model_.mode), mx + 26.0f, mty, ui::kText);
+    p.DrawText(Font::Medium, modeLabel, mx + 26.0f, mty, kText);
     const float ax = mx + mw - 16.0f, ay = by + bh * 0.5f - 1.0f;
-    p.Line(ax - 4.0f, ay - 1.5f, ax, ay + 2.5f, 1.5f, ui::kDim);
-    p.Line(ax, ay + 2.5f, ax + 4.0f, ay - 1.5f, 1.5f, ui::kDim);
+    p.Line(ax - 4.0f, ay - 1.5f, ax, ay + 2.5f, 1.5f, kDim);
+    p.Line(ax, ay + 2.5f, ax + 4.0f, ay - 1.5f, 1.5f, kDim);
 
     const bool ok = (model_.backendState == 0);
     const bool noPerm = (model_.backendState == 1);
-    const char* stext = ok ? "防护中" : (noPerm ? "仅观察" : "未拦截");
-    const Color scol = ok ? ui::kAllow : (noPerm ? ui::kWarn : ui::kDeny);
+    const std::string stext = ok ? TR("防护中") : (noPerm ? TR("仅观察") : TR("未拦截"));
+    const Color scol = ok ? kAllow : (noPerm ? kWarn : kDeny);
     const float sw = p.TextWidth(Font::Small, stext) + 34.0f;
     const float sx = mx - 10.0f - sw;
     p.FillRoundRect(sx, by + 2.0f, sw, 28.0f, 14.0f, WithA(scol, 30));
@@ -918,23 +1462,23 @@ void App::RenderModePopup(Painter& p, float x, float y, float w) {
         modeOpen_ = false;
         return;
     }
-    p.FillRoundRect(x, y + 3.0f, w, h, 12.0f, Rgba(0, 0, 0, 90));
-    p.FillRoundRect(x, y, w, h, 12.0f, ui::kCard);
-    p.StrokeRoundRect(x, y, w, h, 12.0f, 1.0f, ui::kBorderHi);
+    p.FillRoundRect(x, y + 3.0f, w, h, 12.0f, kShadow);
+    p.FillRoundRect(x, y, w, h, 12.0f, kCard);
+    p.StrokeRoundRect(x, y, w, h, 12.0f, 1.0f, kBorderHi);
     for (int i = 0; i < n; ++i) {
         const float ry = y + 6.0f + i * rowH;
         const bool hit = Hover(x + 6.0f, ry, w - 12.0f, rowH - 2.0f);
-        if (hit) p.FillRoundRect(x + 6.0f, ry, w - 12.0f, rowH - 2.0f, 8.0f, ui::kSurface2);
+        if (hit) p.FillRoundRect(x + 6.0f, ry, w - 12.0f, rowH - 2.0f, 8.0f, kSurface2);
         if (Clickable(ui::kIdModeOpt + i, x + 6.0f, ry, w - 12.0f, rowH - 2.0f)) {
             DoSetMode(i);
             modeOpen_ = false;
         }
-        const Color dot = i == 1 ? ui::kAllow : (i == 2 ? ui::kDeny : (i == 3 ? ui::kAccent : ui::kWarn));
+        const Color dot = i == 1 ? kAllow : (i == 2 ? kDeny : (i == 3 ? kAccent : kWarn));
         p.FillCircle(x + 22.0f, ry + rowH * 0.5f - 1.0f, 3.2f, dot);
         p.DrawText(Font::Medium, ModeName(i), x + 34.0f, ry + (rowH - p.TextHeight(Font::Medium)) * 0.5f - 1.0f,
-                   i == model_.mode ? ui::kText : ui::kDim);
+                   i == model_.mode ? kText : kDim);
         if (i == model_.mode) {
-            p.FillCircle(x + w - 18.0f, ry + rowH * 0.5f - 1.0f, 3.0f, ui::kAccent);
+            p.FillCircle(x + w - 18.0f, ry + rowH * 0.5f - 1.0f, 3.0f, kAccent);
         }
     }
 }
@@ -948,7 +1492,7 @@ void App::Render(Painter* p, float w, float h) {
     hand_ = false;
     hoverId_ = 0;
 
-    p->Clear(ui::kBg);
+    p->Clear(kBg);
     RenderSidebar(*p, w, h);
     const float x0 = ui::kSidebarW + 28.0f;
     const float cw = w - x0 - 24.0f;
@@ -958,31 +1502,31 @@ void App::Render(Painter* p, float w, float h) {
     bannerGood_ = false;
     if (remote_ && !client_.Connected()) {
         bannerShown_ = true;
-        bannerText_ = "后台服务未连接，正在重试…（请确认 SimpleSnitch 服务已启动）";
+        bannerText_ = TR("后台服务未连接，正在重试…（请确认 SimpleSnitch 服务已启动）");
     } else if (model_.backendState != 0) {
         bannerShown_ = true;
-        std::string t = "未在拦截：";
+        std::string t = TR("未在拦截：");
         t += BackendHint(model_.backendState);
         if (model_.backendState == 1) {
-            t += model_.serviceMode ? "；后台服务当前没有管理员权限，请以管理员身份重启服务"
-                                    : "；安装后台服务后界面可以普通权限运行";
+            t += model_.serviceMode ? TR("；后台服务当前没有管理员权限，请以管理员身份重启服务")
+                                    : TR("；安装后台服务后界面可以普通权限运行");
         }
         if (!model_.backendError.empty() && model_.backendState != 1) t += "（" + model_.backendError + "）";
         bannerText_ = t;
     } else if (!model_.trafficError.empty()) {
         bannerShown_ = true;
-        bannerText_ = "流量采集不可用：" + model_.trafficError +
-                      (model_.serviceMode ? "" : "；安装后台服务后界面可免提权查看流量");
+        bannerText_ = TR("流量采集不可用：") + model_.trafficError +
+                      (model_.serviceMode ? std::string() : TR("；安装后台服务后界面可免提权查看流量"));
     }
     if (bannerShown_) {
         const float bx = x0, by = 82.0f, bw = cw, bh = 34.0f;
-        const Color bc = ui::kDeny;
+        const Color bc = kDeny;
         p->FillRoundRect(bx, by, bw, bh, 10.0f, WithA(bc, 24));
         p->StrokeRoundRect(bx, by, bw, bh, 10.0f, 1.0f, WithA(bc, 80));
         p->FillCircle(bx + 16.0f, by + bh * 0.5f, 3.2f, bc);
         const std::string t = p->Fit(Font::Small, bannerText_, bw - 44.0f);
         p->DrawText(Font::Small, t, bx + 28.0f, by + (bh - p->TextHeight(Font::Small)) * 0.5f,
-                    Hex(0xFFD9DC));
+                    kBannerText);
         contentY_ = 128.0f;
     } else {
         contentY_ = 88.0f;
@@ -992,8 +1536,14 @@ void App::Render(Painter* p, float w, float h) {
     switch (page_) {
     case 0: RenderOverview(*p, x0, contentY_, cw, ch); break;
     case 1: RenderStats(*p, x0, contentY_, cw, ch); break;
-    case 2: RenderApps(*p, x0, contentY_, cw, ch); break;
-    case 3: RenderTargets(*p, x0, contentY_, cw, ch); break;
+    case 2:
+        if (detailKind_ == 1) RenderAppDetail(*p, x0, contentY_, cw, ch);
+        else RenderApps(*p, x0, contentY_, cw, ch);
+        break;
+    case 3:
+        if (detailKind_ == 2) RenderIpDetail(*p, x0, contentY_, cw, ch);
+        else RenderTargets(*p, x0, contentY_, cw, ch);
+        break;
     case 4: RenderConnections(*p, x0, contentY_, cw, ch); break;
     case 5: RenderRules(*p, x0, contentY_, cw, ch); break;
     default: RenderSettings(*p, x0, contentY_, cw, ch); break;
@@ -1031,45 +1581,45 @@ void App::RenderPromptModal(Painter& p, float w, float h) {
     const float x = (w - cw) * 0.5f;
     const float y = std::max(40.0f, (h - chh) * 0.5f - 20.0f);
 
-    p.FillRect(0, 0, w, h, Rgba(0, 0, 0, 150));
-    p.FillRoundRect(x, y + 6.0f, cw, chh, 18.0f, Rgba(0, 0, 0, 110));
-    p.FillRoundRect(x, y, cw, chh, 18.0f, ui::kCard);
-    p.StrokeRoundRect(x, y, cw, chh, 18.0f, 1.0f, ui::kBorderHi);
+    p.FillRect(0, 0, w, h, kOverlay);
+    p.FillRoundRect(x, y + 6.0f, cw, chh, 18.0f, kShadow);
+    p.FillRoundRect(x, y, cw, chh, 18.0f, kCard);
+    p.StrokeRoundRect(x, y, cw, chh, 18.0f, 1.0f, kBorderHi);
 
     const float px = x + 24.0f;
     float cy = y + 20.0f;
-    p.FillCircle(px + 4.0f, cy + 8.0f, 3.2f, ui::kWarn);
-    p.DrawText(Font::Small, "连接请求", px + 14.0f, cy, ui::kWarn);
+    p.FillCircle(px + 4.0f, cy + 8.0f, 3.2f, kWarn);
+    p.DrawText(Font::Small, TR("连接请求"), px + 14.0f, cy, kWarn);
 
     cy += 24.0f;
-    p.DrawText(Font::Title, p.Fit(Font::Title, it.app, cw - 48.0f), px, cy, ui::kText);
+    p.DrawText(Font::Title, p.Fit(Font::Title, it.app, cw - 48.0f), px, cy, kText);
     cy += 30.0f;
     if (!it.path.empty()) {
-        p.DrawText(Font::Small, p.Fit(Font::Small, it.path, cw - 48.0f), px, cy, ui::kFaint);
+        p.DrawText(Font::Small, p.Fit(Font::Small, it.path, cw - 48.0f), px, cy, kFaint);
     }
     cy += 24.0f;
 
-    p.FillRoundRect(px, cy, cw - 48.0f, 46.0f, 10.0f, ui::kSurface2);
+    p.FillRoundRect(px, cy, cw - 48.0f, 46.0f, 10.0f, kSurface2);
     std::string target = it.host.empty() ? it.ip : it.host;
     target += ":" + std::to_string(it.rport);
-    p.DrawText(Font::Medium, p.Fit(Font::Medium, target, cw - 160.0f), px + 14.0f, cy + 5.0f, ui::kText);
+    p.DrawText(Font::Medium, p.Fit(Font::Medium, target, cw - 160.0f), px + 14.0f, cy + 5.0f, kText);
     const std::string sub = (it.host.empty() ? "" : it.ip + " · ") + std::string(it.proto == 6 ? "TCP" : "UDP") +
                             " · PID " + std::to_string(it.pid);
-    p.DrawText(Font::Small, p.Fit(Font::Small, sub, cw - 160.0f), px + 14.0f, cy + 25.0f, ui::kDim);
+    p.DrawText(Font::Small, p.Fit(Font::Small, sub, cw - 160.0f), px + 14.0f, cy + 25.0f, kDim);
     cy += 58.0f;
 
     const bool blockAsk = (model_.backendName == "wfp");
     p.DrawText(Font::Small,
                p.Fit(Font::Small,
-                     blockAsk ? "此连接已被拦下；允许后该程序的后续连接会被放行（按程序生效）。"
-                              : "该程序想要建立出站连接。",
+                     blockAsk ? TR("此连接已被拦下；允许后该程序的后续连接会被放行（按程序生效）。")
+                              : TR("该程序想要建立出站连接。"),
                      cw - 48.0f),
-               px, cy, ui::kDim);
+               px, cy, kDim);
     cy += 22.0f;
     if (model_.prompts.size() > 1) {
         char more[64];
-        std::snprintf(more, sizeof(more), "另有 %zu 条等待决定", model_.prompts.size() - 1);
-        p.DrawText(Font::Small, more, px, cy, ui::kFaint);
+        std::snprintf(more, sizeof(more), "%s %zu", TR("另有等待决定").c_str(), model_.prompts.size() - 1);
+        p.DrawText(Font::Small, more, px, cy, kFaint);
     }
     cy += 20.0f;
 
@@ -1077,15 +1627,15 @@ void App::RenderPromptModal(Painter& p, float w, float h) {
     if (left < 0) left = 0;
     const float frac = static_cast<float>(left) / static_cast<float>(kPromptWindowMs);
     const float bw = cw - 48.0f;
-    p.FillRoundRect(px, cy, bw, 6.0f, 3.0f, ui::kSurface2);
-    p.FillRoundRect(px, cy, bw * (frac > 1.0f ? 1.0f : frac), 6.0f, 3.0f, ui::kWarn);
+    p.FillRoundRect(px, cy, bw, 6.0f, 3.0f, kSurface2);
+    p.FillRoundRect(px, cy, bw * (frac > 1.0f ? 1.0f : frac), 6.0f, 3.0f, kWarn);
     cy += 12.0f;
     char tbuf[64];
-    std::snprintf(tbuf, sizeof(tbuf), "%lld 秒后自动拒绝", static_cast<long long>(left / 1000));
-    p.DrawText(Font::Small, tbuf, px, cy, ui::kFaint);
+    std::snprintf(tbuf, sizeof(tbuf), "%lld %s", static_cast<long long>(left / 1000), TR("秒后自动拒绝").c_str());
+    p.DrawText(Font::Small, tbuf, px, cy, kFaint);
     cy += 24.0f;
 
-    p.DrawText(Font::Small, "生效范围", px, cy + 5.0f, ui::kDim);
+    p.DrawText(Font::Small, TR("生效范围"), px, cy + 5.0f, kDim);
     static const char* const kRanges[3] = { "仅本次", "临时 1 小时", "永久" };
     float rx = px + 68.0f;
     for (int i = 0; i < 3; ++i) {
@@ -1094,9 +1644,9 @@ void App::RenderPromptModal(Painter& p, float w, float h) {
         if (Clickable(ui::kIdPromptRange + i, rx, cy, rw, 26.0f)) promptRange_ = i;
         const bool hit = Hover(rx, cy, rw, 26.0f);
         p.FillRoundRect(rx, cy, rw, 26.0f, 13.0f,
-                        sel ? WithA(ui::kAccent, 46) : (hit ? ui::kSurface2 : WithA(ui::kSurface2, 150)));
-        if (sel) p.StrokeRoundRect(rx, cy, rw, 26.0f, 13.0f, 1.0f, ui::kAccent);
-        p.DrawText(Font::Small, kRanges[i], rx + 11.0f, cy + 5.0f, sel ? ui::kText : ui::kDim);
+                        sel ? WithA(kAccent, 46) : (hit ? kSurface2 : WithA(kSurface2, 150)));
+        if (sel) p.StrokeRoundRect(rx, cy, rw, 26.0f, 13.0f, 1.0f, kAccent);
+        p.DrawText(Font::Small, TR(kRanges[i]), rx + 11.0f, cy + 5.0f, sel ? kText : kDim);
         rx += rw + 8.0f;
     }
     cy += 42.0f;
@@ -1106,15 +1656,15 @@ void App::RenderPromptModal(Painter& p, float w, float h) {
     const int kind = promptRange_ == 0 ? static_cast<int>(DecisionKind::Once)
                     : (promptRange_ == 1 ? static_cast<int>(DecisionKind::Temp) : static_cast<int>(DecisionKind::Permanent));
     const std::uint64_t ttl = promptRange_ == 1 ? 3600ull : 0ull;
-    if (Button(p, ui::kIdPromptAllow, px, cy, bwid, 40.0f, "允许", ui::kAllow, Hex(0x052016))) {
+    if (Button(p, ui::kIdPromptAllow, px, cy, bwid, 40.0f, TR("允许"), kAllow, kOnAllow)) {
         DoAnswer(it.token, static_cast<int>(FilterAction::Allow), kind, ttl, false);
         return;
     }
-    if (Button(p, ui::kIdPromptDeny, px + bwid + gap, cy, bwid, 40.0f, "拒绝", ui::kDeny, Rgba(255, 255, 255))) {
+    if (Button(p, ui::kIdPromptDeny, px + bwid + gap, cy, bwid, 40.0f, TR("拒绝"), kDeny, kOnAccent)) {
         DoAnswer(it.token, static_cast<int>(FilterAction::Deny), kind, ttl, false);
         return;
     }
-    if (Button(p, ui::kIdPromptDenyAll, px + (bwid + gap) * 2.0f, cy, bwid, 40.0f, "全部拒绝", ui::kDeny, ui::kDeny, true)) {
+    if (Button(p, ui::kIdPromptDenyAll, px + (bwid + gap) * 2.0f, cy, bwid, 40.0f, TR("全部拒绝"), kDeny, kDeny, true)) {
         while (!model_.prompts.empty()) {
             const PromptItem q = model_.prompts.front();
             DoAnswer(q.token, static_cast<int>(FilterAction::Deny), static_cast<int>(DecisionKind::Once), 0, false);
@@ -1128,9 +1678,9 @@ void App::RenderToast(Painter& p, float w, float h) {
     const float tw = p.TextWidth(Font::Body, toast_) + 32.0f;
     const float x = w - tw - 22.0f;
     const float y = h - 52.0f;
-    p.FillRoundRect(x, y, tw, 34.0f, 10.0f, ui::kSurface2);
-    p.StrokeRoundRect(x, y, tw, 34.0f, 10.0f, 1.0f, ui::kBorderHi);
-    p.DrawText(Font::Body, toast_, x + 16.0f, y + (34.0f - p.TextHeight(Font::Body)) * 0.5f, ui::kText);
+    p.FillRoundRect(x, y, tw, 34.0f, 10.0f, kSurface2);
+    p.StrokeRoundRect(x, y, tw, 34.0f, 10.0f, 1.0f, kBorderHi);
+    p.DrawText(Font::Body, toast_, x + 16.0f, y + (34.0f - p.TextHeight(Font::Body)) * 0.5f, kText);
 }
 
 }  // namespace ssn

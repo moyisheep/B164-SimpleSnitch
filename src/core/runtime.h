@@ -14,6 +14,7 @@
 #include "conntab.h"
 #include "dns_index.h"
 #include "engine.h"
+#include "history.h"
 #include "ring.h"
 #include "rules.h"
 #include "snapshot.h"
@@ -56,6 +57,14 @@ public:
 
     void FillSnapshot(UiSnapshot* s, std::uint64_t now);
 
+    // 备份 / 恢复全部数据（配置、规则、Profile、历史库）。
+    bool BackupTo(const std::string& file, std::string* msg);
+    bool RestoreFrom(const std::string& file, std::string* msg);
+    // 详情查询（JSON），供界面详情页使用。
+    std::string AppDetailJson(const std::string& ident);
+    std::string IpDetailJson(const std::string& ip);
+    std::string HistorySummaryJson();
+
     const Paths& PathsRef() const { return paths_; }
     const Config& Cfg() const { return cfg_; }
     Config& MutableConfig() { return cfg_; }
@@ -85,6 +94,7 @@ private:
     DnsIndex dnsIndex_;
     std::unique_ptr<ITrafficSource> trafficSrc_;
     TrafficStore traffic_;
+    HistoryDb history_;
     std::vector<ConnRow> conns_;
     std::vector<TrafficDelta> deltaScratch_;
 
@@ -97,10 +107,12 @@ private:
     AppMode preEmergencyMode_ = AppMode::Alert;
     std::uint64_t connTick_ = 0;
     std::uint64_t dnsTick_ = 0;
+    std::uint64_t histTick_ = 0;
     std::uint64_t saveTick_ = 0;
     std::uint64_t demoNext_ = 0;
     std::uint64_t demoRand_ = 0x2545F4914F6CDD1Dull;
     std::unordered_map<std::uint32_t, std::string> demoHosts_;
+    std::unordered_map<std::string, std::string> demoHosts6_;
     bool inited_ = false;
 };
 

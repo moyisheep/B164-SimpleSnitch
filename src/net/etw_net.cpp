@@ -162,25 +162,38 @@ private:
 
     void OnEvent(EVENT_RECORD* rec) {
         const USHORT id = rec->EventHeader.EventDescriptor.Id;
-        if (id < 10 || id > 13) return;  // 只处理 IPv4（数据模型当前为 IPv4）
+        if (id < 10 || id > 17) return;
         const unsigned char* p = static_cast<const unsigned char*>(rec->UserData);
-        if (p == nullptr || rec->UserDataLength < 20) return;
-        std::uint32_t pid = 0, size = 0, daddr = 0, saddr = 0;
+        if (p == nullptr) return;
+        const bool v6 = (id >= 14);
+        const std::size_t need = v6 ? 44 : 20;
+        if (rec->UserDataLength < need) return;
+        std::uint32_t pid = 0, size = 0;
         std::uint16_t dport = 0, sport = 0;
         std::memcpy(&pid, p, 4);
         std::memcpy(&size, p + 4, 4);
-        std::memcpy(&daddr, p + 8, 4);
-        std::memcpy(&saddr, p + 12, 4);
-        std::memcpy(&dport, p + 16, 2);
-        std::memcpy(&sport, p + 18, 2);
         if (size == 0) return;
-        const bool tcp = (id == 10 || id == 11);
-        const bool send = (id == 10 || id == 12);
+        const bool tcp = (id == 10 || id == 11 || id == 14 || id == 15);
+        const bool send = (id == 10 || id == 12 || id == 14 || id == 16);
         TrafficDelta d;
         d.pid = pid;
         d.proto = tcp ? 6 : 17;
         d.dir = send ? 0 : 1;
-        d.raddr = Swap32(send ? daddr : saddr);
+        if (v6) {
+            // IPv6 负载：PID(4) size(4) daddr(16) saddr(16) dport(2) sport(2)，地址为网络字节序。
+            const unsigned char* src = send ? (p + 8) : (p + 24);  // 远端地址：发送取 daddr，接收取 saddr
+            d.raddr.v6 = 1;
+            std::memcpy(d.raddr.b, src, 16);
+            std::memcpy(&dport, p + 40, 2);
+            std::memcpy(&sport, p + 42, 2);
+        } else {
+            std::uint32_t daddr = 0, saddr = 0;
+            std::memcpy(&daddr, p + 8, 4);
+            std::memcpy(&saddr, p + 12, 4);
+            std::memcpy(&dport, p + 16, 2);
+            std::memcpy(&sport, p + 18, 2);
+            d.raddr = IpAddr::FromV4(Swap32(send ? daddr : saddr));
+        }
         d.rport = send ? dport : sport;
         d.bytes = size;
         ring_.TryPush(d);

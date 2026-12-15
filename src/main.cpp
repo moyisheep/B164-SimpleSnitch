@@ -20,6 +20,7 @@
 #include <string>
 
 #include "app.h"
+#include "backup.h"
 #include "config.h"
 #include "gfx.h"
 #include "log.h"
@@ -67,10 +68,15 @@ void DarkTitleBar(SDL_Window* win) {
     HWND hwnd = static_cast<HWND>(
         SDL_GetPointerProperty(SDL_GetWindowProperties(win), SDL_PROP_WINDOW_WIN32_HWND_POINTER, nullptr));
     if (hwnd == nullptr) return;
-    BOOL dark = TRUE;
+    const ssn::ui::Palette& pal = ssn::ui::Pal();
+    BOOL dark = pal.dark ? TRUE : FALSE;
     DwmSetWindowAttribute(hwnd, 20 /* DWMWA_USE_IMMERSIVE_DARK_MODE */, &dark, sizeof(dark));
-    const COLORREF caption = 0x001C120D;  // #0D121C（COLORREF = 0x00BBGGRR）
-    const COLORREF border = 0x003C2A1F;   // #1F2A3C
+    auto cref = [](ssn::Color c) -> COLORREF {
+        return static_cast<COLORREF>(c.r) | (static_cast<COLORREF>(c.g) << 8) |
+               (static_cast<COLORREF>(c.b) << 16);
+    };
+    const COLORREF caption = cref(pal.caption);
+    const COLORREF border = cref(pal.captionBorder);
     DwmSetWindowAttribute(hwnd, 35 /* DWMWA_CAPTION_COLOR */, &caption, sizeof(caption));
     DwmSetWindowAttribute(hwnd, 34 /* DWMWA_BORDER_COLOR */, &border, sizeof(border));
 #else
@@ -87,6 +93,8 @@ int main(int argc, char** argv) {
     bool demo = false;
     bool svcConsole = false;
     bool demoPrompt = false;
+    std::string backupFile;
+    std::string restoreFile;
     int startPage = 0;
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
@@ -96,6 +104,8 @@ int main(int argc, char** argv) {
         else if (a == "--demo") demo = true;
         else if (a == "--page" && i + 1 < argc) startPage = std::atoi(argv[++i]);
         else if (a == "--demo-prompt") demoPrompt = true;
+        else if (a == "--backup" && i + 1 < argc) backupFile = argv[++i];
+        else if (a == "--restore" && i + 1 < argc) restoreFile = argv[++i];
         else if (a == "--svc") {
             return ssn::RunServiceHost(false);
         } else if (a == "--service") {
@@ -126,6 +136,27 @@ int main(int argc, char** argv) {
         if (home.empty()) home = "simple-snitch-demo";
     } else if (home.empty()) {
         home = AppDataDir();
+    }
+
+    // 命令行备份/恢复：不启动界面，直接操作数据目录（恢复前请先停止后台服务）。
+    if (!backupFile.empty() || !restoreFile.empty()) {
+        const ssn::Paths paths = ssn::BuildPaths(home);
+        std::string err;
+        ssn::EnsureRootDirs(paths, &err);
+        if (!backupFile.empty()) {
+            if (ssn::Backup::Create(paths, backupFile, std::string(), &err)) {
+                ShowBox("备份完成：" + backupFile, false);
+                return 0;
+            }
+            ShowBox("备份失败：" + err, true);
+            return 1;
+        }
+        if (ssn::Backup::Restore(paths, restoreFile, &err)) {
+            ShowBox("恢复完成，请重新启动 SimpleSnitch（如已安装后台服务请重启服务）。", false);
+            return 0;
+        }
+        ShowBox("恢复失败：" + err, true);
+        return 1;
     }
 
     ssn::App app;
@@ -274,6 +305,10 @@ int main(int argc, char** argv) {
         if (nowT - lastTickMs >= 30ull) {
             lastTickMs = nowT;
             app.Tick();
+            if (app.TakeThemeChanged()) {
+                DarkTitleBar(win);
+                dirty = true;
+            }
             const bool visibleNow =
                 (SDL_GetWindowFlags(win) & (SDL_WINDOW_HIDDEN | SDL_WINDOW_MINIMIZED)) == 0;
             // 空闲时最多 4 FPS 重绘（快照 0.5s 一次、光标/倒计时 0.25s 粒度足够），

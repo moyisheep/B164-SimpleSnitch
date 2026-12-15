@@ -10,6 +10,7 @@
 
 #include <cstdio>
 #include <cstring>
+#include <deque>
 #include <memory>
 #include <string>
 #include <vector>
@@ -94,7 +95,11 @@ public:
                 }
             }
             if (connected_ && !writing_) {
-                if (!pendingRules_.empty()) {
+                if (!pendingReplies_.empty()) {
+                    const std::string r = std::move(pendingReplies_.front());
+                    pendingReplies_.pop_front();
+                    SendRaw(kPipeReply, r.data(), r.size());
+                } else if (!pendingRules_.empty()) {
                     const std::string r = std::move(pendingRules_);
                     pendingRules_.clear();
                     SendRaw(kPipeRules, r.data(), r.size());
@@ -173,6 +178,23 @@ private:
         try {
             const nlohmann::json j = nlohmann::json::parse(json);
             const std::string cmd = j.value("cmd", std::string());
+            const int req = j.value("req", 0);
+            auto reply = [&](const std::string& kind, bool ok, const std::string& msg) {
+                nlohmann::json r;
+                r["req"] = req;
+                r["kind"] = kind;
+                r["ok"] = ok;
+                r["msg"] = msg;
+                pendingReplies_.push_back(r.dump());
+            };
+            auto replyJson = [&](const std::string& raw) {
+                try {
+                    nlohmann::json r = nlohmann::json::parse(raw);
+                    r["req"] = req;
+                    pendingReplies_.push_back(r.dump());
+                } catch (...) {
+                }
+            };
             if (cmd == "answer") {
                 rt->Answer(j.value("token", 0ull), static_cast<FilterAction>(j.value("action", 1)),
                            static_cast<DecisionKind>(j.value("kind", 0)),
@@ -193,6 +215,21 @@ private:
                     SSN_LOGW("set_rules failed: %s", err.c_str());
             } else if (cmd == "get_rules") {
                 pendingRules_ = rt->RulesJson();
+            } else if (cmd == "backup") {
+                std::string msg;
+                const bool ok = rt->BackupTo(j.value("path", std::string()), &msg);
+                reply("backup", ok, msg);
+            } else if (cmd == "restore") {
+                std::string msg;
+                const bool ok = rt->RestoreFrom(j.value("path", std::string()), &msg);
+                reply("restore", ok, msg);
+                if (ok) pendingRules_ = rt->RulesJson();
+            } else if (cmd == "app_detail") {
+                replyJson(rt->AppDetailJson(j.value("ident", std::string())));
+            } else if (cmd == "ip_detail") {
+                replyJson(rt->IpDetailJson(j.value("ip", std::string())));
+            } else if (cmd == "history") {
+                replyJson(rt->HistorySummaryJson());
             }
         } catch (...) {
             SSN_LOGW("bad pipe command");
@@ -248,6 +285,7 @@ private:
     SECURITY_ATTRIBUTES sa_{};
     std::unique_ptr<UiSnapshot> snap_;
     std::string pendingRules_;
+    std::deque<std::string> pendingReplies_;
 };
 
 void HostMain(HANDLE stopEvent) {
@@ -469,7 +507,7 @@ bool ServiceClient::Connect(int waitMs) {
     }
 }
 
-int ServiceClient::Poll(UiSnapshot* snap, std::string* rules) {
+int ServiceClient::Poll(UiSnapshot* snap, std::string* rules, std::string* reply) {
     if (!Connected()) return -1;
     DWORD avail = 0;
     if (!PeekNamedPipe(static_cast<HANDLE>(pipe_), nullptr, 0, nullptr, &avail, nullptr)) {
@@ -493,6 +531,10 @@ int ServiceClient::Poll(UiSnapshot* snap, std::string* rules) {
     if (h.kind == kPipeRules && n >= sizeof(PipeHdr) + h.len) {
         if (rules) rules->assign(reinterpret_cast<const char*>(buf_.data()) + sizeof(PipeHdr), h.len);
         return kPipeRules;
+    }
+    if (h.kind == kPipeReply && n >= sizeof(PipeHdr) + h.len) {
+        if (reply) reply->assign(reinterpret_cast<const char*>(buf_.data()) + sizeof(PipeHdr), h.len);
+        return kPipeReply;
     }
     return 0;
 }

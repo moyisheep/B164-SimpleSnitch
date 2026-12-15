@@ -27,14 +27,6 @@ std::string LowerCopy(const std::string& s) {
     return out;
 }
 
-std::string FmtIp(std::uint32_t ip) {
-    char buf[24];
-    std::snprintf(buf, sizeof(buf), "%u.%u.%u.%u", static_cast<unsigned>((ip >> 24) & 0xFFu),
-                  static_cast<unsigned>((ip >> 16) & 0xFFu), static_cast<unsigned>((ip >> 8) & 0xFFu),
-                  static_cast<unsigned>(ip & 0xFFu));
-    return std::string(buf);
-}
-
 class NullTrafficSource : public ITrafficSource {
 public:
     const char* Name() const override { return "none"; }
@@ -46,7 +38,169 @@ public:
     std::uint64_t Dropped() const override { return 0; }
 };
 
+bool ParseV4(const std::string& s, IpAddr* out) {
+    unsigned parts[4] = { 0, 0, 0, 0 };
+    int pi = 0;
+    unsigned cur = 0;
+    bool digit = false;
+    for (char c : s) {
+        if (c >= '0' && c <= '9') {
+            cur = cur * 10u + static_cast<unsigned>(c - '0');
+            if (cur > 255u) return false;
+            digit = true;
+        } else if (c == '.') {
+            if (!digit || pi >= 3) return false;
+            parts[pi++] = cur;
+            cur = 0;
+            digit = false;
+        } else {
+            return false;
+        }
+    }
+    if (!digit || pi != 3) return false;
+    parts[3] = cur;
+    IpAddr a;
+    a.v6 = 0;
+    for (int i = 0; i < 4; ++i) a.b[i] = static_cast<std::uint8_t>(parts[i]);
+    *out = a;
+    return true;
+}
+
+int HexVal(char c) {
+    if (c >= '0' && c <= '9') return c - '0';
+    if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+    if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+    return -1;
+}
+
 }  // namespace
+
+std::string FormatIp(const IpAddr& a) {
+    if (!a.v6) {
+        char buf[24];
+        std::snprintf(buf, sizeof(buf), "%u.%u.%u.%u", static_cast<unsigned>(a.b[0]),
+                      static_cast<unsigned>(a.b[1]), static_cast<unsigned>(a.b[2]),
+                      static_cast<unsigned>(a.b[3]));
+        return std::string(buf);
+    }
+    std::uint16_t g[8];
+    for (int i = 0; i < 8; ++i) g[i] = static_cast<std::uint16_t>((a.b[i * 2] << 8) | a.b[i * 2 + 1]);
+    // 找出最长的连续 0 段用于 :: 压缩（至少 2 组）。
+    int bestStart = -1, bestLen = 0;
+    for (int i = 0; i < 8;) {
+        if (g[i] != 0) {
+            ++i;
+            continue;
+        }
+        int j = i;
+        while (j < 8 && g[j] == 0) ++j;
+        if (j - i > bestLen) {
+            bestLen = j - i;
+            bestStart = i;
+        }
+        i = j;
+    }
+    if (bestLen < 2) {
+        bestStart = -1;
+        bestLen = 0;
+    }
+    std::string out;
+    for (int i = 0; i < 8;) {
+        if (i == bestStart) {
+            out += "::";
+            i += bestLen;
+            continue;
+        }
+        if (!out.empty() && out.back() != ':') out += ':';
+        char buf[8];
+        std::snprintf(buf, sizeof(buf), "%x", static_cast<unsigned>(g[i]));
+        out += buf;
+        ++i;
+    }
+    return out;
+}
+
+bool ParseIp(const std::string& s, IpAddr* out) {
+    if (!out || s.empty()) return false;
+    if (s.find(':') == std::string::npos) return ParseV4(s, out);
+    // IPv6（支持 :: 压缩与末尾内嵌 IPv4）。
+    std::uint16_t head[8] = { 0 }, tail[8] = { 0 };
+    int hn = 0, tn = 0;
+    bool seenDc = false;
+    std::size_t i = 0;
+    const std::size_t n = s.size();
+    if (s.compare(0, 2, "::") == 0) {
+        seenDc = true;
+        i = 2;
+    }
+    while (i < n) {
+        // 内嵌 IPv4 尾巴？
+        if (s.find('.', i) != std::string::npos) {
+            IpAddr v4;
+            if (!ParseV4(s.substr(i), &v4)) return false;
+            std::uint16_t hi = static_cast<std::uint16_t>((v4.b[0] << 8) | v4.b[1]);
+            std::uint16_t lo = static_cast<std::uint16_t>((v4.b[2] << 8) | v4.b[3]);
+            if (seenDc) {
+                if (tn + 2 > 8) return false;
+                tail[tn++] = hi;
+                tail[tn++] = lo;
+            } else {
+                if (hn + 2 > 8) return false;
+                head[hn++] = hi;
+                head[hn++] = lo;
+            }
+            i = n;
+            break;
+        }
+        std::uint32_t val = 0;
+        int digits = 0;
+        while (i < n && HexVal(s[i]) >= 0) {
+            val = (val << 4) | static_cast<std::uint32_t>(HexVal(s[i]));
+            if (val > 0xFFFFu) return false;
+            ++digits;
+            ++i;
+        }
+        if (digits == 0) {
+            if (i + 1 < n && s[i] == ':' && s[i + 1] == ':' && !seenDc) {
+                seenDc = true;
+                i += 2;
+                continue;
+            }
+            return false;
+        }
+        if (seenDc) {
+            if (tn >= 8) return false;
+            tail[tn++] = static_cast<std::uint16_t>(val);
+        } else {
+            if (hn >= 8) return false;
+            head[hn++] = static_cast<std::uint16_t>(val);
+        }
+        if (i >= n) break;
+        if (s[i] != ':') return false;
+        ++i;
+        if (i < n && s[i] == ':') {
+            if (seenDc) return false;
+            seenDc = true;
+            ++i;
+        } else if (i >= n) {
+            return false;  // 末尾单冒号
+        }
+    }
+    if (!seenDc && hn + tn != 8) return false;
+    if (seenDc && hn + tn > 7) return false;
+    std::uint16_t g[8] = { 0 };
+    for (int k = 0; k < hn; ++k) g[k] = head[k];
+    const int zeros = 8 - hn - tn;
+    for (int k = 0; k < tn; ++k) g[hn + zeros + k] = tail[k];
+    IpAddr a;
+    a.v6 = 1;
+    for (int k = 0; k < 8; ++k) {
+        a.b[k * 2] = static_cast<std::uint8_t>((g[k] >> 8) & 0xFFu);
+        a.b[k * 2 + 1] = static_cast<std::uint8_t>(g[k] & 0xFFu);
+    }
+    *out = a;
+    return true;
+}
 
 std::unique_ptr<ITrafficSource> MakeTrafficSource() {
 #ifdef _WIN32
@@ -67,6 +221,10 @@ std::uint64_t TrafficStore::HashKey(const std::string& s) {
     return h == 0 ? 1ull : h;
 }
 
+std::uint64_t TrafficStore::PairKey(std::uint64_t appKey, const IpAddr& ip) {
+    return (appKey * 0x9E3779B97F4A7C15ull) ^ (ip.Hash() * 0xBF58476D1CE4E5B9ull);
+}
+
 std::string TrafficStore::BaseName(const std::string& path) {
     const std::size_t pos = path.find_last_of("\\/");
     return (pos == std::string::npos) ? path : path.substr(pos + 1);
@@ -79,8 +237,8 @@ void TrafficStore::AddUniqueKey(std::vector<std::uint64_t>& v, std::uint64_t key
     if (v.size() < cap) v.push_back(key);
 }
 
-void TrafficStore::AddUniqueIp(std::vector<std::uint32_t>& v, std::uint32_t ip, std::size_t cap) {
-    for (std::uint32_t k : v) {
+void TrafficStore::AddUniqueIp(std::vector<IpAddr>& v, const IpAddr& ip, std::size_t cap) {
+    for (const IpAddr& k : v) {
         if (k == ip) return;
     }
     if (v.size() < cap) v.push_back(ip);
@@ -182,7 +340,7 @@ TrafficStore::AppEnt* TrafficStore::EnsureApp(const std::string& path, std::uint
     return &a;
 }
 
-TrafficStore::IpEnt* TrafficStore::EnsureIp(std::uint32_t ip, std::uint64_t now) {
+TrafficStore::IpEnt* TrafficStore::EnsureIp(const IpAddr& ip, std::uint64_t now) {
     auto it = ipIdx_.find(ip);
     if (it != ipIdx_.end()) {
         IpEnt& e = ips_[it->second];
@@ -282,7 +440,7 @@ void TrafficStore::Record(const TrafficDelta& d, std::uint64_t now) {
     AddPort(ip->ports, d.rport, bytes);
     if (pt) AddUniqueKey(pt->appKeys, appKey, 32);
 
-    const std::uint64_t pk = appKey * 0x9E3779B97F4A7C15ull ^ (static_cast<std::uint64_t>(d.raddr) << 1);
+    const std::uint64_t pk = PairKey(appKey, d.raddr);
     auto pit = pairIdx_.find(pk);
     if (pit == pairIdx_.end() && pairs_.size() >= kMaxPairs) {
         std::uint64_t oldest = ~0ull;
@@ -293,11 +451,11 @@ void TrafficStore::Record(const TrafficDelta& d, std::uint64_t now) {
                 victim = i;
             }
         }
-        pairIdx_.erase(pairs_[victim].appKey * 0x9E3779B97F4A7C15ull ^
-                       (static_cast<std::uint64_t>(pairs_[victim].ip) << 1));
+        pairIdx_.erase(PairKey(pairs_[victim].appKey, pairs_[victim].ip));
         pairs_[victim] = PairEnt();
         pairs_[victim].appKey = appKey;
         pairs_[victim].ip = d.raddr;
+        pairs_[victim].rport = d.rport;
         pairs_[victim].lastTick = now;
         pairIdx_[pk] = victim;
         pit = pairIdx_.find(pk);
@@ -305,12 +463,14 @@ void TrafficStore::Record(const TrafficDelta& d, std::uint64_t now) {
         PairEnt p;
         p.appKey = appKey;
         p.ip = d.raddr;
+        p.rport = d.rport;
         p.lastTick = now;
         pairs_.push_back(p);
         pit = pairIdx_.emplace(pk, pairs_.size() - 1).first;
     }
     PairEnt& pr = pairs_[pit->second];
     pr.lastTick = now;
+    if (d.rport != 0) pr.rport = d.rport;
     if (isTx) pr.tx += bytes;
     else pr.rx += bytes;
 }
@@ -324,7 +484,8 @@ void TrafficStore::NoteFlow(const FlowEvent& ev, const FlowVerdict& v, std::uint
         deniedFlows_ += ev.count;
     }
     if (ev.flow.raddr == 0) return;
-    IpEnt* ip = EnsureIp(ev.flow.raddr, now);
+    const IpAddr ia = IpAddr::FromV4(ev.flow.raddr);
+    IpEnt* ip = EnsureIp(ia, now);
     if (deny) ip->denied += ev.count;
     if (deny && ev.flow.rport != 0) {
         PortEnt* pt = EnsurePort(ev.flow.rport, now);
@@ -332,12 +493,12 @@ void TrafficStore::NoteFlow(const FlowEvent& ev, const FlowVerdict& v, std::uint
         AddUniqueKey(pt->appKeys, HashKey(a->key), 32);
     }
     const std::uint64_t appKey = HashKey(a->key);
-    const std::uint64_t pk = appKey * 0x9E3779B97F4A7C15ull ^
-                             (static_cast<std::uint64_t>(ev.flow.raddr) << 1);
+    const std::uint64_t pk = PairKey(appKey, ia);
     auto pit = pairIdx_.find(pk);
     if (pit != pairIdx_.end()) {
         PairEnt& pr = pairs_[pit->second];
         pr.lastTick = now;
+        if (ev.flow.rport != 0) pr.rport = ev.flow.rport;
         if (deny) pr.denied += ev.count;
     }
 }
@@ -384,6 +545,14 @@ void TrafficStore::Tick(std::uint64_t now) {
         histTx_[histHead_] = tx;
         histHead_ = (histHead_ + 1) % 120;
         if (histCount_ < 120) ++histCount_;
+        // 每应用趋势同样按秒推进（记录该秒结束时的速率）。
+        for (AppEnt& a : apps_) {
+            if (a.tx == 0 && a.rx == 0 && a.denied == 0) continue;
+            a.histRx[a.histHead] = static_cast<float>(a.rxRate);
+            a.histTx[a.histHead] = static_cast<float>(a.txRate);
+            a.histHead = static_cast<std::uint8_t>((a.histHead + 1) % kAppHistSec);
+            if (a.histCount < kAppHistSec) ++a.histCount;
+        }
         // 窗口隐藏/休眠很久后回来：补最多 4 个零样本，让曲线自然回零。
         std::uint64_t extra = elapsed / 1000ull;
         if (extra > 5ull) extra = 5ull;
@@ -454,6 +623,23 @@ void TrafficStore::CollectApps(std::vector<TrafficAppRow>* out) const {
         r.ips = static_cast<std::uint32_t>(a->ipList.size());
         r.flows = static_cast<std::uint32_t>(a->flows);
         TopPorts(a->ports, &r.topPort, &r.topPort2);
+        // 最近 60 秒下采样到 kAppSparkPoints 个桶（每桶取均值）。
+        const int n = a->histCount;
+        for (int k = 0; k < kAppSparkPoints; ++k) {
+            const int b0 = k * kAppHistSec / kAppSparkPoints;
+            const int b1 = (k + 1) * kAppHistSec / kAppSparkPoints;
+            const int width = b1 - b0;
+            double srx = 0.0, stx = 0.0;
+            for (int j = b0; j < b1; ++j) {
+                const int pos = n - kAppHistSec + j;
+                if (pos < 0 || pos >= n) continue;
+                const int idx = (static_cast<int>(a->histHead) + kAppHistSec - n + pos) % kAppHistSec;
+                srx += a->histRx[idx];
+                stx += a->histTx[idx];
+            }
+            r.sparkRx[k] = static_cast<std::uint32_t>(srx / (width > 0 ? width : 1));
+            r.sparkTx[k] = static_cast<std::uint32_t>(stx / (width > 0 ? width : 1));
+        }
         out->push_back(std::move(r));
     }
 }
@@ -476,7 +662,7 @@ void TrafficStore::CollectIps(std::vector<TrafficIpRow>* out) const {
     out->reserve(sorted.size());
     for (const IpEnt* e : sorted) {
         TrafficIpRow r;
-        r.ip = FmtIp(e->ip);
+        r.ip = FormatIp(e->ip);
         r.host = hostLookup_ ? hostLookup_(e->ip) : std::string();
         r.tx = e->tx;
         r.rx = e->rx;
@@ -518,6 +704,99 @@ void TrafficStore::CollectPorts(std::vector<TrafficPortRow>* out) const {
         r.lastTick = e->lastTick;
         out->push_back(r);
     }
+}
+
+bool TrafficStore::AppDetail(const std::string& ident, TrafficAppDetail* out) const {
+    if (!out) return false;
+    *out = TrafficAppDetail();
+    if (ident.empty()) return false;
+    const std::string low = LowerCopy(ident);
+    const AppEnt* hit = nullptr;
+    for (const AppEnt& a : apps_) {
+        if (LowerCopy(a.path) == low || LowerCopy(a.name) == low || a.key == low) {
+            hit = &a;
+            break;
+        }
+    }
+    if (!hit) return false;
+    out->found = true;
+    out->name = hit->name;
+    out->path = hit->path;
+    out->key = hit->key;
+    out->pid = hit->pid;
+    out->tx = hit->tx;
+    out->rx = hit->rx;
+    out->txRate = hit->txRate;
+    out->rxRate = hit->rxRate;
+    out->denied = hit->denied;
+    out->flows = hit->flows;
+    out->lastTick = hit->lastTick;
+    const std::uint64_t appKey = HashKey(hit->key);
+    for (const PairEnt& p : pairs_) {
+        if (p.appKey != appKey) continue;
+        TrafficPairRow r;
+        r.ip = p.ip;
+        r.ipStr = FormatIp(p.ip);
+        r.host = hostLookup_ ? hostLookup_(p.ip) : std::string();
+        r.tx = p.tx;
+        r.rx = p.rx;
+        r.denied = p.denied;
+        r.rport = p.rport;
+        r.lastTick = p.lastTick;
+        out->ips.push_back(std::move(r));
+    }
+    std::sort(out->ips.begin(), out->ips.end(), [](const TrafficPairRow& a, const TrafficPairRow& b) {
+        return (a.tx + a.rx) > (b.tx + b.rx);
+    });
+    for (const PortCount& pc : hit->ports) {
+        out->ports.push_back(TrafficAppPortRow{ pc.port, pc.bytes });
+    }
+    std::sort(out->ports.begin(), out->ports.end(),
+              [](const TrafficAppPortRow& a, const TrafficAppPortRow& b) { return a.bytes > b.bytes; });
+    return true;
+}
+
+bool TrafficStore::IpDetail(const std::string& ipText, TrafficIpDetail* out) const {
+    if (!out) return false;
+    *out = TrafficIpDetail();
+    IpAddr ip;
+    if (!ParseIp(ipText, &ip)) return false;
+    auto it = ipIdx_.find(ip);
+    if (it == ipIdx_.end()) return false;
+    const IpEnt& e = ips_[it->second];
+    out->found = true;
+    out->ip = FormatIp(e.ip);
+    out->host = hostLookup_ ? hostLookup_(e.ip) : std::string();
+    out->tx = e.tx;
+    out->rx = e.rx;
+    out->txRate = e.txRate;
+    out->rxRate = e.rxRate;
+    out->denied = e.denied;
+    out->lastTick = e.lastTick;
+    for (const PairEnt& p : pairs_) {
+        if (p.ip != ip) continue;
+        auto ai = appIdx_.find(p.appKey);
+        if (ai == appIdx_.end()) continue;
+        const AppEnt& a = apps_[ai->second];
+        bool merged = false;
+        for (TrafficIpAppRow& r : out->apps) {
+            if (r.path == a.path && r.name == a.name) {
+                r.tx += p.tx;
+                r.rx += p.rx;
+                r.denied += p.denied;
+                merged = true;
+                break;
+            }
+        }
+        if (!merged) out->apps.push_back(TrafficIpAppRow{ a.name, a.path, p.tx, p.rx, p.denied });
+    }
+    std::sort(out->apps.begin(), out->apps.end(), [](const TrafficIpAppRow& a, const TrafficIpAppRow& b) {
+        return (a.tx + a.rx) > (b.tx + b.rx);
+    });
+    for (const PortCount& pc : e.ports) out->ports.push_back(TrafficAppPortRow{ pc.port, pc.bytes });
+    std::sort(out->ports.begin(), out->ports.end(),
+              [](const TrafficAppPortRow& a, const TrafficAppPortRow& b) { return a.bytes > b.bytes; });
+    return true;
 }
 
 void TrafficStore::HistCopy(float* rx, float* tx, std::size_t cap) const {

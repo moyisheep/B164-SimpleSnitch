@@ -15,6 +15,7 @@ endif()
 find_package(SDL3 CONFIG REQUIRED)
 find_package(SDL3_ttf CONFIG REQUIRED)
 find_package(nlohmann_json CONFIG REQUIRED)
+find_package(SQLite3 REQUIRED)
 
 set(WD_DIR "${CMAKE_CURRENT_SOURCE_DIR}/third_party/windivert")
 
@@ -45,6 +46,7 @@ target_link_libraries(SimpleSnitch PRIVATE
   SDL3::SDL3
   SDL3_ttf::SDL3_ttf
   nlohmann_json::nlohmann_json
+  SQLite::SQLite3
   "${WD_DIR}/lib/WinDivert.lib"
   opengl32
   ws2_32
@@ -68,7 +70,7 @@ add_custom_command(TARGET SimpleSnitch POST_BUILD
 
 # SDL3_ttf 运行期依赖（freetype / libpng / brotli / bzip2 / zlib），从 vcpkg 安装目录复制到 exe 旁。
 set(SS_VCPKG_BIN "${VCPKG_INSTALLED_DIR}/${VCPKG_TARGET_TRIPLET}/bin")
-foreach(dll SDL3.dll SDL3_ttf.dll freetype.dll libpng16.dll brotlicommon.dll brotlidec.dll brotlienc.dll bz2.dll zlib1.dll)
+foreach(dll SDL3.dll SDL3_ttf.dll freetype.dll libpng16.dll brotlicommon.dll brotlidec.dll brotlienc.dll bz2.dll zlib1.dll sqlite3.dll)
   if(EXISTS "${SS_VCPKG_BIN}/${dll}")
     add_custom_command(TARGET SimpleSnitch POST_BUILD
       COMMAND ${CMAKE_COMMAND} -E copy_if_different "${SS_VCPKG_BIN}/${dll}" "$<TARGET_FILE_DIR:SimpleSnitch>")

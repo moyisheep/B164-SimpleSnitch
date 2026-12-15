@@ -7,7 +7,7 @@
 namespace ssn {
 
 constexpr std::uint32_t kSnapMagic = 0x53534E50u;  // 'SSNP'
-constexpr std::uint32_t kSnapVersion = 4u;
+constexpr std::uint32_t kSnapVersion = 5u;
 
 constexpr int SNAP_APPS = 256;
 constexpr int SNAP_IPS = 256;
@@ -15,6 +15,7 @@ constexpr int SNAP_PORTS = 64;
 constexpr int SNAP_CONNS = 512;
 constexpr int SNAP_PROMPTS = 8;
 constexpr int SNAP_HIST = 120;
+constexpr int SNAP_SPARK = 24;
 constexpr int SNAP_NAME = 64;
 constexpr int SNAP_PATH = 260;
 constexpr int SNAP_HOST = 128;
@@ -36,6 +37,8 @@ struct SnapApp {
     std::uint64_t rxRate;
     std::uint64_t denied;
     std::uint64_t lastTick;
+    std::uint32_t sparkRx[SNAP_SPARK];  // 最近 60 秒下行速率趋势（字节/秒）
+    std::uint32_t sparkTx[SNAP_SPARK];
 };
 
 struct SnapIp {
@@ -128,6 +131,20 @@ struct UiSnapshot {
     std::uint64_t peakRxRate;
     std::uint64_t peakTxRate;
     std::uint64_t dnsHosts;
+    // 长期历史（SQLite）概要
+    std::uint64_t histDbBytes;
+    std::uint64_t todayRx;
+    std::uint64_t todayTx;
+    std::uint32_t histDays;
+    std::uint32_t histReady;
+    std::uint32_t histPad;
+    std::uint32_t histDailyCount;
+    std::uint64_t histDailyRx[30];  // 最近 30 天每日下行（从旧到新）
+    std::uint64_t histDailyTx[30];
+    std::uint64_t weekRx;
+    std::uint64_t weekTx;
+    std::uint64_t monthRx;
+    std::uint64_t monthTx;
     std::uint32_t histRx[SNAP_HIST];
     std::uint32_t histTx[SNAP_HIST];
     SnapPort ports[SNAP_PORTS];
@@ -141,6 +158,7 @@ struct UiSnapshot {
 constexpr std::uint32_t kPipeSnap = 1;   // 服务 → UI：UiSnapshot
 constexpr std::uint32_t kPipeCmd = 2;    // UI → 服务：UTF-8 JSON 命令
 constexpr std::uint32_t kPipeRules = 3;  // 服务 → UI：rules JSON（响应 get_rules）
+constexpr std::uint32_t kPipeReply = 4;  // 服务 → UI：JSON 应答（req 关联）
 
 struct PipeHdr {
     std::uint32_t kind;

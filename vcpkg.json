@@ -1,9 +1,10 @@
 {
   "name": "simplesnitch",
-  "version-string": "0.2.0",
+  "version-string": "0.4.0",
   "dependencies": [
     "sdl3",
     "sdl3-ttf",
-    "nlohmann-json"
+    "nlohmann-json",
+    "sqlite3"
   ]
 }

@@ -37,8 +37,8 @@ public:
     void Close();
     bool Connected() const;
 
-    // 非阻塞读：0=无消息，1=快照，3=规则，-1=连接断开。
-    int Poll(UiSnapshot* snap, std::string* rules);
+    // 非阻塞读：0=无消息，1=快照，3=规则，4=应答，-1=连接断开。
+    int Poll(UiSnapshot* snap, std::string* rules, std::string* reply = nullptr);
     bool Send(const std::string& json);
 
 private:
