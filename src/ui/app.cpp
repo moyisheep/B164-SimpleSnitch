@@ -77,6 +77,11 @@ bool App::Init(const std::string& cliHome, bool demo, bool minimized) {
     } else {
         if (client_.Connect(120)) {
             remote_ = true;
+            nlohmann::json hj;
+            hj["cmd"] = "hello";
+            hj["proto"] = kSnapVersion;
+            hj["version"] = kAppVersion;
+            client_.Send(hj.dump());
             client_.Send("{\"cmd\":\"get_rules\"}");
             SSN_LOGI("connected to background service (pipe), running in client mode");
         } else {
@@ -137,6 +142,11 @@ void App::Tick() {
                 lastConnectTry_ = now_;
                 if (client_.Connect(0)) {
                     rulesSynced_ = false;
+                    nlohmann::json hj;
+                    hj["cmd"] = "hello";
+                    hj["proto"] = kSnapVersion;
+                    hj["version"] = kAppVersion;
+                    client_.Send(hj.dump());
                     client_.Send("{\"cmd\":\"get_rules\"}");
                     nlohmann::json pj;
                     pj["cmd"] = "period";
@@ -169,6 +179,14 @@ void App::Tick() {
                         if (req != 0 && req == detailReq_) {
                             detailReq_ = 0;
                             ApplyDetailReply(reply);
+                        } else if (kind == "hello") {
+                            serviceProto_ = j.value("proto", 0);
+                            serviceVersion_ = j.value("version", std::string());
+                            const bool mismatch = (serviceProto_ != static_cast<int>(kSnapVersion)) ||
+                                                  (serviceVersion_ != kAppVersion);
+                            serviceMismatch_ = mismatch;
+                            SSN_LOGI("service hello proto=%d version=%s ui=%s mismatch=%d", serviceProto_,
+                                     serviceVersion_.c_str(), kAppVersion, mismatch ? 1 : 0);
                         } else if (kind == "backup" && req == backupReq_) {
                             backupReq_ = 0;
                             dataMsg_ = msg;
@@ -568,6 +586,15 @@ void App::DoSetMode(int mode) {
         runtime_->SetMode(static_cast<AppMode>(mode));
     }
     model_.mode = mode;
+    // 切换模式后明确告知影响范围，避免“以为在拦截其实只放行”的误解。
+    static const char* const kDesc[5] = {
+        "拦截所有新连接并弹窗询问",
+        "默认放行，只拦截拒绝规则命中的连接",
+        "默认拦截，只放行允许规则命中的连接",
+        "只统计不拦截，拒绝规则仅记录不生效",
+        "不拦截任何连接，仅保留流量统计",
+    };
+    if (mode >= 0 && mode < 5) Toast(ModeName(mode) + " · " + TR(kDesc[mode]));
 }
 
 void App::DoPause(bool on) {
@@ -2130,8 +2157,15 @@ void App::RenderHeader(Painter& p, float x, float w, float h) {
 
 void App::RenderModePopup(Painter& p, float x, float y, float w) {
     const int n = 5;
-    const float rowH = 34.0f;
+    const float rowH = 48.0f;
     const float h = n * rowH + 12.0f;
+    static const char* const kDesc[5] = {
+        "拦截所有新连接并弹窗询问",
+        "默认放行，只拦截拒绝规则命中的连接（黑名单）",
+        "默认拦截，只放行允许规则命中的连接",
+        "只统计不拦截，拒绝规则仅记录不生效",
+        "不拦截任何连接，仅保留流量统计",
+    };
     const bool inside = Hover(x, y, w, h) || Hover(modeBtnX_, modeBtnY_, modeBtnW_, modeBtnH_);
     if (in_.pressed && !inside) {
         modeOpen_ = false;
@@ -2149,11 +2183,12 @@ void App::RenderModePopup(Painter& p, float x, float y, float w) {
             modeOpen_ = false;
         }
         const Color dot = i == 1 ? kAllow : (i == 2 ? kDeny : (i == 3 ? kAccent : kWarn));
-        p.FillCircle(x + 22.0f, ry + rowH * 0.5f - 1.0f, 3.2f, dot);
-        p.DrawText(Font::Medium, ModeName(i), x + 34.0f, ry + (rowH - p.TextHeight(Font::Medium)) * 0.5f - 1.0f,
-                   i == model_.mode ? kText : kDim);
+        p.FillCircle(x + 22.0f, ry + 16.0f, 3.2f, dot);
+        p.DrawText(Font::Medium, ModeName(i), x + 34.0f, ry + 6.0f, i == model_.mode ? kText : kDim);
+        // 模式语义说明：切换后会真正发生什么（默认动作 / 规则是否生效 / 是否弹窗）。
+        p.DrawText(Font::Small, p.Fit(Font::Small, TR(kDesc[i]), w - 66.0f), x + 34.0f, ry + 25.0f, kFaint);
         if (i == model_.mode) {
-            p.FillCircle(x + w - 18.0f, ry + rowH * 0.5f - 1.0f, 3.0f, kAccent);
+            p.FillCircle(x + w - 18.0f, ry + 15.0f, 3.0f, kAccent);
         }
     }
 }

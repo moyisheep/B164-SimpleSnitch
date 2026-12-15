@@ -12,6 +12,9 @@
 
 namespace ssn {
 
+// 界面/服务统一的版本号（握手与设置页展示用；改动了快照布局时还要同步升 kSnapVersion）。
+constexpr const char* kAppVersion = "0.9.2";
+
 // core 层不得调用 Win32 API，故数据根目录只来自显式参数、环境变量或当前目录。
 constexpr const char* kEnvHome = "SSN_HOME";
 constexpr const char* kRootDirName = "simple-snitch";

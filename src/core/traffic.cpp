@@ -516,6 +516,11 @@ void TrafficStore::Record(const TrafficDelta& d, std::uint64_t now) {
 
 void TrafficStore::NoteFlow(const FlowEvent& ev, const FlowVerdict& v, std::uint64_t now) {
     const bool deny = (v.filter == FilterAction::Deny);
+    // 无程序归属的拒绝（按 IP/端口规则 filter 命中）：只累计全局拒绝次数，不生成“pid 0”应用行。
+    if (ev.path.empty() && ev.flow.pid == 0) {
+        if (deny) deniedFlows_ += ev.count;
+        return;
+    }
     AppEnt* a = EnsureApp(ev.path, ev.flow.pid, now);
     a->flows += ev.count;
     if (deny) {

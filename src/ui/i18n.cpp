@@ -461,6 +461,19 @@ const std::unordered_map<std::string, const char*>& Dict() {
         { "另有 ", "Plus " },
         { " 条，可在对应页面右键编辑", " more, edit via right-click on the corresponding page" },
         { " 条 · 保留 30 天", " entries · kept 30 days" },
+        // 模式语义与规则生效范围
+        { "拦截所有新连接并弹窗询问", "Block new connections and ask" },
+        { "默认放行，只拦截拒绝规则命中的连接（黑名单）", "Allow by default; block only deny-rule hits (blacklist)" },
+        { "默认拦截，只放行允许规则命中的连接", "Block by default; allow only allow-rule hits" },
+        { "只统计不拦截，拒绝规则仅记录不生效", "Observe only: deny rules logged, not enforced" },
+        { "不拦截任何连接，仅保留流量统计", "Filtering off; traffic statistics only" },
+        { "默认放行，只拦截拒绝规则命中的连接", "Allow by default; block only deny-rule hits" },
+        { "默认拦截，只放行允许规则命中的连接", "Block by default; allow only allow-rule hits" },
+        { "绿点：拒绝规则已直接下发拦截（进程路径 / 精确 IP / 单端口）；其余规则在「弹窗询问」模式下由引擎评估生效。",
+          "Green dot: deny rule pushed as a direct filter (process path / exact IP / single port); other rules apply in Ask mode." },
+        { "更新并重启服务", "Update & restart service" },
+        { "服务版本：", "Service version: " },
+        { "界面版本：", "UI version: " },
     };
     return d;
 }

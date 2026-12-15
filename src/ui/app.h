@@ -360,6 +360,8 @@ private:
     int svcState_ = 0;
     std::uint64_t svcTick_ = 0;
     bool serviceMismatch_ = false;
+    std::string serviceVersion_;  // 服务端通过 hello 握手报告的版本
+    int serviceProto_ = 0;
 
     // 详情页卡片排序（应用详情：IP/端口；目标详情：应用/端口）
     int appDetIpCol_ = 2;

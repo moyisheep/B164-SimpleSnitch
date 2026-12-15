@@ -143,7 +143,15 @@ private:
     std::vector<ConnRow> conns_;
     std::vector<TrafficDelta> deltaScratch_;
     Period period_ = Period::All;
-    std::unordered_map<std::string, std::uint64_t> paceUntil_;
+    // 限速节流状态：1 秒周期内的占空比脉冲（不再一次 BLOCK 180 秒的“断网式限速”）。
+    struct PaceState {
+        std::uint64_t cycleStart = 0;   // 当前周期起点（毫秒）
+        std::uint64_t blockUntil = 0;   // 本周期阻断截止
+        double allowed = 1.0;           // 允许通行比例 (0..1)，按超限倍率计算并缓升
+        std::uint32_t calmCycles = 0;   // 连续未再超限的周期数（用于退出节流）
+        bool blocked = false;
+    };
+    std::unordered_map<std::string, PaceState> paceState_;
     std::unordered_map<std::string, std::uint32_t> paceHits_;  // 限速触发次数
     std::uint64_t paceTick_ = 0;
     std::string paceApplied_;

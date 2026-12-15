@@ -140,6 +140,30 @@ int CmpVal(T a, T b) {
     return (a < b) ? -1 : (a > b ? 1 : 0);
 }
 
+// 规则能否在默认黑名单模式下直接落成 WFP BLOCK filter（判定与 Runtime::PushDenyRules 保持一致）。
+bool RuleDirectFilter(const Rule& r) {
+    if (r.filter != FilterAction::Deny) return false;
+    const MatchSpec& s = r.spec;
+    std::string appPath;
+    if (!s.procPattern.empty()) {
+        if (s.procPattern.find('\\') == std::string::npos && s.procPattern.find('/') == std::string::npos)
+            return false;
+        appPath = s.procPattern;
+    }
+    bool hasIp = false;
+    if (s.netKind == NetKind::Ipv4Exact || s.netKind == NetKind::Ipv6Exact) {
+        hasIp = true;
+    } else if (s.netKind != NetKind::Any) {
+        return false;
+    }
+    bool hasPort = false;
+    if (!s.ports.empty()) {
+        if (!(s.ports.size() == 1 && s.ports[0].lo == s.ports[0].hi)) return false;
+        hasPort = true;
+    }
+    return !appPath.empty() || hasIp || hasPort;
+}
+
 // 最近连接记录的时间文本（本地时间 MM-DD HH:MM）。
 std::string FmtRecentTime(std::int64_t ts) {
     if (ts <= 0) return "-";
@@ -2279,8 +2303,12 @@ void App::RenderRules(Painter& p, float x, float y, float w, float h) {
         PushRules();
     }
 
-    const float ty = y + 44.0f;
-    const float th = h - 44.0f;
+    // 生效范围说明：黑名单模式下只有可落成 WFP filter 的拒绝规则直接生效。
+    p.DrawText(Font::Small,
+               p.Fit(Font::Small, TR("绿点：拒绝规则已直接下发拦截（进程路径 / 精确 IP / 单端口）；其余规则在「弹窗询问」模式下由引擎评估生效。"), w),
+               x, y + 37.0f, kFaint);
+    const float ty = y + 62.0f;
+    const float th = h - 62.0f;
     Card(p, x, ty, w, th);
     const float padX = 18.0f;
     const float colEn = 56.0f, colAct = 76.0f, colProto = 58.0f, colHit = 96.0f, colOps = 108.0f;
@@ -2352,9 +2380,11 @@ void App::RenderRules(Painter& p, float x, float y, float w, float h) {
         p.FillRoundRect(colX[1], ry + 9.0f, chipW, 24.0f, 12.0f, WithA(ac, chit ? 64 : 38));
         p.DrawTextCenter(Font::Small, TR(kAct[act % 3]), colX[1] + chipW * 0.5f,
                          ry + 9.0f + (24.0f - p.TextHeight(Font::Small)) * 0.5f, ac);
-        // 名称
-        p.DrawText(Font::Body, p.Fit(Font::Body, r.name.empty() ? TR("(未命名)") : r.name, colName - 14.0f),
-                   colX[2], nty, kText);
+        // 名称（左侧圆点表示该规则是否已在黑名单模式下直接下发拦截）
+        const bool direct = RuleDirectFilter(r);
+        p.FillCircle(colX[2] + 4.0f, ry + rowH * 0.5f - 1.0f, 3.0f, direct ? kAllow : kFaint);
+        p.DrawText(Font::Body, p.Fit(Font::Body, r.name.empty() ? TR("(未命名)") : r.name, colName - 26.0f),
+                   colX[2] + 12.0f, nty, kText);
         // 目标
         const std::string target = !r.spec.netValue.empty()
             ? std::string(ToString(r.spec.netKind)) + ":" + r.spec.netValue
@@ -2409,7 +2439,7 @@ void App::RenderSettings(Painter& p, float x, float y, float wOut, float h) {
     const float innerW = w - pad * 2.0f;
     float cy = y - setScroll_;
 
-    const float hApp = 206.0f, hData = 164.0f, hSvc = 228.0f, hStart = 118.0f, hTraffic = 122.0f,
+    const float hApp = 206.0f, hData = 164.0f, hSvc = 250.0f, hStart = 118.0f, hTraffic = 122.0f,
                 hBackup = 158.0f, hExport = 132.0f, hHist = 300.0f, hDb = 130.0f, hRules = 124.0f,
                 hAbout = 104.0f, gap = 14.0f;
     const int limRows = std::min<int>(12, static_cast<int>(limitsList_.size()));
@@ -2542,24 +2572,36 @@ void App::RenderSettings(Painter& p, float x, float y, float wOut, float h) {
                                                       : (std::string(TR("不可用：")) + model_.trafficError));
         p.DrawText(Font::Small, p.Fit(Font::Small, l3, innerW), x + pad, cy + 88.0f,
                    model_.trafficError.empty() ? kDim : kDeny);
+        if (!serviceVersion_.empty()) {
+            const std::string lver = std::string(TR("服务版本：")) + serviceVersion_ + " · " +
+                                     TR("界面版本：") + kAppVersion;
+            p.DrawText(Font::Small, p.Fit(Font::Small, lver, innerW), x + pad, cy + 108.0f,
+                       serviceMismatch_ ? kWarn : kFaint);
+        }
     }
     p.DrawText(Font::Small, TR("方案 A：后台服务以 SYSTEM 运行（WFP 拦截 + ETW 流量采集），界面普通权限连接，日常不再弹 UAC。"),
-               x + pad, cy + 118.0f, kFaint);
+               x + pad, cy + 132.0f, kFaint);
     p.DrawText(Font::Small, TR("服务数据目录：C:\\ProgramData\\SimpleSnitch（首次安装会自动迁移用户目录数据）"), x + pad,
-               cy + 138.0f, kFaint);
+               cy + 150.0f, kFaint);
     {
-        const std::string s1 = TR("安装并启动服务"), s2 = TR("卸载服务"), s3 = TR("以管理员重启");
+        const bool installed = svcState_ != 0;
+        const std::string s1 = installed ? TR("更新并重启服务") : TR("安装并启动服务");
+        const std::string s2 = TR("卸载服务"), s3 = TR("以管理员重启");
         const float w1 = std::max(140.0f, p.TextWidth(Font::Medium, s1) + 30.0f);
         const float w2 = std::max(88.0f, p.TextWidth(Font::Medium, s2) + 30.0f);
         const float w3 = std::max(132.0f, p.TextWidth(Font::Medium, s3) + 30.0f);
-        if (Button(p, 4001, x + pad, cy + 162.0f, w1, 32.0f, s1, kAccent, kOnAccent)) {
+        if (Button(p, 4001, x + pad, cy + 178.0f, w1, 32.0f, s1, kAccent, kOnAccent)) {
             LaunchElevated(L"--install-service");
         }
-        if (Button(p, 4002, x + pad + w1 + 8.0f, cy + 162.0f, w2, 32.0f, s2, kDeny, kDeny, true)) {
-            LaunchElevated(L"--uninstall-service");
+        float bx2 = x + pad + w1 + 8.0f;
+        if (installed) {
+            if (Button(p, 4002, bx2, cy + 178.0f, w2, 32.0f, s2, kDeny, kDeny, true)) {
+                LaunchElevated(L"--uninstall-service");
+            }
+            bx2 += w2 + 8.0f;
         }
         if (!model_.elevated) {
-            if (Button(p, 4003, x + pad + w1 + 8.0f + w2 + 8.0f, cy + 162.0f, w3, 32.0f, s3, kText, kDim, true)) {
+            if (Button(p, 4003, bx2, cy + 178.0f, w3, 32.0f, s3, kText, kDim, true)) {
                 std::string err;
                 if (RelaunchElevated(&err)) quit_ = true;
                 else Toast(err.empty() ? TR("取消") : err);
@@ -2567,7 +2609,7 @@ void App::RenderSettings(Painter& p, float x, float y, float wOut, float h) {
         }
     }
     if (!setMsg_.empty()) {
-        p.DrawText(Font::Small, p.Fit(Font::Small, setMsg_, innerW - 20.0f), x + pad, cy + 204.0f, kDim);
+        p.DrawText(Font::Small, p.Fit(Font::Small, setMsg_, innerW - 20.0f), x + pad, cy + 222.0f, kDim);
     }
     cy += hSvc + gap;
 

@@ -289,15 +289,16 @@ void __stdcall WfpEventCb0(void* context, const void* ev) {
     if (self != nullptr) self->HandleEvent(ev);
 }
 
-// 黑名单同步：按路径集合做增量——多余的删 filter、新增的挂 BLOCK。
-// 默认放行的网络不受影响，只有命中 Deny 规则的程序被挡。
-void WfpBackend::SyncDenies(const std::vector<std::string>& paths) {
+// 黑名单同步：按条件集合做增量——多余的删 filter、新增的挂 BLOCK。
+// 默认放行的网络不受影响，只有命中 Deny 规则的程序/IP/端口组合被挡。
+void WfpBackend::SyncDenyFilters(const std::vector<DenySpec>& specs) {
     std::lock_guard<std::mutex> lk(mu_);
     if (engine_ == nullptr) return;
     std::unordered_map<std::string, int> want;
-    for (const std::string& p : paths) {
-        if (!p.empty()) want[p] = 1;
+    for (const DenySpec& s : specs) {
+        if (!s.key.empty()) want[s.key] = 1;
     }
+    int removed = 0;
     for (auto it = denies_.begin(); it != denies_.end();) {
         if (want.count(it->first) != 0) {
             ++it;
@@ -311,28 +312,50 @@ void WfpBackend::SyncDenies(const std::vector<std::string>& paths) {
         denyAgg_.erase(it->second.id6);
         FreeBlobLocked(it->second);
         it = denies_.erase(it);
+        ++removed;
     }
     int added = 0;
-    for (auto& kv : want) {
-        if (denies_.count(kv.first) != 0) continue;
+    for (const DenySpec& s : specs) {
+        if (s.key.empty() || denies_.count(s.key) != 0) continue;
+        // 不允许无条件拒绝：至少要有一个条件，否则会拦掉整机网络。
+        if (s.appPath.empty() && s.raddr.IsZero() && s.rport == 0) continue;
         AppEnt e;
-        e.pathUtf8 = kv.first;
-        e.wpath = Utf8ToWide(kv.first);
-        if (!GetAppIdBlob(e)) continue;
-        const bool ok4 = AddFilterLocked(e, true, false, &e.id4);
-        const bool ok6 = AddFilterLocked(e, false, false, &e.id6);
+        if (!s.appPath.empty()) {
+            e.pathUtf8 = s.appPath;
+            e.wpath = Utf8ToWide(s.appPath);
+            if (!GetAppIdBlob(e)) continue;
+        }
+        // 复用限速的高权重 BLOCK filter：可组合 appId + 远端端口 + 远端地址，优先级压过 PERMIT。
+        bool ok4 = false, ok6 = false;
+        if (s.raddr.IsZero() || !s.raddr.v6) ok4 = AddPaceFilterLocked(e, true, s.rport, s.raddr, &e.id4);
+        if (s.raddr.IsZero() || s.raddr.v6) ok6 = AddPaceFilterLocked(e, false, s.rport, s.raddr, &e.id6);
         if (!ok4 && !ok6) {
             FreeBlobLocked(e);
             continue;
         }
         e.state = 2;
         e.sinceMs = NowMs();
-        denyByFilter_[e.id4] = kv.first;
-        if (e.id6 != 0) denyByFilter_[e.id6] = kv.first;
-        denies_.emplace(kv.first, std::move(e));
+        denyByFilter_[e.id4] = s.appPath;
+        if (e.id6 != 0) denyByFilter_[e.id6] = s.appPath;
+        denies_.emplace(s.key, std::move(e));
         ++added;
     }
-    SSN_LOGI("wfp denies applied total=%zu added=%d", denies_.size(), added);
+    if (added > 0 || removed > 0)
+        SSN_LOGI("wfp deny filters applied total=%zu added=%d removed=%d", denies_.size(), added, removed);
+}
+
+// 旧接口保留兼容：只按程序路径下发。
+void WfpBackend::SyncDenies(const std::vector<std::string>& paths) {
+    std::vector<DenySpec> specs;
+    specs.reserve(paths.size());
+    for (const std::string& p : paths) {
+        if (p.empty()) continue;
+        DenySpec s;
+        s.key = "p|" + p;
+        s.appPath = p;
+        specs.push_back(std::move(s));
+    }
+    SyncDenyFilters(specs);
 }
 
 void WfpBackend::ClearPacingLocked() {

@@ -88,8 +88,9 @@ public:
     // 引擎判定回调（装配层 hooks.onVerdict 转发）：把规则/缓存判定落成
     // PERMIT filter。缺了它，预存规则永远不生效——所有连接都会被兜底 BLOCK 拦死。
     void OnVerdict(const FlowEvent& ev, const FlowVerdict& v);
-    // 黑名单制：默认放行（不挂兜底块），只把 Deny 规则的程序落成 BLOCK filter。
+    // 黑名单制：默认放行（不挂兜底块），把可落成 filter 的 Deny 规则（程序/IP/端口，可组合）挂成 BLOCK filter。
     void SyncDenies(const std::vector<std::string>& paths) override;
+    void SyncDenyFilters(const std::vector<DenySpec>& specs) override;
     // 应用 / 目标 / 端口限速节流：按条件集合增量挂/摘 BLOCK filter（事件只丢弃不记账）。
     void SyncPacing(const std::vector<PaceSpec>& specs) override;
     void ClearPacingLocked();

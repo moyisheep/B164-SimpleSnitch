@@ -262,7 +262,16 @@ private:
                 } catch (...) {
                 }
             };
-            if (cmd == "answer") {
+            if (cmd == "hello") {
+                // 版本握手：界面/服务互相报告协议与版本，避免只靠快照长度猜版本。
+                nlohmann::json r;
+                r["req"] = req;
+                r["kind"] = "hello";
+                r["ok"] = true;
+                r["proto"] = kSnapVersion;
+                r["version"] = kAppVersion;
+                pendingReplies_.push_back(r.dump());
+            } else if (cmd == "answer") {
                 rt->Answer(j.value("token", 0ull), static_cast<FilterAction>(j.value("action", 1)),
                            static_cast<DecisionKind>(j.value("kind", 0)),
                            j.value("ttl", 0ull), j.value("narrow", false));

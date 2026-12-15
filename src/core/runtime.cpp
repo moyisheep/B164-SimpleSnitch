@@ -235,14 +235,49 @@ void Runtime::ApplyConfig() {
 
 void Runtime::PushDenyRules() {
     if (!backend_) return;
-    std::vector<std::string> deny;
+    // 把可落成 WFP BLOCK filter 的 Deny 规则翻译为「程序 + 远端 IP + 远端端口」条件组合：
+    // 精确 IPv4/IPv6、单个端口、带路径的程序都可以直接生效；域名/网段/多端口/纯 exe 名
+    // 无法用单条 ALE_AUTH_CONNECT 条件表达，保留给询问模式下的引擎评估。
+    std::vector<DenySpec> specs;
     for (const Rule& r : set_.Rules()) {
         if (!r.enabled || r.filter != FilterAction::Deny) continue;
-        const std::string& pat = r.spec.procPattern;
-        if (pat.find('\\') != std::string::npos || pat.find('/') != std::string::npos)
-            deny.push_back(pat);
+        const MatchSpec& s = r.spec;
+        bool expressible = true;
+        std::string appPath;
+        if (!s.procPattern.empty()) {
+            if (s.procPattern.find('\\') != std::string::npos || s.procPattern.find('/') != std::string::npos)
+                appPath = s.procPattern;
+            else
+                expressible = false;
+        }
+        IpAddr raddr;
+        if (s.netKind == NetKind::Ipv4Exact) {
+            raddr = IpAddr::FromV4(s.net.addr);
+        } else if (s.netKind == NetKind::Ipv6Exact) {
+            raddr.v6 = 1;
+            std::memcpy(raddr.b, s.net6, 16);
+        } else if (s.netKind != NetKind::Any) {
+            expressible = false;  // Hostname / DomainSuffix / Cidr / Cidr6
+        }
+        std::uint16_t rport = 0;
+        if (!s.ports.empty()) {
+            if (s.ports.size() == 1 && s.ports[0].lo == s.ports[0].hi)
+                rport = s.ports[0].lo;
+            else
+                expressible = false;
+        }
+        if (!expressible) continue;
+        if (appPath.empty() && raddr.IsZero() && rport == 0) continue;  // 不支持无条件拒绝
+        DenySpec d;
+        // 键包含全部条件：规则条件被编辑后 key 变化，触发重建 filter。
+        d.key = "d" + std::to_string(r.id) + "|" + appPath + "|" +
+                (raddr.IsZero() ? std::string() : FormatIp(raddr)) + "|" + std::to_string(rport);
+        d.appPath = appPath;
+        d.raddr = raddr;
+        d.rport = rport;
+        specs.push_back(std::move(d));
     }
-    backend_->SyncDenies(deny);
+    backend_->SyncDenyFilters(specs);
 }
 
 void Runtime::PublishRules() {
@@ -788,10 +823,12 @@ void Runtime::ApplyPacing(std::uint64_t now) {
     if (cfg_.limits.empty() && cfg_.targetLimits.empty() && cfg_.portLimits.empty()) {
         if (!paceApplied_.empty()) {
             paceApplied_.clear();
+            paceState_.clear();
             backend_->SyncPacing(std::vector<PaceSpec>());
         }
         return;
     }
+    constexpr std::uint64_t kCycleMs = 1000ull;
     std::vector<TrafficAppRow> apps;
     std::vector<TrafficIpRow> ips;
     std::vector<TrafficPortRow> ports;
@@ -799,26 +836,76 @@ void Runtime::ApplyPacing(std::uint64_t now) {
     if (!cfg_.targetLimits.empty()) traffic_.CollectIps(&ips);
     if (!cfg_.portLimits.empty()) traffic_.CollectPorts(&ports);
 
-    std::unordered_map<std::string, std::uint64_t> next;
+    // 索引化查找，避免“限速条数 × 每一行 LowerKey”的重复字符串比较。
+    std::unordered_map<std::string, const TrafficAppRow*> appByPath, appByName;
+    appByPath.reserve(apps.size() * 2 + 8);
+    appByName.reserve(apps.size() * 2 + 8);
+    for (const TrafficAppRow& a : apps) {
+        if (!a.path.empty()) appByPath.emplace(LowerKey(a.path), &a);
+        if (!a.name.empty()) appByName.emplace(LowerKey(a.name), &a);
+    }
+    std::unordered_map<std::string, const TrafficIpRow*> ipMap;
+    ipMap.reserve(ips.size() * 2 + 8);
+    for (const TrafficIpRow& r : ips) ipMap.emplace(r.ip, &r);
+    std::unordered_map<std::uint16_t, const TrafficPortRow*> portMap;
+    portMap.reserve(ports.size() * 2 + 8);
+    for (const TrafficPortRow& r : ports) portMap.emplace(r.port, &r);
+
+    std::unordered_map<std::string, PaceState> next;
     std::vector<PaceSpec> specs;
     auto check = [&](const std::string& key, const PaceSpec& spec, std::uint32_t rxKBps,
                      std::uint32_t txKBps, bool have, std::uint64_t rxRate, std::uint64_t txRate) {
-        const auto prev = paceUntil_.find(key);
-        const bool wasPaced = prev != paceUntil_.end() && prev->second > now;
+        PaceState st;
+        const auto pit = paceState_.find(key);
+        if (pit != paceState_.end()) st = pit->second;
+        const std::uint64_t limitRx = static_cast<std::uint64_t>(rxKBps) * 1024ull;
+        const std::uint64_t limitTx = static_cast<std::uint64_t>(txKBps) * 1024ull;
+        bool over = false;
+        double allowed = 1.0;
         if (have) {
-            const bool overRx = rxKBps != 0 && rxRate > static_cast<std::uint64_t>(rxKBps) * 1024ull;
-            const bool overTx = txKBps != 0 && txRate > static_cast<std::uint64_t>(txKBps) * 1024ull;
-            if (overRx || overTx) {
-                next[key] = now + 180ull;
-                if (!wasPaced && paceHits_[key] < 0xFFFFFFFFu) ++paceHits_[key];
-            } else if (wasPaced) {
-                next[key] = prev->second;
+            if (limitRx != 0 && rxRate > limitRx) {
+                over = true;
+                allowed = std::min(allowed, static_cast<double>(limitRx) / static_cast<double>(rxRate));
+            }
+            if (limitTx != 0 && txRate > limitTx) {
+                over = true;
+                allowed = std::min(allowed, static_cast<double>(limitTx) / static_cast<double>(txRate));
             }
         }
-        if (next.count(key) != 0) {
-            PaceSpec s = spec;
-            s.key = key;
-            specs.push_back(std::move(s));
+        if (over) {
+            if (allowed < 0.05) allowed = 0.05;
+            if (allowed > 0.95) allowed = 0.95;
+            // 阻断期间测得的平均速率会被“零流量时段”稀释，直接按它算占空比会过冲；
+            // 因此允许比例只缓升（每周期最多 +5%），首次超限时直接采用计算值。
+            st.allowed = st.cycleStart == 0 ? allowed : std::min(st.allowed * 1.05, allowed);
+            st.calmCycles = 0;
+            if (st.cycleStart == 0 || now >= st.cycleStart + kCycleMs) {
+                // 新周期：仅在本周期开头阻断 (1 - 允许比例) 的时长，其余放行，形成平滑占空比限速。
+                st.cycleStart = now;
+                const double blockMs = (1.0 - st.allowed) * static_cast<double>(kCycleMs);
+                st.blockUntil = now + static_cast<std::uint64_t>(blockMs + 0.5);
+                if (paceHits_[key] < 0xFFFFFFFFu) ++paceHits_[key];
+            }
+        } else if (st.cycleStart != 0) {
+            // 已进入节流：连续 2 个周期不超限才退出，避免限速边缘来回抖动。
+            if (now >= st.cycleStart + kCycleMs) {
+                ++st.calmCycles;
+                if (st.calmCycles >= 2) {
+                    st = PaceState();
+                } else {
+                    st.cycleStart = now;
+                    st.blockUntil = now;  // 本周期全放行
+                }
+            }
+        }
+        st.blocked = st.cycleStart != 0 && now < st.blockUntil;
+        if (st.cycleStart != 0) {
+            if (st.blocked) {
+                PaceSpec s = spec;
+                s.key = key;
+                specs.push_back(std::move(s));
+            }
+            next[key] = st;
         }
     };
 
@@ -826,11 +913,11 @@ void Runtime::ApplyPacing(std::uint64_t now) {
         const std::string key = AppPaceKey(l.path);
         const std::string low = LowerKey(l.path);
         const TrafficAppRow* hit = nullptr;
-        for (const TrafficAppRow& a : apps) {
-            if (LowerKey(a.path.empty() ? a.name : a.path) == low || LowerKey(a.name) == low) {
-                hit = &a;
-                break;
-            }
+        auto it = appByPath.find(low);
+        if (it != appByPath.end()) hit = it->second;
+        if (!hit) {
+            it = appByName.find(low);
+            if (it != appByName.end()) hit = it->second;
         }
         PaceSpec spec;
         spec.appPath = low;
@@ -840,12 +927,8 @@ void Runtime::ApplyPacing(std::uint64_t now) {
     for (const TargetLimit& l : cfg_.targetLimits) {
         const std::string key = IpPaceKey(l.ip);
         const TrafficIpRow* hit = nullptr;
-        for (const TrafficIpRow& r : ips) {
-            if (r.ip == l.ip) {
-                hit = &r;
-                break;
-            }
-        }
+        const auto it = ipMap.find(l.ip);
+        if (it != ipMap.end()) hit = it->second;
         PaceSpec spec;
         ParseIp(l.ip, &spec.raddr);
         check(key, spec, l.rxKBps, l.txKBps, hit != nullptr, hit ? hit->rxRate : 0ull,
@@ -854,18 +937,14 @@ void Runtime::ApplyPacing(std::uint64_t now) {
     for (const PortLimit& l : cfg_.portLimits) {
         const std::string key = PortPaceKey(l.port);
         const TrafficPortRow* hit = nullptr;
-        for (const TrafficPortRow& r : ports) {
-            if (r.port == l.port) {
-                hit = &r;
-                break;
-            }
-        }
+        const auto it = portMap.find(l.port);
+        if (it != portMap.end()) hit = it->second;
         PaceSpec spec;
         spec.rport = l.port;
         check(key, spec, l.rxKBps, l.txKBps, hit != nullptr, hit ? hit->rxRate : 0ull,
               hit ? hit->txRate : 0ull);
     }
-    paceUntil_ = next;
+    paceState_ = std::move(next);
     std::sort(specs.begin(), specs.end(), [](const PaceSpec& a, const PaceSpec& b) {
         return a.key < b.key;
     });

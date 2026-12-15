@@ -48,6 +48,15 @@ struct PaceSpec {
     IpAddr raddr;             // 非零表示限定远端地址
 };
 
+// 黑名单模式下的拒绝规则条件：应用（可选）+ 远端地址（可选）+ 远端端口（可选），三者可组合。
+// 三者全空表示无条件拒绝（不支持，调用方必须避免下发，否则会变成断网）。
+struct DenySpec {
+    std::string key;       // 唯一键（规则 id + 条件），用于增量同步
+    std::string appPath;   // 非空表示限定该程序（完整路径，用于生成 appId blob）
+    IpAddr raddr;          // 非零表示限定远端地址（精确匹配）
+    std::uint16_t rport = 0;  // 非 0 表示限定远端端口
+};
+
 // 后端只搬运事实，不做决策：决策一律在 core 的 CompiledRules 里完成。
 class IFirewallBackend {
 public:
@@ -70,6 +79,8 @@ public:
     // 黑名单制后端的规则同步：把当前所有 Deny 规则涉及的程序路径下发。
     // 默认放行的后端（WFP）据此只挂少量 BLOCK filter；扣包后端不关心，空实现。
     virtual void SyncDenies(const std::vector<std::string>& /*paths*/) {}
+    // 黑名单制后端：把可落成 filter 的 Deny 规则（程序 / 远端 IP / 远端端口，可组合）下发。
+    virtual void SyncDenyFilters(const std::vector<DenySpec>& /*specs*/) {}
     // 限速节流：暂时 BLOCK 指定条件（与黑名单独立，不记账），为空表示全部解除。
     virtual void SyncPacing(const std::vector<PaceSpec>& /*specs*/) {}
 };
