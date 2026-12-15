@@ -12,6 +12,7 @@
 
 #include "log.h"
 #include "traffic.h"
+#include "win_acl.h"
 
 namespace ssn {
 namespace {
@@ -114,28 +115,33 @@ void LocalTm(std::int64_t unixSec, std::tm* out) {
 #endif
 }
 
-// 把 LocalDayKey 还原为本地当天 0 点的 Unix 时间（处理时区偏移非整天的取整误差）。
+// 把 LocalDayKey 还原为本地当天 0 点的 Unix 时间。
+// 注意：日键 = floor(本地零点 Unix 秒 / 86400)，在 UTC 以东的时区（如东八区）
+// dayKey*86400 实际落在本地前一天上午，必须按日历日回退/前进到正确的本地零点。
 std::int64_t DayKeyToMidnight(std::int64_t dayKey) {
-    std::int64_t guess = dayKey * 86400;
-    for (int i = 0; i < 3; ++i) {
+    auto localMidnightOfDay = [](std::int64_t sec) -> std::int64_t {
         std::tm tm;
-        LocalTm(guess, &tm);
+        LocalTm(sec, &tm);
         tm.tm_hour = 0;
         tm.tm_min = 0;
         tm.tm_sec = 0;
         tm.tm_isdst = -1;
-        guess = static_cast<std::int64_t>(std::mktime(&tm));
-        std::tm tm2;
-        LocalTm(guess, &tm2);
-        tm2.tm_hour = 0;
-        tm2.tm_min = 0;
-        tm2.tm_sec = 0;
-        tm2.tm_isdst = -1;
-        const std::int64_t mid = static_cast<std::int64_t>(std::mktime(&tm2));
-        if (mid == guess) break;
-        guess = mid;
+        return static_cast<std::int64_t>(std::mktime(&tm));
+    };
+    std::int64_t m = localMidnightOfDay(dayKey * 86400);
+    for (int i = 0; i < 3; ++i) {
+        const std::int64_t k = HistoryDb::LocalDayKey(m);
+        if (k == dayKey) return m;
+        std::tm tm;
+        LocalTm(m, &tm);
+        tm.tm_mday += (k < dayKey) ? 1 : -1;
+        tm.tm_hour = 0;
+        tm.tm_min = 0;
+        tm.tm_sec = 0;
+        tm.tm_isdst = -1;
+        m = static_cast<std::int64_t>(std::mktime(&tm));
     }
-    return guess;
+    return m;
 }
 
 std::string DayKeyString(std::int64_t dayKey) {
@@ -462,6 +468,11 @@ void HistoryDb::Sample(std::uint64_t nowMs, const TrafficStore& traffic, std::in
             curHour_ = hourKey;
             curMinute_ = minuteKey;
         }
+    }
+    // 每天首次采样时把 7 天前的分钟行折叠进小时表，控制 minute 表体量且总量不丢。
+    if (started_ && lastDownsampleDay_ != curDay_) {
+        lastDownsampleDay_ = curDay_;
+        DownsampleMinutes();
     }
 
     // 总量增量（会话计数器被 Reset 时重新开始计增量，不清历史）。
@@ -878,6 +889,62 @@ bool HistoryDb::FlushMinute(bool force) {
     return true;
 }
 
+void HistoryDb::DownsampleMinutes() {
+    if (!db_ || !schemaOk_) return;
+    const std::int64_t todayKey = started_ ? curDay_
+                                           : LocalDayKey(static_cast<std::int64_t>(std::time(nullptr)));
+    const std::int64_t cutoffDay = todayKey - 7;
+    const std::int64_t cutoffMinute = DayKeyToMidnight(cutoffDay) / 60;
+    if (cutoffMinute <= 0) return;
+    // 先查有没有需要处理的行，避免每天做空事务。
+    {
+        Stmt q(db_, "SELECT 1 FROM minute WHERE ts < ?1 LIMIT 1");
+        q.BindI64(1, cutoffMinute);
+        if (!q.Step()) return;
+    }
+    if (!Exec("BEGIN IMMEDIATE;")) return;
+    bool ok = true;
+    {
+        // hour 表在整点切换时已经记录了完整小时；只有缺失对应小时的旧分钟数据才补插，防止重复计数。
+        sqlite3_stmt* st = nullptr;
+        const char* sql =
+            "INSERT INTO hour(ts,rx,tx,tcp_rx,tcp_tx,udp_rx,udp_tx,denied)"
+            " SELECT m.ts/60, SUM(m.rx), SUM(m.tx), SUM(m.tcp_rx), SUM(m.tcp_tx),"
+            " SUM(m.udp_rx), SUM(m.udp_tx), SUM(m.denied)"
+            " FROM minute m WHERE m.ts < ?1"
+            " AND NOT EXISTS (SELECT 1 FROM hour h WHERE h.ts = m.ts/60)"
+            " GROUP BY m.ts/60";
+        if (sqlite3_prepare_v2(db_, sql, -1, &st, nullptr) != SQLITE_OK) {
+            ok = false;
+        } else {
+            sqlite3_bind_int64(st, 1, cutoffMinute);
+            if (sqlite3_step(st) != SQLITE_DONE) ok = false;
+            sqlite3_finalize(st);
+        }
+    }
+    if (ok) {
+        sqlite3_stmt* st = nullptr;
+        if (sqlite3_prepare_v2(db_, "DELETE FROM minute WHERE ts < ?1", -1, &st, nullptr) != SQLITE_OK) {
+            ok = false;
+        } else {
+            sqlite3_bind_int64(st, 1, cutoffMinute);
+            if (sqlite3_step(st) != SQLITE_DONE) ok = false;
+            sqlite3_finalize(st);
+        }
+    }
+    if (!ok) {
+        err_ = sqlite3_errmsg(db_);
+        Exec("ROLLBACK;");
+        SSN_LOGW("downsample minutes failed (%s)", err_.c_str());
+        return;
+    }
+    if (!Exec("COMMIT;")) {
+        Exec("ROLLBACK;");
+        return;
+    }
+    InvalidateAggCache();
+}
+
 void HistoryDb::RollDay(std::int64_t newDay) {
     if (!db_ || !schemaOk_) return;
     // 不自动删除或裁剪任何历史数据；仅在开启自动压缩时回收空闲页。
@@ -1030,6 +1097,20 @@ HistorySummary HistoryDb::Summary() const {
         }
         sumDays(today - 6, &c.weekRx, &c.weekTx);
         sumDays(today - 29, &c.monthRx, &c.monthTx);
+        auto sumRange = [&](std::int64_t fromDay, std::int64_t toDayExcl, std::uint64_t* rx,
+                            std::uint64_t* tx) {
+            Stmt q(db_, "SELECT COALESCE(SUM(rx),0), COALESCE(SUM(tx),0) FROM day"
+                        " WHERE ts>=?1 AND ts<?2");
+            q.BindI64(1, fromDay);
+            q.BindI64(2, toDayExcl);
+            if (q.Step()) {
+                *rx = static_cast<std::uint64_t>(q.ColI64(0));
+                *tx = static_cast<std::uint64_t>(q.ColI64(1));
+            }
+        };
+        // 上一个滚动周期：前 7 天 / 前 30 天（与 weekRx/monthRx 对应）。
+        sumRange(today - 13, today - 6, &c.prev7Rx, &c.prev7Tx);
+        sumRange(today - 59, today - 29, &c.prev30Rx, &c.prev30Tx);
         auto cnt = [&](const char* table) -> std::uint64_t {
             Stmt q(db_, (std::string("SELECT COUNT(*) FROM ") + table).c_str());
             return q.Step() ? static_cast<std::uint64_t>(q.ColI64(0)) : 0ull;
@@ -1037,6 +1118,8 @@ HistorySummary HistoryDb::Summary() const {
         c.appRows = cnt("app_day");
         c.targetRows = cnt("target_day");
         c.portRows = cnt("port_day");
+        c.minuteRows = cnt("minute");
+        c.hourRows = cnt("hour");
         sumCache_ = c;
         sumCacheValid_ = true;
         sumCacheToday_ = today;
@@ -2001,7 +2084,8 @@ bool HistoryDb::QueryTargetRecentConns(const std::string& ip, int limit,
     return true;
 }
 
-bool HistoryDb::ExportCsv(const std::string& dir, std::string* msg) {
+bool HistoryDb::ExportCsv(const std::string& dir, std::string* msg, std::int64_t fromDay,
+                          std::int64_t toDay) {
     if (!db_ || !schemaOk_) {
         if (msg) *msg = "历史数据库未就绪";
         return false;
@@ -2019,6 +2103,10 @@ bool HistoryDb::ExportCsv(const std::string& dir, std::string* msg) {
         return false;
     }
     const std::string bom = "\xEF\xBB\xBF";
+    const std::int64_t dayLo = fromDay > 0 ? fromDay : 0;
+    const std::int64_t dayHi = toDay > 0 ? toDay + 1 : 9223372036854775807LL;
+    const std::int64_t secLo = fromDay > 0 ? DayKeyToMidnight(fromDay) : 0;
+    const std::int64_t secHi = toDay > 0 ? DayKeyToMidnight(toDay + 1) : 9223372036854775807LL;
     auto writeFile = [&](const char* name, const std::string& body, std::string* err) -> bool {
         const std::string path = (fs::path(dir) / name).string();
         std::ofstream f(path, std::ios::binary | std::ios::trunc);
@@ -2032,13 +2120,18 @@ bool HistoryDb::ExportCsv(const std::string& dir, std::string* msg) {
             if (err) *err = "写入不完整 " + path;
             return false;
         }
+        // 导出文件含历史流量/应用路径等隐私数据：收紧 ACL，仅本人、管理员与 SYSTEM 可读写。
+        HardenFileAcl(path);
         return true;
     };
     std::string err;
     // daily.csv
     {
         std::string out = "day,rx,tx,tcp_rx,tcp_tx,udp_rx,udp_tx,denied\r\n";
-        Stmt q(db_, "SELECT ts,rx,tx,tcp_rx,tcp_tx,udp_rx,udp_tx,denied FROM day ORDER BY ts");
+        Stmt q(db_, "SELECT ts,rx,tx,tcp_rx,tcp_tx,udp_rx,udp_tx,denied FROM day"
+                    " WHERE ts>=?1 AND ts<?2 ORDER BY ts");
+        q.BindI64(1, dayLo);
+        q.BindI64(2, dayHi);
         while (q.Step()) {
             out += DayKeyString(q.ColI64(0));
             for (int i = 1; i < 8; ++i) out += "," + std::to_string(q.ColI64(i));
@@ -2053,7 +2146,10 @@ bool HistoryDb::ExportCsv(const std::string& dir, std::string* msg) {
     {
         std::string out = "day,app,path,rx,tx,denied,top_port\r\n";
         Stmt q(db_, "SELECT d.day, a.name, a.path, d.rx, d.tx, d.denied, d.top_port"
-                    " FROM app_day d JOIN app a ON a.id=d.app_id ORDER BY d.day, (d.rx+d.tx) DESC");
+                    " FROM app_day d JOIN app a ON a.id=d.app_id"
+                    " WHERE d.day>=?1 AND d.day<?2 ORDER BY d.day, (d.rx+d.tx) DESC");
+        q.BindI64(1, dayLo);
+        q.BindI64(2, dayHi);
         while (q.Step()) {
             out += DayKeyString(q.ColI64(0));
             out += "," + CsvField(q.ColText(1)) + "," + CsvField(q.ColText(2));
@@ -2070,7 +2166,9 @@ bool HistoryDb::ExportCsv(const std::string& dir, std::string* msg) {
         std::string out = "day,ip,host,rx,tx,denied,top_port\r\n";
         Stmt q(db_, "SELECT d.day, t.ip, t.host, d.rx, d.tx, d.denied, d.top_port"
                     " FROM target_day d JOIN target t ON t.id=d.target_id"
-                    " ORDER BY d.day, (d.rx+d.tx) DESC");
+                    " WHERE d.day>=?1 AND d.day<?2 ORDER BY d.day, (d.rx+d.tx) DESC");
+        q.BindI64(1, dayLo);
+        q.BindI64(2, dayHi);
         while (q.Step()) {
             out += DayKeyString(q.ColI64(0));
             out += "," + CsvField(q.ColText(1)) + "," + CsvField(q.ColText(2));
@@ -2085,7 +2183,10 @@ bool HistoryDb::ExportCsv(const std::string& dir, std::string* msg) {
     // ports.csv
     {
         std::string out = "day,port,rx,tx,denied,apps\r\n";
-        Stmt q(db_, "SELECT day,port,rx,tx,denied,apps FROM port_day ORDER BY day, (rx+tx) DESC");
+        Stmt q(db_, "SELECT day,port,rx,tx,denied,apps FROM port_day"
+                    " WHERE day>=?1 AND day<?2 ORDER BY day, (rx+tx) DESC");
+        q.BindI64(1, dayLo);
+        q.BindI64(2, dayHi);
         while (q.Step()) {
             out += DayKeyString(q.ColI64(0));
             for (int i = 1; i < 6; ++i) out += "," + std::to_string(q.ColI64(i));
@@ -2101,7 +2202,10 @@ bool HistoryDb::ExportCsv(const std::string& dir, std::string* msg) {
         std::string out = "time,app,path,ip,port,proto,count\r\n";
         Stmt q(db_, "SELECT c.last_ts, a.name, a.path, t.ip, c.port, c.proto, c.count"
                     " FROM conn_log c JOIN app a ON a.id=c.app_id"
-                    " JOIN target t ON t.id=c.target_id ORDER BY c.last_ts DESC LIMIT 5000");
+                    " JOIN target t ON t.id=c.target_id"
+                    " WHERE c.last_ts>=?1 AND c.last_ts<?2 ORDER BY c.last_ts DESC LIMIT 5000");
+        q.BindI64(1, secLo);
+        q.BindI64(2, secHi);
         while (q.Step()) {
             std::tm tm;
             LocalTm(q.ColI64(0), &tm);
@@ -2116,7 +2220,13 @@ bool HistoryDb::ExportCsv(const std::string& dir, std::string* msg) {
             return false;
         }
     }
-    if (msg) *msg = "已导出历史 CSV 到 " + dir;
+    if (msg) {
+        *msg = "已导出历史 CSV 到 " + dir;
+        if (fromDay > 0 || toDay > 0) {
+            *msg += "（范围：" + (fromDay > 0 ? DayKeyString(fromDay) : std::string("最早")) + " ~ " +
+                    (toDay > 0 ? DayKeyString(toDay) : std::string("最新")) + "）";
+        }
+    }
     return true;
 }
 

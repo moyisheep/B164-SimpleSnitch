@@ -165,9 +165,11 @@ class TrafficStore {
 public:
     using HostLookup = std::function<std::string(const IpAddr& ip)>;
     using ProcLookup = std::function<bool(std::uint32_t pid, std::string* path)>;
+    using ServiceLookup = std::function<std::string(std::uint32_t pid)>;
 
     void SetHostLookup(HostLookup fn) { hostLookup_ = std::move(fn); }
     void SetProcLookup(ProcLookup fn) { procLookup_ = std::move(fn); }
+    void SetServiceLookup(ServiceLookup fn) { serviceLookup_ = std::move(fn); }
 
     void Record(const TrafficDelta& d, std::uint64_t now);
     // 引擎判定回调：累计流数/拒绝计数（允许的流量由 Record 负责字节）。
@@ -267,6 +269,7 @@ private:
     struct ProcEnt {
         std::string path;
         std::string name;
+        std::string serviceTag;  // svchost 托管服务短标签，用于把同一 svchost 按服务拆分为多行
         std::uint64_t expireMs = 0;
         // 缓存对应的 AppEnt 槽位（路径键只在首次解析时归一化/哈希一次；槽位被复用后靠哈希校验失效）。
         std::size_t appSlot = 0;
@@ -281,7 +284,8 @@ private:
     static void AddUniqueIp(std::vector<IpAddr>& v, const IpAddr& ip, std::size_t cap);
     static void AddPort(std::vector<PortCount>& v, std::uint16_t port, std::uint64_t bytes);
     static void TopPorts(const std::vector<PortCount>& v, std::uint16_t* first, std::uint16_t* second);
-    AppEnt* EnsureApp(const std::string& path, std::uint32_t pid, std::uint64_t now);
+    AppEnt* EnsureApp(const std::string& path, std::uint32_t pid, std::uint64_t now,
+                      const std::string& serviceTag = std::string());
     AppEnt* EnsureAppForProc(ProcEnt& pe, std::uint32_t pid, std::uint64_t now);
     IpEnt* EnsureIp(const IpAddr& ip, std::uint64_t now);
     PortEnt* EnsurePort(std::uint16_t port, std::uint64_t now);
@@ -301,6 +305,7 @@ private:
 
     HostLookup hostLookup_;
     ProcLookup procLookup_;
+    ServiceLookup serviceLookup_;
 
     std::uint64_t lastTickMs_ = 0;
     std::uint64_t rateMarkMs_ = 0;

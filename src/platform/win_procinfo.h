@@ -78,4 +78,18 @@ bool QueryOwnerPid6(std::uint8_t proto, const std::uint8_t* laddr16, std::uint16
 // 取镜像路径、发布者显示名、SID。失败只留空字段，不抛异常。
 bool QueryProcInfo(std::uint32_t pid, ProcInfo* out);
 
+// 进程详情：发布者签名、父进程、命令行、svchost 托管服务（无权限读取的字段留空）。
+struct ProcDetail {
+    std::string publisher;
+    std::string parentName;
+    std::string cmdline;
+    std::string services;  // svchost 托管服务，多个用 "; " 连接
+    int sigState = 0;      // 0 未签名/未知 1 签名有效 2 签名无效
+    bool ok = false;
+};
+std::string QueryPublisherForFile(const std::string& pathUtf8, int* sigState);
+bool QueryProcessServices(std::uint32_t pid, std::string* out);
+std::string QueryProcessServiceTag(std::uint32_t pid);
+bool QueryProcDetail(std::uint32_t pid, ProcDetail* out);
+
 }  // namespace ssn

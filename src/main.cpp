@@ -9,6 +9,7 @@
 #include <SDL3/SDL.h>
 
 #ifdef _WIN32
+#include <dbghelp.h>
 #include <windows.h>
 #include <shlobj.h>
 #include <dwmapi.h>
@@ -20,6 +21,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <cwchar>
+#include <exception>
 #include <string>
 #include <vector>
 
@@ -34,6 +36,67 @@
 #include "win_autostart.h"
 
 namespace {
+
+// ---- 崩溃转储：UI 主循环/渲染中未处理的 SEH 异常与 terminate 都落到数据目录 crash\*.dmp ----
+#ifdef _WIN32
+std::wstring g_crashDir;
+std::atomic<bool> g_crashing{ false };
+
+std::wstring WidePath(const std::string& s) {
+    if (s.empty()) return std::wstring();
+    const int n = MultiByteToWideChar(CP_UTF8, 0, s.c_str(), static_cast<int>(s.size()), nullptr, 0);
+    if (n <= 0) return std::wstring();
+    std::wstring w(static_cast<std::size_t>(n), L'\0');
+    MultiByteToWideChar(CP_UTF8, 0, s.c_str(), static_cast<int>(s.size()), w.data(), n);
+    return w;
+}
+
+std::wstring NextCrashDumpPath() {
+    SYSTEMTIME st;
+    GetLocalTime(&st);
+    wchar_t name[96];
+    std::swprintf(name, 96, L"crash_%04u%02u%02u_%02u%02u%02u.dmp", st.wYear, st.wMonth, st.wDay,
+                  st.wHour, st.wMinute, st.wSecond);
+    std::wstring dir = g_crashDir;
+    if (dir.empty()) {
+        wchar_t tmp[MAX_PATH];
+        const DWORD n = GetTempPathW(MAX_PATH, tmp);
+        if (n > 0) dir.assign(tmp, n);
+        if (!dir.empty() && dir.back() != L'\\' && dir.back() != L'/') dir += L'\\';
+        dir += L"simple-snitch-crash";
+    }
+    CreateDirectoryW(dir.c_str(), nullptr);
+    if (!dir.empty() && dir.back() != L'\\' && dir.back() != L'/') dir += L'\\';
+    return dir + name;
+}
+
+void WriteCrashDump(EXCEPTION_POINTERS* ep) {
+    if (g_crashing.exchange(true)) return;
+    const std::wstring path = NextCrashDumpPath();
+    HANDLE h = CreateFileW(path.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS,
+                           FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (h != INVALID_HANDLE_VALUE) {
+        MINIDUMP_EXCEPTION_INFORMATION mei{};
+        mei.ThreadId = GetCurrentThreadId();
+        mei.ExceptionPointers = ep;
+        mei.ClientPointers = FALSE;
+        MiniDumpWriteDump(GetCurrentProcess(), GetCurrentProcessId(), h, MiniDumpNormal,
+                          ep ? &mei : nullptr, nullptr, nullptr);
+        CloseHandle(h);
+        // 转储落在用户数据目录 crash\ 下，继承数据目录 ACL（仅本人/SYSTEM/Administrators）。
+    }
+}
+
+LONG WINAPI CrashUnhandledFilter(EXCEPTION_POINTERS* ep) {
+    WriteCrashDump(ep);
+    return EXCEPTION_EXECUTE_HANDLER;
+}
+
+void CrashOnTerminate() {
+    WriteCrashDump(nullptr);
+    TerminateProcess(GetCurrentProcess(), 3);
+}
+#endif
 
 std::string AppDataDir() {
 #ifdef _WIN32
@@ -197,6 +260,10 @@ int main(int argc, char** argv) {
         const std::string ptr = ssn::ReadDataDirPointer(effectiveHome);
         if (!ptr.empty()) effectiveHome = ptr;
     }
+    // 崩溃转储写到数据目录 crash\ 下，先于窗口/渲染/主循环安装处理器。
+    g_crashDir = WidePath(effectiveHome) + L"\\crash";
+    SetUnhandledExceptionFilter(CrashUnhandledFilter);
+    std::set_terminate(CrashOnTerminate);
     const std::wstring mutexName = SingleMutexName(effectiveHome);
     HANDLE singleMutex = CreateMutexW(nullptr, TRUE, mutexName.c_str());
     if (singleMutex != nullptr && GetLastError() == ERROR_ALREADY_EXISTS) {

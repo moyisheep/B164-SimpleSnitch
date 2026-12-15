@@ -9,6 +9,8 @@
 #include <system_error>
 #include <vector>
 
+#include "win_acl.h"
+
 namespace ssn {
 namespace {
 
@@ -246,6 +248,7 @@ bool Backup::Create(const Paths& paths, const std::string& outFile,
         buf.insert(buf.end(), data.begin(), data.end());
     }
     if (ok) ok = WriteFileAtomic(fs::path(outFile), buf, &fail);
+    if (ok) HardenFileAcl(outFile);  // 备份包含配置/规则/历史库，收紧到仅本人与管理员可读写
     if (!dbTmp.empty()) {
         std::error_code ec;
         fs::remove(dbTmp, ec);

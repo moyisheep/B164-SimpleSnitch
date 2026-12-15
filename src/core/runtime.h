@@ -68,8 +68,9 @@ public:
     std::uint32_t PortLimitRxKBps(std::uint16_t port) const;
     std::uint32_t PortLimitTxKBps(std::uint16_t port) const;
     std::uint32_t LimitHits(int kind, const std::string& key) const;
-    // 导出长期历史为 CSV 到指定目录。
-    bool ExportHistoryCsv(const std::string& dir, std::string* msg);
+    // 导出长期历史为 CSV 到指定目录；period 为当前统计周期，range 为 "YYYY-MM-DD~YYYY-MM-DD"（可空，优先于周期）。
+    bool ExportHistoryCsv(const std::string& dir, std::string* msg, int period = 4,
+                          const std::string& range = std::string());
     // 数据库自动压缩开关 / 立即压缩 / 全部限速规则列表 JSON。
     bool SetDbAutoCompress(bool on);
     bool DbAutoCompress() const { return cfg_.dbAutoCompress; }
@@ -165,7 +166,7 @@ private:
     std::unordered_map<std::string, std::uint32_t> paceHits_;  // 限速触发次数
     std::uint64_t paceTick_ = 0;
     std::string paceApplied_;
-    std::unordered_set<std::uint64_t> seenConns_;  // 最近连接去重（哈希键，避免每秒拼接字符串）
+    std::unordered_map<std::uint64_t, std::uint64_t> connFirstSeen_;  // 连接键 → 首次观测单调时间(ms)
 
     bool demo_ = false;
     bool paused_ = false;

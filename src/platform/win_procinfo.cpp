@@ -13,9 +13,14 @@
 
 #include <iphlpapi.h>
 #include <sddl.h>
+#include <tlhelp32.h>
 #include <wincrypt.h>
+#include <wintrust.h>
+#include <softpub.h>
 
 #include <cstring>
+#include <mutex>
+#include <unordered_map>
 #include <vector>
 
 #include "ring.h"  // NowMs()
@@ -23,6 +28,7 @@
 #pragma comment(lib, "iphlpapi.lib")
 #pragma comment(lib, "advapi32.lib")
 #pragma comment(lib, "crypt32.lib")
+#pragma comment(lib, "wintrust.lib")
 
 namespace ssn {
 namespace {
@@ -157,6 +163,198 @@ void QuerySignature(const std::string& pathUtf8, std::string* out) {
         CertCloseStore(store, 0);
     }
 }
+
+std::wstring WidenPath(const std::string& s) {
+    if (s.empty()) return std::wstring();
+    const int n = MultiByteToWideChar(CP_UTF8, 0, s.c_str(), static_cast<int>(s.size()), nullptr, 0);
+    if (n <= 0) return std::wstring();
+    std::wstring w(static_cast<std::size_t>(n), L'\0');
+    MultiByteToWideChar(CP_UTF8, 0, s.c_str(), static_cast<int>(s.size()), w.data(), n);
+    return w;
+}
+
+bool BaseNameIs(const std::string& path, const char* exeLower) {
+    if (path.empty()) return false;
+    std::size_t pos = path.find_last_of("\\/");
+    const std::size_t start = (pos == std::string::npos) ? 0 : pos + 1;
+    std::size_t i = 0;
+    for (; i < std::strlen(exeLower); ++i) {
+        if (start + i >= path.size()) return false;
+        char c = path[start + i];
+        if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
+        if (c != exeLower[i]) return false;
+    }
+    return start + i == path.size();
+}
+
+// WinVerifyTrust 校验嵌入签名（只做本地校验，不联网吊销检查；失败返回 0/2 由发布者名是否存在区分）。
+bool VerifyFileTrust(const std::wstring& wp) {
+    WINTRUST_FILE_INFO fi{};
+    fi.cbStruct = sizeof(fi);
+    fi.pcwszFilePath = wp.c_str();
+    WINTRUST_DATA wd{};
+    wd.cbStruct = sizeof(wd);
+    wd.dwUIChoice = WTD_UI_NONE;
+    wd.fdwRevocationChecks = WTD_REVOKE_NONE;
+    wd.dwUnionChoice = WTD_CHOICE_FILE;
+    wd.pFile = &fi;
+    wd.dwStateAction = WTD_STATEACTION_VERIFY;
+    wd.dwProvFlags = WTD_CACHE_ONLY_URL_RETRIEVAL;
+    GUID act = WINTRUST_ACTION_GENERIC_VERIFY_V2;
+    const LONG st = WinVerifyTrust(nullptr, &act, &wd);
+    wd.dwStateAction = WTD_STATEACTION_CLOSE;
+    WinVerifyTrust(nullptr, &act, &wd);
+    return st == ERROR_SUCCESS;
+}
+
+std::mutex g_sigMu;
+std::unordered_map<std::string, std::pair<std::string, int>> g_sigCache;
+
+std::string EnumHostedServices(DWORD pid) {
+    SC_HANDLE scm = OpenSCManagerW(nullptr, nullptr, SC_MANAGER_ENUMERATE_SERVICE);
+    if (!scm) return std::string();
+    DWORD needed = 0, count = 0, resume = 0;
+    EnumServicesStatusExW(scm, SC_ENUM_PROCESS_INFO, SERVICE_WIN32, SERVICE_STATE_ALL, nullptr, 0,
+                          &needed, &count, &resume, nullptr);
+    std::string out;
+    if (GetLastError() == ERROR_MORE_DATA && needed > 0 && needed < (32u << 20)) {
+        std::vector<unsigned char> buf(needed);
+        resume = 0;
+        if (EnumServicesStatusExW(scm, SC_ENUM_PROCESS_INFO, SERVICE_WIN32, SERVICE_STATE_ALL,
+                                  buf.data(), needed, &needed, &count, &resume, nullptr)) {
+            const auto* arr = reinterpret_cast<const LPENUM_SERVICE_STATUS_PROCESSW>(buf.data());
+            int shown = 0;
+            for (DWORD i = 0; i < count && shown < 12; ++i) {
+                if (arr[i].ServiceStatusProcess.dwProcessId != pid) continue;
+                const std::string nm = WToU8(arr[i].lpServiceName ? arr[i].lpServiceName
+                                                                  : arr[i].lpDisplayName);
+                if (nm.empty()) continue;
+                if (!out.empty()) out += "; ";
+                out += nm;
+                ++shown;
+            }
+        }
+    }
+    CloseServiceHandle(scm);
+    return out;
+}
+
+std::mutex g_svcMu;
+struct SvcCacheEnt {
+    std::uint64_t expire = 0;
+    std::string full;
+    std::string tag;
+};
+std::unordered_map<std::uint32_t, SvcCacheEnt> g_svcCache;
+
+void ServicesForPid(std::uint32_t pid, std::string* full, std::string* tag) {
+    if (full) full->clear();
+    if (tag) tag->clear();
+    const std::uint64_t now = NowMs();
+    {
+        std::lock_guard<std::mutex> lk(g_svcMu);
+        const auto it = g_svcCache.find(pid);
+        if (it != g_svcCache.end() && it->second.expire > now) {
+            if (full) *full = it->second.full;
+            if (tag) *tag = it->second.tag;
+            return;
+        }
+    }
+    std::string f = EnumHostedServices(pid);
+    std::string t;
+    if (!f.empty()) {
+        const std::size_t p = f.find("; ");
+        t = (p == std::string::npos) ? f : f.substr(0, p);
+        if (p != std::string::npos) {
+            int extra = 0;
+            std::size_t pos = p;
+            while ((pos = f.find("; ", pos)) != std::string::npos) {
+                ++extra;
+                pos += 2;
+            }
+            if (extra > 0) t += "+" + std::to_string(extra);
+        }
+    }
+    {
+        std::lock_guard<std::mutex> lk(g_svcMu);
+        if (g_svcCache.size() > 128) g_svcCache.clear();
+        SvcCacheEnt e;
+        e.expire = now + 30000ull;
+        e.full = f;
+        e.tag = t;
+        g_svcCache[pid] = std::move(e);
+    }
+    if (full) *full = f;
+    if (tag) *tag = t;
+}
+
+std::string QueryParentName(DWORD pid) {
+    HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+    if (snap == INVALID_HANDLE_VALUE) return std::string();
+    PROCESSENTRY32W pe{};
+    pe.dwSize = sizeof(pe);
+    DWORD parent = 0;
+    if (Process32FirstW(snap, &pe)) {
+        do {
+            if (pe.th32ProcessID == pid) {
+                parent = pe.th32ParentProcessID;
+                break;
+            }
+        } while (Process32NextW(snap, &pe));
+    }
+    std::string name;
+    if (parent != 0) {
+        pe.dwSize = sizeof(pe);
+        if (Process32FirstW(snap, &pe)) {
+            do {
+                if (pe.th32ProcessID == parent) {
+                    name = WToU8(pe.szExeFile);
+                    break;
+                }
+            } while (Process32NextW(snap, &pe));
+        }
+    }
+    CloseHandle(snap);
+    return name;
+}
+
+std::string QueryCmdline(DWORD pid) {
+    HMODULE nt = GetModuleHandleW(L"ntdll.dll");
+    if (!nt) return std::string();
+    using PFN = LONG(NTAPI*)(HANDLE, ULONG, PVOID, ULONG, PULONG);
+    const PFN fn = reinterpret_cast<PFN>(GetProcAddress(nt, "NtQueryInformationProcess"));
+    if (!fn) return std::string();
+    HANDLE h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_VM_READ, FALSE, pid);
+    if (!h) return std::string();
+    struct US {
+        USHORT Length;
+        USHORT MaximumLength;
+        wchar_t* Buffer;
+    };
+    std::string out;
+    ULONG size = 8192;
+    std::vector<unsigned char> buf(size);
+    ULONG ret = 0;
+    const LONG st = fn(h, 60 /* ProcessCommandLineInformation */, buf.data(), size, &ret);
+    if (st == 0) {
+        const US* us = reinterpret_cast<const US*>(buf.data());
+        if (us->Length > 0 && us->Buffer != nullptr && us->Length < 60000 &&
+            reinterpret_cast<const unsigned char*>(us->Buffer) >= buf.data() &&
+            reinterpret_cast<const unsigned char*>(us->Buffer) + us->Length <= buf.data() + size) {
+            const int chars = static_cast<int>(us->Length / sizeof(wchar_t));
+            const int n = WideCharToMultiByte(CP_UTF8, 0, us->Buffer, chars, nullptr, 0, nullptr, nullptr);
+            if (n > 0) {
+                out.resize(static_cast<std::size_t>(n));
+                WideCharToMultiByte(CP_UTF8, 0, us->Buffer, chars, out.data(), n, nullptr, nullptr);
+            }
+        }
+    }
+    CloseHandle(h);
+    return out;
+}
+
+std::mutex g_detMu;
+std::unordered_map<std::uint32_t, std::pair<std::uint64_t, ProcDetail>> g_detCache;
 
 }  // namespace
 
@@ -339,6 +537,82 @@ bool QueryProcInfo(std::uint32_t pid, ProcInfo* out) {
     CloseHandle(h);
     if (out->ok && out->signature.empty()) QuerySignature(out->path, &out->signature);
     return out->ok;
+}
+
+std::string QueryPublisherForFile(const std::string& pathUtf8, int* sigState) {
+    if (sigState) *sigState = 0;
+    if (pathUtf8.empty()) return std::string();
+    const std::uint64_t now = NowMs();
+    {
+        std::lock_guard<std::mutex> lk(g_sigMu);
+        const auto it = g_sigCache.find(pathUtf8);
+        if (it != g_sigCache.end()) {
+            if (sigState) *sigState = it->second.second;
+            return it->second.first;
+        }
+    }
+    std::string pub;
+    QuerySignature(pathUtf8, &pub);
+    const std::wstring wp = WidenPath(pathUtf8);
+    const bool trusted = !wp.empty() && VerifyFileTrust(wp);
+    int state = 0;
+    if (!pub.empty()) state = trusted ? 1 : 2;
+    {
+        std::lock_guard<std::mutex> lk(g_sigMu);
+        if (g_sigCache.size() > 256) g_sigCache.clear();
+        g_sigCache[pathUtf8] = std::make_pair(pub, state);
+    }
+    if (sigState) *sigState = state;
+    return pub;
+}
+
+bool QueryProcessServices(std::uint32_t pid, std::string* out) {
+    if (!out) return false;
+    out->clear();
+    if (pid == 0) return false;
+    ServicesForPid(pid, out, nullptr);
+    return !out->empty();
+}
+
+std::string QueryProcessServiceTag(std::uint32_t pid) {
+    if (pid == 0) return std::string();
+    std::string tag;
+    ServicesForPid(pid, nullptr, &tag);
+    return tag;
+}
+
+bool QueryProcDetail(std::uint32_t pid, ProcDetail* out) {
+    if (!out || pid == 0) return false;
+    const std::uint64_t now = NowMs();
+    {
+        std::lock_guard<std::mutex> lk(g_detMu);
+        const auto it = g_detCache.find(pid);
+        if (it != g_detCache.end() && it->second.first > now) {
+            *out = it->second.second;
+            return out->ok;
+        }
+    }
+    ProcDetail d;
+    ProcInfo pi;
+    std::string path;
+    if (QueryProcInfo(pid, &pi) && pi.ok) {
+        path = pi.path;
+        d.ok = true;
+    }
+    if (!path.empty()) {
+        d.publisher = QueryPublisherForFile(path, &d.sigState);
+        if (BaseNameIs(path, "svchost.exe")) ServicesForPid(pid, &d.services, nullptr);
+    }
+    d.parentName = QueryParentName(pid);
+    d.cmdline = QueryCmdline(pid);
+    if (!d.ok && !d.parentName.empty()) d.ok = true;
+    {
+        std::lock_guard<std::mutex> lk(g_detMu);
+        if (g_detCache.size() > 64) g_detCache.clear();
+        g_detCache[pid] = std::make_pair(now + 10000ull, d);
+    }
+    *out = d;
+    return d.ok;
 }
 
 }  // namespace ssn

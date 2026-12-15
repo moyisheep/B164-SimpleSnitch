@@ -45,6 +45,7 @@ target_link_libraries(SimpleSnitch PRIVATE
   dwmapi
   ole32
   wtsapi32
+  dbghelp
 )
 target_compile_options(SimpleSnitch PRIVATE /utf-8 /W4 /permissive- /wd4244 /wd4267
   "/FI${CMAKE_CURRENT_SOURCE_DIR}/src/platform/win_prelude.h")
@@ -59,3 +60,9 @@ foreach(dll SDL3.dll SDL3_ttf.dll freetype.dll libpng16.dll brotlicommon.dll bro
       COMMAND ${CMAKE_COMMAND} -E copy_if_different "${SS_VCPKG_BIN}/${dll}" "$<TARGET_FILE_DIR:SimpleSnitch>")
   endif()
 endforeach()
+
+# 单元测试：tests/ 下独立可执行文件，`ctest -C Release` 运行。
+include(CTest)
+if(BUILD_TESTING)
+  add_subdirectory(tests)
+endif()

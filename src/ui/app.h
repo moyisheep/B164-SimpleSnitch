@@ -70,6 +70,7 @@ private:
         std::uint32_t apps = 0;
         std::uint32_t limitHits = 0;
         std::uint32_t live = 0, portCount = 0;
+        std::uint32_t groupIps = 0;  // 按域名聚合时该组包含的 IP 数
         std::uint16_t topPort = 0, topPort2 = 0;
         std::uint64_t tx = 0, rx = 0, txRate = 0, rxRate = 0, denied = 0, lastTick = 0;
     };
@@ -84,6 +85,7 @@ private:
         std::uint32_t pid = 0;
         std::uint16_t rport = 0, lport = 0;
         std::uint8_t state = 0, proto = 0;
+        std::uint32_t ageSec = 0;
     };
     struct FadingConn {
         ConnItem item;
@@ -115,6 +117,9 @@ private:
         std::uint32_t histDays = 0;
         std::uint64_t todayRx = 0, todayTx = 0, weekRx = 0, weekTx = 0, monthRx = 0, monthTx = 0;
         std::uint64_t histTotalRx = 0, histTotalTx = 0, histTotalDenied = 0, todayDenied = 0;
+        std::uint64_t prev7Rx = 0, prev7Tx = 0, prev30Rx = 0, prev30Tx = 0;
+        std::uint32_t histMinuteRows = 0, histHourRows = 0, histAppRows = 0, histTargetRows = 0,
+                      histPortRows = 0;
         std::uint64_t periodRx = 0, periodTx = 0, periodDenied = 0;
         std::uint64_t thisWeekRx = 0, thisWeekTx = 0, thisWeekDenied = 0;
         std::uint64_t lastWeekRx = 0, lastWeekTx = 0, lastWeekDenied = 0;
@@ -167,6 +172,8 @@ private:
         std::uint32_t pid = 0, live = 0;
         std::uint64_t tx = 0, rx = 0, txRate = 0, rxRate = 0, denied = 0, flows = 0;
         std::uint32_t limitRx = 0, limitTx = 0, limitHits = 0;
+        std::string publisher, parent, cmdline, services;
+        int sigState = 0;
         std::vector<DetailPair> ips;
         std::vector<DetailPort> ports;
         std::vector<DetailConn> conns;
@@ -218,6 +225,7 @@ private:
     // ---- 数据 ----
     void FromSnapshot(const UiSnapshot& s);
     void SortModel();
+    void RebuildIpGroups();
     static std::uint64_t ConnIdent(const ConnItem& c);
     void ApplyRulesText(const std::string& json);
     void PushRules();
@@ -377,7 +385,16 @@ private:
     bool appsSortDesc_ = true;
     int ipsSortCol_ = 6;
     bool ipsSortDesc_ = true;
-    int connsSortCol_ = 6;
+    bool ipGroup_ = false;  // IP 页按域名聚合
+    std::vector<IpRow> ipGroups_;
+    // 图表悬浮提示用的最近一次绘制区域
+    bool ovChartValid_ = false;
+    float ovGx_ = 0, ovGy_ = 0, ovGw_ = 0, ovGh_ = 0;
+    int ovN_ = 0;
+    bool stTrendValid_ = false;
+    float stTx_ = 0, stTy_ = 0, stTw_ = 0, stTh_ = 0;
+    int stTn_ = 0;
+    int connsSortCol_ = 7;
     bool connsSortDesc_ = false;
     int portsSortCol_ = 2;
     bool portsSortDesc_ = true;
@@ -428,6 +445,7 @@ private:
     std::uint32_t limitHits_ = 0;
     std::string limitKey_, limitName_, limitRxBuf_, limitTxBuf_;
     std::string histExportMsg_;
+    std::string histCsvRange_;
     int histExportReq_ = 0;
     std::uint64_t trayTipTick_ = 0;
     std::string lastTrayTip_;  // 托盘提示文本没变就不重复 Shell_NotifyIcon

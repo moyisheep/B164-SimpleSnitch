@@ -7,7 +7,7 @@
 namespace ssn {
 
 constexpr std::uint32_t kSnapMagic = 0x53534E50u;  // 'SSNP'
-constexpr std::uint32_t kSnapVersion = 10u;
+constexpr std::uint32_t kSnapVersion = 11u;
 
 constexpr int SNAP_APPS = 512;
 constexpr int SNAP_IPS = 512;
@@ -86,6 +86,7 @@ struct SnapConn {
     std::uint8_t state;
     std::uint8_t proto;
     std::uint16_t pad;
+    std::uint32_t ageSec;  // 首次观测到该连接至今的秒数
 };
 
 struct SnapPrompt {
@@ -159,6 +160,17 @@ struct UiSnapshot {
     std::uint64_t histTotalTx;
     std::uint64_t histTotalDenied;
     std::uint64_t todayDenied;
+    // 滚动 7 天 / 30 天的上一个同期（与 week/month 对比）
+    std::uint64_t prev7Rx;
+    std::uint64_t prev7Tx;
+    std::uint64_t prev30Rx;
+    std::uint64_t prev30Tx;
+    // 历史库各表行数（设置页数据治理展示）
+    std::uint32_t histMinuteRows;
+    std::uint32_t histHourRows;
+    std::uint32_t histAppRows;
+    std::uint32_t histTargetRows;
+    std::uint32_t histPortRows;
     // 当前统计周期的汇总与 24 小时活跃分布（统计页）
     std::uint64_t periodRx;
     std::uint64_t periodTx;

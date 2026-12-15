@@ -44,6 +44,8 @@ struct HistorySummary {
     std::uint64_t todayDenied = 0, totalDenied = 0;
     std::int64_t oldestDay = 0, newestDay = 0;
     std::uint64_t appRows = 0, targetRows = 0, portRows = 0;
+    std::uint64_t minuteRows = 0, hourRows = 0;
+    std::uint64_t prev7Rx = 0, prev7Tx = 0, prev30Rx = 0, prev30Tx = 0;
 };
 
 // 历史库里的累计条目（应用 / 目标 IP），用于应用页与目标页展示跨重启的历史记录。
@@ -200,7 +202,11 @@ public:
                                 std::vector<HistoryRecentAppConn>* out) const;
 
     // 导出历史库为 CSV 文件（daily / apps / targets / ports / recent_conns）。
-    bool ExportCsv(const std::string& dir, std::string* msg);
+    // fromDay / toDay 为本地日键闭区间；0 表示不设边界。
+    bool ExportCsv(const std::string& dir, std::string* msg, std::int64_t fromDay = 0,
+                   std::int64_t toDay = 0);
+    // 把 7 天前的 minute 行折叠进 hour（仅在 hour 缺失对应小时时插入，避免重复计数）并删除旧分钟行。
+    void DownsampleMinutes();
     // 取出并清零内部耗时计数（周期性性能日志用）。
     HistoryPerf TakePerf() const;
 
@@ -277,6 +283,7 @@ private:
     Totals lastTotals_;
     Totals minDelta_;   // 本分钟尚未写出的增量
     Totals hourDelta_;  // 本小时尚未写出的增量
+    std::int64_t lastDownsampleDay_ = 0;
     std::uint64_t sampleMs_ = 0;
     // 落库失败退避：避免磁盘满/被锁时每轮重试空转；失败期间增量保留在内存，不写进错误的桶。
     std::uint64_t nextFlushTryMs_ = 0;

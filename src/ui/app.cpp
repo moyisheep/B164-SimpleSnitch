@@ -380,6 +380,15 @@ void App::FromSnapshot(const UiSnapshot& s) {
     m.histTotalTx = s.histTotalTx;
     m.histTotalDenied = s.histTotalDenied;
     m.todayDenied = s.todayDenied;
+    m.prev7Rx = s.prev7Rx;
+    m.prev7Tx = s.prev7Tx;
+    m.prev30Rx = s.prev30Rx;
+    m.prev30Tx = s.prev30Tx;
+    m.histMinuteRows = s.histMinuteRows;
+    m.histHourRows = s.histHourRows;
+    m.histAppRows = s.histAppRows;
+    m.histTargetRows = s.histTargetRows;
+    m.histPortRows = s.histPortRows;
     m.periodRx = s.periodRx;
     m.periodTx = s.periodTx;
     m.periodDenied = s.periodDenied;
@@ -493,6 +502,7 @@ void App::FromSnapshot(const UiSnapshot& s) {
         r.laddr = c.laddr;
         r.state = c.state;
         r.proto = c.proto;
+        r.ageSec = c.ageSec;
         m.conns.push_back(std::move(r));
     }
     m.prompts.reserve(s.promptCount);
@@ -540,6 +550,74 @@ void App::FromSnapshot(const UiSnapshot& s) {
     }
     model_ = std::move(m);
     SortModel();
+}
+
+void App::RebuildIpGroups() {
+    ipGroups_.clear();
+    if (!ipGroup_) return;
+    std::unordered_map<std::string, std::size_t> idx;
+    idx.reserve(model_.ips.size() * 2 + 8);
+    for (const IpRow& r : model_.ips) {
+        std::string key;
+        if (!r.host.empty()) {
+            key = r.host;
+            for (char& ch : key)
+                if (ch >= 'A' && ch <= 'Z') ch = static_cast<char>(ch - 'A' + 'a');
+        } else {
+            key = r.ip;
+        }
+        auto it = idx.find(key);
+        if (it == idx.end()) {
+            IpRow g = r;
+            g.groupIps = 1;
+            idx.emplace(std::move(key), ipGroups_.size());
+            ipGroups_.push_back(std::move(g));
+            continue;
+        }
+        IpRow& g = ipGroups_[it->second];
+        if (r.rx + r.tx > g.rx + g.tx) {
+            g.ip = r.ip;
+            g.topPort = r.topPort;
+            g.topPort2 = r.topPort2;
+        }
+        g.rx += r.rx;
+        g.tx += r.tx;
+        g.rxRate += r.rxRate;
+        g.txRate += r.txRate;
+        g.denied += r.denied;
+        g.live += r.live;
+        g.limitHits += r.limitHits;
+        if (r.apps > g.apps) g.apps = r.apps;
+        if (r.portCount > g.portCount) g.portCount = r.portCount;
+        if (r.lastTick > g.lastTick) g.lastTick = r.lastTick;
+        ++g.groupIps;
+    }
+    auto cmpv = [](auto x, auto y) { return (x < y) ? -1 : (x > y ? 1 : 0); };
+    const int ic = ipsSortCol_;
+    const bool idesc = ipsSortDesc_;
+    std::sort(ipGroups_.begin(), ipGroups_.end(), [ic, idesc, &cmpv](const IpRow& a, const IpRow& b) {
+        int cmp = 0;
+        switch (ic) {
+        case 0: {
+            const std::string& ha = a.host.empty() ? a.ip : a.host;
+            const std::string& hb = b.host.empty() ? b.ip : b.host;
+            cmp = ha.compare(hb);
+            break;
+        }
+        case 1: cmp = cmpv(a.groupIps, b.groupIps); break;
+        case 2: cmp = cmpv(a.topPort, b.topPort); break;
+        case 3: cmp = cmpv(a.apps, b.apps); break;
+        case 4: cmp = cmpv(a.rxRate, b.rxRate); break;
+        case 5: cmp = cmpv(a.txRate, b.txRate); break;
+        case 7: cmp = cmpv(a.tx, b.tx); break;
+        case 8: cmp = cmpv(a.denied, b.denied); break;
+        case 9: cmp = cmpv(a.lastTick, b.lastTick); break;
+        case 10: cmp = cmpv(a.live, b.live); break;
+        case 11: cmp = cmpv(a.portCount, b.portCount); break;
+        default: cmp = cmpv(a.rx, b.rx); break;
+        }
+        return idesc ? (cmp > 0) : (cmp < 0);
+    });
 }
 
 std::uint64_t App::ConnIdent(const ConnItem& c) {
@@ -624,12 +702,14 @@ void App::SortModel() {
         case 3: cmp = a.raddr.compare(b.raddr); break;
         case 4: cmp = CmpNum(a.rport, b.rport); break;
         case 5: cmp = CmpNum(a.lport, b.lport); break;
-        case 6: cmp = CmpNum(a.state, b.state); break;
+        case 6: cmp = CmpNum(a.ageSec, b.ageSec); break;
+        case 7: cmp = CmpNum(a.state, b.state); break;
         default: cmp = a.name.compare(b.name); break;
         }
         if (cmp == 0 && cc != 0) cmp = a.name.compare(b.name);
         return cdesc ? (cmp > 0) : (cmp < 0);
     });
+    if (ipGroup_) RebuildIpGroups();
 }
 
 void App::ApplyRulesText(const std::string& json) {
@@ -761,7 +841,9 @@ void App::LoadUiPrefs() {
             appsSortDesc_ = j.value("appsSortDesc", appsSortDesc_);
             ipsSortCol_ = std::clamp(j.value("ipsSortCol", ipsSortCol_), 0, 11);
             ipsSortDesc_ = j.value("ipsSortDesc", ipsSortDesc_);
-            connsSortCol_ = std::clamp(j.value("connsSortCol", connsSortCol_), 0, 6);
+            connsSortCol_ = std::clamp(j.value("connsSortCol", connsSortCol_), 0, 7);
+            histCsvRange_ = j.value("histCsvRange", std::string());
+            ipGroup_ = j.value("ipGroup", ipGroup_);
             connsSortDesc_ = j.value("connsSortDesc", connsSortDesc_);
             portsSortCol_ = std::clamp(j.value("portsSortCol", portsSortCol_), 0, 8);
             portsSortDesc_ = j.value("portsSortDesc", portsSortDesc_);
@@ -796,6 +878,8 @@ void App::SaveUiPrefs() {
     j["ipsSortDesc"] = ipsSortDesc_;
     j["connsSortCol"] = connsSortCol_;
     j["connsSortDesc"] = connsSortDesc_;
+    j["histCsvRange"] = histCsvRange_;
+    j["ipGroup"] = ipGroup_;
     j["portsSortCol"] = portsSortCol_;
     j["portsSortDesc"] = portsSortDesc_;
     std::string err;
@@ -1121,6 +1205,8 @@ void App::DoExportHistory() {
         nlohmann::json j;
         j["cmd"] = "export_history";
         j["dir"] = dir;
+        j["period"] = period_;
+        j["range"] = histCsvRange_;
         j["req"] = ++reqSeq_;
         histExportReq_ = reqSeq_;
         SendCmd(j.dump());
@@ -1133,8 +1219,8 @@ void App::DoExportHistory() {
         return;
     }
     std::string msg;
-    const bool ok = runtime_->ExportHistoryCsv(dir, &msg);
-    histExportMsg_ = ok ? (std::string(TR("已导出历史 CSV 到 ")) + dir) : msg;
+    const bool ok = runtime_->ExportHistoryCsv(dir, &msg, period_, histCsvRange_);
+    histExportMsg_ = msg;
     Toast(histExportMsg_);
 }
 
@@ -1518,6 +1604,11 @@ void App::ApplyDetailReply(const std::string& json) {
             d.limitRx = j.value("limitRx", 0u);
             d.limitTx = j.value("limitTx", 0u);
             d.limitHits = j.value("limitHits", 0u);
+            d.publisher = j.value("publisher", std::string());
+            d.sigState = j.value("sigState", 0);
+            d.parent = j.value("parent", std::string());
+            d.cmdline = j.value("cmdline", std::string());
+            d.services = j.value("services", std::string());
             if (j.contains("ips") && j.at("ips").is_array()) {
                 for (const auto& x : j.at("ips")) {
                     DetailPair p;
@@ -1763,6 +1854,7 @@ std::string* App::FocusedText() {
     case ui::kIdSearchPorts: return &searchPorts_;
     case ui::kIdRecentFilter: return &recentFilter_;
     case ui::kIdCsvDir: return &csvDir_;
+    case ui::kIdHistRange: return &histCsvRange_;
     default: return nullptr;
     }
 }

@@ -12,8 +12,10 @@
 
 #include <cstdio>
 #include <cstring>
+#include <ctime>
 #include <deque>
 #include <filesystem>
+#include <fstream>
 #include <memory>
 #include <string>
 #include <vector>
@@ -57,7 +59,10 @@ std::wstring Widen(const std::string& s) {
 
 // 校验管道客户端：必须是某个“活跃交互会话”里的进程（session != 0 且状态 WTSActive）。
 // 配合管道 DACL 只放行交互用户（IU），阻止其他登录会话/非交互令牌操控 SYSTEM 服务。
-bool ClientAllowed(HANDLE pipe) {
+// 校验通过时输出客户端 PID 与用户 SID，用于命令审计日志。
+bool ClientAllowed(HANDLE pipe, std::uint32_t* outPid, std::string* outSid) {
+    if (outPid) *outPid = 0;
+    if (outSid) outSid->clear();
     ULONG pid = 0;
     if (!GetNamedPipeClientProcessId(pipe, &pid) || pid == 0) return false;
     HANDLE proc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
@@ -78,10 +83,50 @@ bool ClientAllowed(HANDLE pipe) {
                 WTSFreeMemory(info);
             }
         }
+        if (ok && outSid) {
+            unsigned char sidBuf[512];
+            DWORD sidLen = 0;
+            if (GetTokenInformation(tok, TokenUser, sidBuf, sizeof(sidBuf), &sidLen)) {
+                const PTOKEN_USER tu = reinterpret_cast<const PTOKEN_USER>(sidBuf);
+                LPSTR s = nullptr;
+                if (ConvertSidToStringSidA(tu->User.Sid, &s)) {
+                    if (s) {
+                        *outSid = s;
+                        LocalFree(s);
+                    }
+                }
+            }
+        }
         CloseHandle(tok);
     }
     CloseHandle(proc);
+    if (ok && outPid) *outPid = static_cast<std::uint32_t>(pid);
     return ok;
+}
+
+// 命令审计日志：追加写入服务数据目录的 audit.log（写入失败忽略，不影响命令执行）。
+void AppendPipeAudit(const std::string& dir, std::uint32_t pid, const std::string& sid,
+                     const std::string& cmd, const std::string& detail) {
+    std::error_code ec;
+    if (!dir.empty()) std::filesystem::create_directories(dir, ec);
+    std::ofstream f((std::filesystem::path(dir) / "audit.log").string(),
+                    std::ios::app | std::ios::binary);
+    if (!f) return;
+    std::time_t t = std::time(nullptr);
+    std::tm tm{};
+#ifdef _WIN32
+    localtime_s(&tm, &t);
+#else
+    localtime_r(&t, &tm);
+#endif
+    char buf[32];
+    std::strftime(buf, sizeof(buf), "%Y-%m-%d %H:%M:%S", &tm);
+    std::string clean = detail;
+    for (char& c : clean) {
+        if (c == '\n' || c == '\r') c = ' ';
+    }
+    f << buf << " | pid=" << pid << " | sid=" << (sid.empty() ? "-" : sid) << " | " << cmd
+      << " | " << clean << "\n";
 }
 
 // 收紧目录 ACL：仅 SYSTEM 与 Administrators 完全控制，普通用户只读+执行，禁止继承写入。
@@ -205,12 +250,15 @@ private:
     void OnConnected(Runtime* rt) {
         connecting_ = false;
         ResetEvent(evConnect_);  // 事件保持信号会导致每轮 Wait 立刻返回
-        if (!ClientAllowed(pipe_)) {
+        if (!ClientAllowed(pipe_, &clientPid_, &clientSid_)) {
             SSN_LOGW("pipe client rejected (not an active interactive session)");
+            clientPid_ = 0;
+            clientSid_.clear();
             RecreatePipe();
             return;
         }
         connected_ = true;
+        SSN_LOGI("pipe client connected pid=%u", static_cast<unsigned>(clientPid_));
         ArmRead(rt);
     }
 
@@ -262,6 +310,10 @@ private:
                 } catch (...) {
                 }
             };
+            auto audit = [&](const std::string& detail) {
+                const std::string base = g_svcHomeOverride.empty() ? ServiceHome() : g_svcHomeOverride;
+                AppendPipeAudit(base, clientPid_, clientSid_, cmd, detail);
+            };
             if (cmd == "hello") {
                 // 版本握手：界面/服务互相报告协议与版本，避免只靠快照长度猜版本。
                 nlohmann::json r;
@@ -272,21 +324,38 @@ private:
                 r["version"] = kAppVersion;
                 pendingReplies_.push_back(r.dump());
             } else if (cmd == "answer") {
-                rt->Answer(j.value("token", 0ull), static_cast<FilterAction>(j.value("action", 1)),
-                           static_cast<DecisionKind>(j.value("kind", 0)),
-                           j.value("ttl", 0ull), j.value("narrow", false));
+                const std::uint64_t tok = j.value("token", 0ull);
+                const int act = j.value("action", 1);
+                const int kind = j.value("kind", 0);
+                const std::uint64_t ttl = j.value("ttl", 0ull);
+                const bool narrow = j.value("narrow", false);
+                audit("token=" + std::to_string(tok) + " action=" + std::to_string(act) +
+                      " kind=" + std::to_string(kind) + " ttl=" + std::to_string(ttl) +
+                      " narrow=" + (narrow ? "1" : "0"));
+                rt->Answer(tok, static_cast<FilterAction>(act), static_cast<DecisionKind>(kind), ttl,
+                           narrow);
             } else if (cmd == "mode") {
-                rt->SetMode(static_cast<AppMode>(j.value("mode", 1)));
+                const int mv = j.value("mode", 1);
+                audit("mode=" + std::to_string(mv));
+                rt->SetMode(static_cast<AppMode>(mv));
             } else if (cmd == "pause") {
-                rt->SetPaused(j.value("on", 0) != 0);
+                const bool on = j.value("on", 0) != 0;
+                audit(std::string("on=") + (on ? "1" : "0"));
+                rt->SetPaused(on);
             } else if (cmd == "emergency") {
+                audit("toggle");
                 rt->ToggleEmergency(NowMs());
             } else if (cmd == "reset") {
+                audit("stats");
                 rt->ResetStats();
             } else if (cmd == "set_resolve") {
-                rt->SetResolveHostnames(j.value("on", 1) != 0);
+                const bool on = j.value("on", 1) != 0;
+                audit(std::string("on=") + (on ? "1" : "0"));
+                rt->SetResolveHostnames(on);
             } else if (cmd == "set_observe") {
-                rt->SetObserveOnly(j.value("on", 0) != 0);
+                const bool on = j.value("on", 0) != 0;
+                audit(std::string("on=") + (on ? "1" : "0"));
+                rt->SetObserveOnly(on);
             } else if (cmd == "period") {
                 const int pv = j.value("period", 4);
                 rt->SetPeriod(static_cast<Period>(pv >= 0 && pv < kPeriodCount ? pv : 4));
@@ -295,33 +364,49 @@ private:
                 const int kind = j.value("kind", 0);
                 const std::string key = j.value("key", std::string());
                 const bool ok = rt->SetLimit(kind, key, j.value("rx", 0u), j.value("tx", 0u), &msg);
+                audit("kind=" + std::to_string(kind) + " key=" + key +
+                      " rx=" + std::to_string(j.value("rx", 0u)) +
+                      " tx=" + std::to_string(j.value("tx", 0u)) + (ok ? " ok" : " fail"));
                 reply("limit", ok, msg);
             } else if (cmd == "export_history") {
                 std::string msg;
-                const bool ok = rt->ExportHistoryCsv(j.value("dir", std::string()), &msg);
+                const std::string edir = j.value("dir", std::string());
+                const bool ok = rt->ExportHistoryCsv(edir, &msg, j.value("period", 4),
+                                                     j.value("range", std::string()));
+                audit("dir=" + edir + " period=" + std::to_string(j.value("period", 4)) +
+                      " range=" + j.value("range", std::string()) + (ok ? " ok" : " fail"));
                 reply("history_export", ok, msg);
             } else if (cmd == "compact_db") {
                 std::string msg;
                 const bool ok = rt->CompactHistoryDb(&msg);
+                audit(ok ? "ok" : "fail");
                 reply("compact", ok, msg);
             } else if (cmd == "get_limits") {
                 replyJson(rt->LimitsJson());
             } else if (cmd == "set_db_compress") {
-                rt->SetDbAutoCompress(j.value("on", 1) != 0);
+                const bool on = j.value("on", 1) != 0;
+                audit(std::string("on=") + (on ? "1" : "0"));
+                rt->SetDbAutoCompress(on);
                 reply("dbcompress", true, "");
             } else if (cmd == "set_rules") {
                 std::string err;
-                if (!rt->ReplaceRulesJson(j.value("json", std::string()), &err))
-                    SSN_LOGW("set_rules failed: %s", err.c_str());
+                const std::string rj = j.value("json", std::string());
+                const bool ok = rt->ReplaceRulesJson(rj, &err);
+                audit(std::string("bytes=") + std::to_string(rj.size()) + (ok ? " ok" : " fail " + err));
+                if (!ok) SSN_LOGW("set_rules failed: %s", err.c_str());
             } else if (cmd == "get_rules") {
                 pendingRules_ = rt->RulesJson();
             } else if (cmd == "backup") {
                 std::string msg;
-                const bool ok = rt->BackupTo(j.value("path", std::string()), &msg);
+                const std::string bpath = j.value("path", std::string());
+                const bool ok = rt->BackupTo(bpath, &msg);
+                audit("path=" + bpath + (ok ? " ok" : " fail"));
                 reply("backup", ok, msg);
             } else if (cmd == "restore") {
                 std::string msg;
-                const bool ok = rt->RestoreFrom(j.value("path", std::string()), &msg);
+                const std::string rpath = j.value("path", std::string());
+                const bool ok = rt->RestoreFrom(rpath, &msg);
+                audit("path=" + rpath + (ok ? " ok" : " fail"));
                 reply("restore", ok, msg);
                 if (ok) pendingRules_ = rt->RulesJson();
             } else if (cmd == "app_detail") {
@@ -348,6 +433,7 @@ private:
                 if (dir.empty()) dir = base;
                 std::string msg;
                 const bool ok = rt->ChangeDataDir(dir, &msg);
+                audit("dir=" + dir + (ok ? " ok" : " fail"));
                 if (ok) {
                     const std::string norm = rt->PathsRef().root;
                     WriteDataDirPointer(base, norm == base ? std::string() : norm);
@@ -413,6 +499,8 @@ private:
     PSECURITY_DESCRIPTOR sd_ = nullptr;
     SECURITY_ATTRIBUTES sa_{};
     std::unique_ptr<UiSnapshot> snap_;
+    std::uint32_t clientPid_ = 0;
+    std::string clientSid_;
     std::string pendingRules_;
     std::deque<std::string> pendingReplies_;
 };

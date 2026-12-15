@@ -110,6 +110,18 @@ void DrawSpark(Painter& p, float x, float y, float w, float h, const std::uint32
     p.Sparkline(x, y, w, h, b, n, WithA(kTeal, 220));
 }
 
+// 连接持续时长（紧凑格式：45s / 3m20s / 2h5m / 1d3h）。
+std::string FmtDuration(std::uint32_t sec) {
+    if (sec < 60) return std::to_string(sec) + "s";
+    const std::uint32_t m = sec / 60;
+    const std::uint32_t s = sec % 60;
+    if (m < 60) return std::to_string(m) + "m" + (s ? std::to_string(s) + "s" : std::string());
+    const std::uint32_t h = m / 60;
+    const std::uint32_t mm = m % 60;
+    if (h < 24) return std::to_string(h) + "h" + (mm ? std::to_string(mm) + "m" : std::string());
+    return std::to_string(h / 24) + "d" + std::to_string(h % 24) + "h";
+}
+
 // 表格列描述：宽度、是否右对齐、排序键。
 struct ColDef {
     const char* title;
@@ -312,18 +324,69 @@ void App::RenderOverview(Painter& p, float x, float y, float w, float h) {
         p.FillRect(gx, ly, gw, 1.0f, WithA(kBorder, i == 3 ? 200 : 120));
     }
     if (hasData) {
-        char mbuf[48];
-        FormatBytes(static_cast<std::uint64_t>(peakV), mbuf, sizeof(mbuf));
-        p.DrawText(Font::Small, std::string(mbuf) + "/s", gx + 6.0f, gy - 16.0f, kFaint);
+        char mbuf[48], mbuf2[48];
+        FormatBytes(static_cast<std::uint64_t>(maxV), mbuf, sizeof(mbuf));
+        FormatBytes(static_cast<std::uint64_t>(maxV * 0.5f), mbuf2, sizeof(mbuf2));
+        p.DrawText(Font::Small, std::string(mbuf) + "/s", gx + 6.0f, gy - 15.0f, kFaint);
+        p.DrawText(Font::Small, std::string(mbuf2) + "/s", gx + 6.0f,
+                   gy + gh * 0.5f - 15.0f, WithA(kFaint, 190));
     }
     p.DrawText(Font::Small, TR("-120 秒"), gx, gy + gh + 7.0f, kFaint);
+    p.DrawTextCenter(Font::Small, TR("-90 秒"), gx + gw * 0.25f, gy + gh + 7.0f, kFaint);
+    p.DrawTextCenter(Font::Small, TR("-60 秒"), gx + gw * 0.5f, gy + gh + 7.0f, kFaint);
+    p.DrawTextCenter(Font::Small, TR("-30 秒"), gx + gw * 0.75f, gy + gh + 7.0f, kFaint);
     p.DrawTextRight(Font::Small, TR("现在"), gx + gw, gy + gh + 7.0f, kFaint);
     if (n >= 2) {
         p.AreaChart(gx, gy, gw, gh, model_.histRx.data(), model_.histTx.data(), n, maxV, kAccent, kTeal);
         if (!hasData) {
             p.DrawTextCenter(Font::Body, TR("暂无流量数据"), gx + gw * 0.5f, gy + gh * 0.5f - 9.0f, kFaint);
         }
+        ovChartValid_ = true;
+        ovGx_ = gx;
+        ovGy_ = gy;
+        ovGw_ = gw;
+        ovGh_ = gh;
+        ovN_ = n;
+        if (Hover(gx, gy, gw, gh)) {
+            float rel = (in_.mx - gx) / gw;
+            if (rel < 0.0f) rel = 0.0f;
+            if (rel > 1.0f) rel = 1.0f;
+            int idx = static_cast<int>(rel * static_cast<float>(n - 1) + 0.5f);
+            if (idx < 0) idx = 0;
+            if (idx > n - 1) idx = n - 1;
+            const float px = gx + gw * static_cast<float>(idx) / static_cast<float>(n - 1);
+            const float yRx = gy + gh * (1.0f - static_cast<float>(model_.histRx[static_cast<std::size_t>(idx)]) / maxV);
+            const float yTx = gy + gh * (1.0f - static_cast<float>(model_.histTx[static_cast<std::size_t>(idx)]) / maxV);
+            p.FillRect(px, gy, 1.0f, gh, WithA(kBorderHi, 220));
+            p.FillCircle(px, yRx, 3.4f, kAccent);
+            p.FillCircle(px, yTx, 3.4f, kTeal);
+            const int ago = n - 1 - idx;
+            const std::string t0 = ago == 0 ? std::string(TR("现在"))
+                                            : (std::to_string(ago) + TR(" 秒前"));
+            const std::string t1 = std::string(TR("下行 ")) +
+                                   FmtRate(static_cast<std::uint64_t>(
+                                       model_.histRx[static_cast<std::size_t>(idx)]));
+            const std::string t2 = std::string(TR("上行 ")) +
+                                   FmtRate(static_cast<std::uint64_t>(
+                                       model_.histTx[static_cast<std::size_t>(idx)]));
+            const float bw = std::max(p.TextWidth(Font::Small, t1), p.TextWidth(Font::Small, t2)) + 24.0f;
+            const float bh = 70.0f;
+            float bx = px + 12.0f;
+            if (bx + bw > x + w - 8.0f) bx = px - bw - 12.0f;
+            if (bx < x + 8.0f) bx = x + 8.0f;
+            float by = gy + 6.0f;
+            if (by + bh > chartY + chartH - 4.0f) by = chartY + chartH - bh - 4.0f;
+            p.FillRoundRect(bx, by + 2.0f, bw, bh, 9.0f, kShadow);
+            p.FillRoundRect(bx, by, bw, bh, 9.0f, kCard);
+            p.StrokeRoundRect(bx, by, bw, bh, 9.0f, 1.0f, kBorderHi);
+            p.DrawText(Font::Small, t0, bx + 12.0f, by + 8.0f, kDim);
+            p.FillCircle(bx + 16.0f, by + 34.0f, 3.0f, kAccent);
+            p.DrawText(Font::Small, t1, bx + 24.0f, by + 26.0f, kText);
+            p.FillCircle(bx + 16.0f, by + 52.0f, 3.0f, kTeal);
+            p.DrawText(Font::Small, t2, bx + 24.0f, by + 44.0f, kText);
+        }
     } else {
+        ovChartValid_ = false;
         p.DrawTextCenter(Font::Body, TR("采样中…"), gx + gw * 0.5f, gy + gh * 0.5f - 9.0f, kFaint);
     }
 
@@ -414,7 +477,7 @@ void App::RenderStats(Painter& p, float x, float y, float w, float h) {
     const float hRow3 = 190.0f;
     const float hRow4 = 190.0f;
     const float hTrend = 196.0f;
-    const float hCmp = 122.0f;
+    const float hCmp = 174.0f;
     const float hApps = 50.0f + 8.0f * 32.0f + 14.0f;
     const float barH = 44.0f;
     const float total = barH + cardH + hCmp + hRow2 + hRow3 + hRow4 + hTrend + hApps + gap * 6.0f;
@@ -462,46 +525,69 @@ void App::RenderStats(Painter& p, float x, float y, float w, float h) {
                  FmtBytes(model_.histTotalTx),
              kWarn);
 
-    // ---- 本周 vs 上周 ----
+    // ---- 周期对比（自然周 / 滚动 7 天 / 滚动 30 天）----
     const float yCmp = cyTop + cardH + gap;
     Card(p, x, yCmp, cw, hCmp);
-    p.DrawText(Font::Medium, TR("本周 vs 上周"), x + pad, yCmp + 13.0f, kText);
-    p.DrawTextRight(Font::Small, TR("自然周 · 周一为起点"), x + cw - pad, yCmp + 16.0f, kFaint);
+    p.DrawText(Font::Medium, TR("周期对比"), x + pad, yCmp + 13.0f, kText);
+    p.DrawTextRight(Font::Small, TR("总流量 = 下行 + 上行 · 自然周以周一为起点"), x + cw - pad, yCmp + 16.0f,
+                    kFaint);
     {
-        const std::uint64_t thisTot = model_.thisWeekRx + model_.thisWeekTx;
-        const std::uint64_t lastTot = model_.lastWeekRx + model_.lastWeekTx;
-        const float colW = (cw - pad * 2.0f) / 2.0f;
-        auto weekCol = [&](float cx0, const char* label, std::uint64_t rx, std::uint64_t tx, Color dot) {
-            p.FillCircle(cx0 + 4.0f, yCmp + 50.0f, 3.2f, dot);
-            p.DrawText(Font::Small, TR(label), cx0 + 14.0f, yCmp + 42.0f, kDim);
-            p.DrawText(Font::Hero, FmtBytes(rx + tx), cx0 + 14.0f, yCmp + 58.0f, kText);
-            p.DrawText(Font::Small, std::string(TR("下行 ")) + FmtBytes(rx) + TR(" · 上行 ") + FmtBytes(tx),
-                       cx0 + 14.0f, yCmp + 96.0f, kFaint);
+        struct CmpRow {
+            std::string label;
+            std::uint64_t curRx, curTx, curDen, prevRx, prevTx, prevDen;
         };
-        weekCol(x + pad, "本周", model_.thisWeekRx, model_.thisWeekTx, kAccent);
-        weekCol(x + pad + colW, "上周", model_.lastWeekRx, model_.lastWeekTx, kFaint);
-        std::string delta;
-        Color dc = kFaint;
-        if (lastTot > 0) {
-            const double pct = (static_cast<double>(thisTot) - static_cast<double>(lastTot)) /
-                               static_cast<double>(lastTot) * 100.0;
-            char buf[64];
-            std::snprintf(buf, sizeof(buf), "%+.1f%%", pct);
-            delta = std::string(TR("较上周 ")) + buf;
-            dc = pct > 0.0 ? kWarn : (pct < 0.0 ? kAllow : kDim);
-        } else if (thisTot > 0) {
-            delta = TR("上周暂无数据");
-            dc = kDim;
+        const CmpRow rows[3] = {
+            { std::string(TR("本周（自然周）")), model_.thisWeekRx, model_.thisWeekTx, model_.thisWeekDenied,
+              model_.lastWeekRx, model_.lastWeekTx, model_.lastWeekDenied },
+            { std::string(TR("近 7 天")), model_.weekRx, model_.weekTx, 0ull, model_.prev7Rx, model_.prev7Tx,
+              0ull },
+            { std::string(TR("近 30 天")), model_.monthRx, model_.monthTx, 0ull, model_.prev30Rx,
+              model_.prev30Tx, 0ull },
+        };
+        const float hx = x + pad;
+        const float hw = cw - pad * 2.0f;
+        const float cx1 = hx + std::min(170.0f, hw * 0.22f);  // 本期
+        const float cx2 = cx1 + std::min(150.0f, hw * 0.20f);  // 上期
+        const float cx3 = cx2 + std::min(150.0f, hw * 0.20f);  // 变化
+        const float yHead = yCmp + 40.0f;
+        p.DrawText(Font::Small, TR("口径"), hx, yHead, kFaint);
+        p.DrawTextRight(Font::Small, TR("本期"), cx1 + 120.0f, yHead, kFaint);
+        p.DrawTextRight(Font::Small, TR("上期"), cx2 + 120.0f, yHead, kFaint);
+        p.DrawTextRight(Font::Small, TR("变化"), cx3 + 110.0f, yHead, kFaint);
+        p.DrawTextRight(Font::Small, TR("拦截（本期 / 上期）"), hx + hw, yHead, kFaint);
+        p.FillRect(hx, yHead + 20.0f, hw, 1.0f, WithA(kBorder, 150));
+        for (int i = 0; i < 3; ++i) {
+            const CmpRow& r = rows[i];
+            const float ry = yHead + 28.0f + static_cast<float>(i) * 32.0f;
+            const std::uint64_t curTot = r.curRx + r.curTx;
+            const std::uint64_t prevTot = r.prevRx + r.prevTx;
+            p.FillCircle(hx + 4.0f, ry + 9.0f, 3.0f, i == 0 ? kAccent : (i == 1 ? kTeal : kAllow));
+            p.DrawText(Font::Small, r.label, hx + 14.0f, ry + 2.0f, kDim);
+            p.DrawTextRight(Font::Body, FmtBytes(curTot), cx1 + 120.0f, ry, kText);
+            p.DrawTextRight(Font::Body, FmtBytes(prevTot), cx2 + 120.0f, ry, kDim);
+            char buf[48];
+            std::string dtxt;
+            Color dc = kFaint;
+            if (prevTot > 0) {
+                const double pct = (static_cast<double>(curTot) - static_cast<double>(prevTot)) /
+                                   static_cast<double>(prevTot) * 100.0;
+                std::snprintf(buf, sizeof(buf), "%+.1f%%", pct);
+                dtxt = buf;
+                dc = pct > 0.0 ? kWarn : (pct < 0.0 ? kAllow : kDim);
+            } else if (curTot > 0) {
+                dtxt = TR("上期暂无");
+                dc = kDim;
+            } else {
+                dtxt = "-";
+            }
+            p.DrawTextRight(Font::Small, dtxt, cx3 + 110.0f, ry + 2.0f, dc);
+            if (i == 0) {
+                p.DrawTextRight(Font::Small,
+                                FmtNum(r.curDen) + " / " + FmtNum(r.prevDen), hx + hw, ry + 2.0f, kDim);
+            } else {
+                p.DrawTextRight(Font::Small, "-", hx + hw, ry + 2.0f, kFaint);
+            }
         }
-        if (!delta.empty()) {
-            const float dw = p.TextWidth(Font::Small, delta) + 24.0f;
-            p.FillRoundRect(x + cw - pad - dw, yCmp + 38.0f, dw, 24.0f, 12.0f, WithA(dc, 30));
-            p.DrawText(Font::Small, delta, x + cw - pad - dw + 12.0f, yCmp + 43.0f, dc);
-        }
-        p.DrawTextRight(Font::Small,
-                        std::string(TR("拦截：本周 ")) + FmtNum(model_.thisWeekDenied) + TR(" · 上周 ") +
-                            FmtNum(model_.lastWeekDenied),
-                        x + cw - pad, yCmp + 96.0f, kFaint);
     }
 
     const float y2 = yCmp + hCmp + gap;
@@ -719,8 +805,18 @@ void App::RenderStats(Painter& p, float x, float y, float w, float h) {
         if (peak == 0) {
             p.DrawTextCenter(Font::Small, TR("暂无小时数据"), gx + gw * 0.5f, gy + gh * 0.5f - 8.0f, kFaint);
         } else {
+            char mbuf[48];
+            FormatBytes(peak, mbuf, sizeof(mbuf));
+            p.DrawText(Font::Small, mbuf, gx, gy - 8.0f, kFaint);
+            p.FillRect(gx, gy + gh * 0.5f, gw, 1.0f, WithA(kBorder, 100));
             const float slot = gw / 24.0f;
             const float bw2 = std::max(3.0f, slot - 2.5f);
+            int hoverH = -1;
+            if (Hover(gx, gy, gw, gh)) {
+                hoverH = static_cast<int>((in_.mx - gx) / slot);
+                if (hoverH < 0) hoverH = 0;
+                if (hoverH > 23) hoverH = 23;
+            }
             for (int h = 0; h < 24; ++h) {
                 const std::uint64_t rx = h < static_cast<int>(model_.hourRx.size()) ? model_.hourRx[static_cast<std::size_t>(h)] : 0;
                 const std::uint64_t tx = h < static_cast<int>(model_.hourTx.size()) ? model_.hourTx[static_cast<std::size_t>(h)] : 0;
@@ -728,7 +824,8 @@ void App::RenderStats(Painter& p, float x, float y, float w, float h) {
                 const float bh2 = tot == 0 ? 0.0f
                                            : std::max(2.0f, gh * static_cast<float>(tot) / static_cast<float>(peak));
                 const float bx = gx + static_cast<float>(h) * slot;
-                p.FillRoundRect(bx, gy + gh - bh2, bw2, bh2, 2.0f, tot == 0 ? WithA(kBorder, 120) : kAccent);
+                const Color bc = h == hoverH ? kWarn : (tot == 0 ? WithA(kBorder, 120) : kAccent);
+                p.FillRoundRect(bx, gy + gh - bh2, bw2, bh2, 2.0f, bc);
             }
             p.FillRect(gx, gy + gh, gw, 1.0f, WithA(kBorder, 160));
             for (int h = 0; h < 24; h += 6) {
@@ -737,6 +834,29 @@ void App::RenderStats(Painter& p, float x, float y, float w, float h) {
                 p.DrawText(Font::Small, lab, gx + static_cast<float>(h) * slot, gy + gh + 5.0f, kFaint);
             }
             p.DrawTextRight(Font::Small, "23", gx + gw, gy + gh + 5.0f, kFaint);
+            if (hoverH >= 0) {
+                const std::uint64_t hrx = static_cast<std::size_t>(hoverH) < model_.hourRx.size()
+                                              ? model_.hourRx[static_cast<std::size_t>(hoverH)] : 0;
+                const std::uint64_t htx = static_cast<std::size_t>(hoverH) < model_.hourTx.size()
+                                              ? model_.hourTx[static_cast<std::size_t>(hoverH)] : 0;
+                char hlab[16];
+                std::snprintf(hlab, sizeof(hlab), "%02d:00", hoverH);
+                const std::string t0 = std::string(hlab) + TR(" 时段");
+                const std::string t1 = std::string(TR("下行 ")) + FmtBytes(hrx);
+                const std::string t2 = std::string(TR("上行 ")) + FmtBytes(htx);
+                const float bw3 = std::max(p.TextWidth(Font::Small, t1), p.TextWidth(Font::Small, t2)) + 24.0f;
+                const float bh3 = 64.0f;
+                float bx = gx + static_cast<float>(hoverH) * slot + slot * 0.5f + 10.0f;
+                if (bx + bw3 > px0 + w2 - 8.0f) bx = px0 + w2 - bw3 - 8.0f;
+                if (bx < px0 + 8.0f) bx = px0 + 8.0f;
+                const float by = gy + 4.0f;
+                p.FillRoundRect(bx, by + 2.0f, bw3, bh3, 9.0f, kShadow);
+                p.FillRoundRect(bx, by, bw3, bh3, 9.0f, kCard);
+                p.StrokeRoundRect(bx, by, bw3, bh3, 9.0f, 1.0f, kBorderHi);
+                p.DrawText(Font::Small, t0, bx + 12.0f, by + 7.0f, kDim);
+                p.DrawText(Font::Small, t1, bx + 12.0f, by + 25.0f, kAccent);
+                p.DrawText(Font::Small, t2, bx + 12.0f, by + 43.0f, kTeal);
+            }
         }
     }
 
@@ -761,10 +881,61 @@ void App::RenderStats(Painter& p, float x, float y, float w, float h) {
                 peak = std::max(peak, tx.back());
             }
             if (peak > 0.0f) {
-                p.AreaChart(gx, gy, gw, gh, rx.data(), tx.data(), hn, peak * 1.1f, kAccent, kTeal);
+                const float maxV = peak * 1.1f;
+                for (int i = 0; i <= 2; ++i) {
+                    const float ly = gy + gh * static_cast<float>(i) / 2.0f;
+                    p.FillRect(gx, ly, gw, 1.0f, WithA(kBorder, i == 2 ? 190 : 110));
+                }
+                char mbuf[48];
+                FormatBytes(static_cast<std::uint64_t>(maxV), mbuf, sizeof(mbuf));
+                p.DrawText(Font::Small, mbuf, gx + 4.0f, gy + 2.0f, kFaint);
+                p.AreaChart(gx, gy, gw, gh, rx.data(), tx.data(), hn, maxV, kAccent, kTeal);
                 p.DrawText(Font::Small, TR("30 天前"), gx, gy + gh + 3.0f, kFaint);
+                p.DrawTextCenter(Font::Small, TR("15 天前"), gx + gw * 0.5f, gy + gh + 3.0f, kFaint);
                 p.DrawTextRight(Font::Small, TR("今天"), gx + gw, gy + gh + 3.0f, kFaint);
+                stTrendValid_ = true;
+                stTx_ = gx;
+                stTy_ = gy;
+                stTw_ = gw;
+                stTh_ = gh;
+                stTn_ = hn;
+                if (Hover(gx, gy, gw, gh)) {
+                    float rel = (in_.mx - gx) / gw;
+                    if (rel < 0.0f) rel = 0.0f;
+                    if (rel > 1.0f) rel = 1.0f;
+                    int idx = static_cast<int>(rel * static_cast<float>(hn - 1) + 0.5f);
+                    if (idx < 0) idx = 0;
+                    if (idx > hn - 1) idx = hn - 1;
+                    const float px = gx + (hn > 1 ? gw * static_cast<float>(idx) / static_cast<float>(hn - 1) : 0.0f);
+                    const float yRx = gy + gh * (1.0f - rx[idx] / maxV);
+                    const float yTx = gy + gh * (1.0f - tx[idx] / maxV);
+                    p.FillRect(px, gy, 1.0f, gh, WithA(kBorderHi, 220));
+                    p.FillCircle(px, yRx, 3.2f, kAccent);
+                    p.FillCircle(px, yTx, 3.2f, kTeal);
+                    const int ago = hn - 1 - idx;
+                    const std::string t0 = ago == 0 ? std::string(TR("今天"))
+                                                    : (std::to_string(ago) + TR(" 天前"));
+                    const std::string t1 = std::string(TR("下行 ")) +
+                                           FmtBytes(static_cast<std::uint64_t>(rx[idx]));
+                    const std::string t2 = std::string(TR("上行 ")) +
+                                           FmtBytes(static_cast<std::uint64_t>(tx[idx]));
+                    const float bw = std::max(p.TextWidth(Font::Small, t1), p.TextWidth(Font::Small, t2)) + 24.0f;
+                    const float bh = 70.0f;
+                    float bx = px + 12.0f;
+                    if (bx + bw > x + cw - 8.0f) bx = px - bw - 12.0f;
+                    if (bx < x + 8.0f) bx = x + 8.0f;
+                    float by = gy + 4.0f;
+                    p.FillRoundRect(bx, by + 2.0f, bw, bh, 9.0f, kShadow);
+                    p.FillRoundRect(bx, by, bw, bh, 9.0f, kCard);
+                    p.StrokeRoundRect(bx, by, bw, bh, 9.0f, 1.0f, kBorderHi);
+                    p.DrawText(Font::Small, t0, bx + 12.0f, by + 8.0f, kDim);
+                    p.FillCircle(bx + 16.0f, by + 34.0f, 3.0f, kAccent);
+                    p.DrawText(Font::Small, t1, bx + 24.0f, by + 26.0f, kText);
+                    p.FillCircle(bx + 16.0f, by + 52.0f, 3.0f, kTeal);
+                    p.DrawText(Font::Small, t2, bx + 24.0f, by + 44.0f, kText);
+                }
             } else {
+                stTrendValid_ = false;
                 p.DrawTextCenter(Font::Small, TR("暂无历史数据"), gx + gw * 0.5f, gy + gh * 0.5f - 8.0f, kFaint);
             }
         }
@@ -1051,7 +1222,8 @@ void App::RenderApps(Painter& p, float x, float y, float w, float h) {
             }
             if (Clickable(5000 + i, x + 6.0f, ry, w - 20.0f, rowH - 2.0f)) {
                 p.PopClip();
-                OpenAppDetail(a.path.empty() ? a.name : a.path);
+                const bool tagged = a.name.find(" (") != std::string::npos;
+                OpenAppDetail(tagged ? a.name : (a.path.empty() ? a.name : a.path));
                 return;
             }
         }
@@ -1102,7 +1274,22 @@ void App::RenderAppDetail(Painter& p, float x, float y, float w, float h) {
             OpenLimitDialog(0, key, d.name.empty() ? key : d.name, d.limitRx, d.limitTx, d.limitHits);
         }
     }
-    const float hHead = 94.0f, hStats = 86.0f, hChart = 168.0f;
+    std::vector<std::string> infoLines;
+    {
+        if (!d.publisher.empty() || d.sigState != 0) {
+            std::string l = std::string(TR("发布者：")) +
+                            (d.publisher.empty() ? std::string(TR("未知")) : d.publisher);
+            l += d.sigState == 1 ? TR("（签名有效）") : (d.sigState == 2 ? TR("（签名无效）") : TR("（未签名）"));
+            if (!d.parent.empty()) l += std::string(TR(" · 父进程：")) + d.parent;
+            infoLines.push_back(l);
+        } else if (!d.parent.empty()) {
+            infoLines.push_back(std::string(TR("父进程：")) + d.parent);
+        }
+        if (!d.cmdline.empty()) infoLines.push_back(std::string(TR("命令行：")) + d.cmdline);
+        if (!d.services.empty()) infoLines.push_back(std::string(TR("托管服务：")) + d.services);
+    }
+    const float hHead = 94.0f + static_cast<float>(infoLines.size()) * 19.0f;
+    const float hStats = 86.0f, hChart = 168.0f;
     // 表头 64px + 每行高度 + 底部留白，确保最后一行完整落在卡片内。
     const float hIps = 64.0f + static_cast<float>(std::max<std::size_t>(1, d.ips.size())) * 38.0f + 10.0f;
     const float hPorts = 58.0f + static_cast<float>(std::max<std::size_t>(1, d.ports.size())) * 30.0f + 12.0f;
@@ -1139,6 +1326,10 @@ void App::RenderAppDetail(Painter& p, float x, float y, float w, float h) {
     std::string sub = d.pid != 0 ? ("PID " + std::to_string(d.pid)) : std::string(TR("历史累计"));
     if (!d.path.empty()) sub += " · " + d.path;
     p.DrawText(Font::Small, p.Fit(Font::Small, sub, w - 300.0f), x + pad + 60.0f, cy + 48.0f, kFaint);
+    for (std::size_t i = 0; i < infoLines.size(); ++i) {
+        p.DrawText(Font::Small, p.Fit(Font::Small, infoLines[i], w - 300.0f), x + pad + 60.0f,
+                   cy + 68.0f + static_cast<float>(i) * 19.0f, kFaint);
+    }
     p.DrawTextRight(Font::Medium, std::string("↓ ") + FmtRate(d.rxRate), x + w - pad, cy + 20.0f, kAccent);
     p.DrawTextRight(Font::Medium, std::string("↑ ") + FmtRate(d.txRate), x + w - pad, cy + 46.0f, kTeal);
     cy += hHead + gap;
@@ -1472,6 +1663,22 @@ void App::RenderTargets(Painter& p, float x, float y, float w, float h) {
     const float fieldW = 280.0f, fieldH = 36.0f;
     TextField(p, ui::kIdSearchIps, x, y, fieldW, fieldH, &searchIps_, TR("搜索域名、IP 或端口"), true);
     PeriodBar(p, ui::kIdPeriodIps, x + fieldW + 12.0f, y + 3.0f);
+    {
+        // 按域名聚合开关：同一域名的多个 IP 合并成一行（展示 IP 数与流量合计）
+        const float gx = x + fieldW + 12.0f + 5.0f * 56.0f + 10.0f;
+        const std::string gl = TR("按域名聚合");
+        const float gw = p.TextWidth(Font::Small, gl) + 28.0f;
+        const bool hitG = Hover(gx, y + 3.0f, gw, 30.0f);
+        if (hitG) hand_ = true;
+        if (Clickable(ui::kIdIpGroup, gx, y + 3.0f, gw, 30.0f)) {
+            ipGroup_ = !ipGroup_;
+            RebuildIpGroups();
+        }
+        p.FillRoundRect(gx, y + 3.0f, gw, 30.0f, 8.0f, ipGroup_ ? kAccent : (hitG ? kSurface2 : kCard));
+        if (!ipGroup_) p.StrokeRoundRect(gx, y + 3.0f, gw, 30.0f, 8.0f, 1.0f, hitG ? kBorderHi : kBorder);
+        p.DrawTextCenter(Font::Small, gl, gx + gw * 0.5f, y + 3.0f + (30.0f - p.TextHeight(Font::Small)) * 0.5f,
+                         ipGroup_ ? kOnAccent : kDim);
+    }
     const bool filterOn = !ipFilterInc_.empty() || !ipFilterExc_.empty();
     auto ipMatch = [&](const IpRow& a) -> bool {
         const bool base = Contains(a.host, searchIps_) || Contains(a.ip, searchIps_) ||
@@ -1480,20 +1687,21 @@ void App::RenderTargets(Painter& p, float x, float y, float w, float h) {
         if (filterOn && !TermsMatch(a.host, a.ip, ipFilterInc_, ipFilterExc_)) return false;
         return true;
     };
+    const std::vector<IpRow>& baseRows = ipGroup_ ? ipGroups_ : model_.ips;
     std::size_t shown = 0;
     std::size_t resolved = 0;
-    for (const IpRow& a : model_.ips) {
+    for (const IpRow& a : baseRows) {
         if (ipMatch(a)) {
             ++shown;
             if (!a.host.empty()) ++resolved;
         }
     }
-    std::string summary = std::to_string(shown) + TR(" 个目标");
+    std::string summary = std::to_string(shown) + (ipGroup_ ? TR(" 个域名") : TR(" 个目标"));
     if (model_.resolveHostnames) summary += std::string(TR(" · 已解析域名 ")) + std::to_string(resolved);
     else summary += TR(" · 域名解析已关闭");
     summary += TR(" · 点击行查看详情 · 右键更多操作");
     p.DrawTextRight(Font::Small,
-                    p.Fit(Font::Small, summary, w - fieldW - 12.0f - 5.0f * 56.0f - 16.0f),
+                    p.Fit(Font::Small, summary, w - fieldW - 12.0f - 5.0f * 56.0f - 130.0f - 16.0f),
                     x + w, y + 10.0f, kFaint);
 
     float filterH = 0.0f;
@@ -1557,7 +1765,7 @@ void App::RenderTargets(Painter& p, float x, float y, float w, float h) {
     const float headerH = 38.0f;
     {
         const bool active = (ipsSortCol_ == 0);
-        std::string lab = TR("IP");
+        std::string lab = TR(ipGroup_ ? "域名" : "IP");
         if (active) lab += ipsSortDesc_ ? " ↓" : " ↑";
         if (Clickable(ui::kIdIpHdr, colX[0], ty + 4.0f, cw[0], headerH - 8.0f)) {
             if (ipsSortCol_ == 0) ipsSortDesc_ = !ipsSortDesc_;
@@ -1591,8 +1799,8 @@ void App::RenderTargets(Painter& p, float x, float y, float w, float h) {
     const float rh = th - headerH - 6.0f;
     const float rowH = 44.0f;
     std::vector<const IpRow*> rows;
-    rows.reserve(model_.ips.size());
-    for (const IpRow& a : model_.ips) {
+    rows.reserve(baseRows.size());
+    for (const IpRow& a : baseRows) {
         if (ipMatch(a)) rows.push_back(&a);
     }
     const float contentH = static_cast<float>(rows.size()) * rowH;
@@ -1626,7 +1834,10 @@ void App::RenderTargets(Painter& p, float x, float y, float w, float h) {
             p.FillCircle(colX[0] + 8.0f, ry + rowH * 0.5f - 1.0f, 4.0f, dot);
             const std::string main = a.host.empty() ? a.ip : a.host;
             p.DrawText(Font::Medium, p.Fit(Font::Medium, main, nameW - 30.0f), colX[0] + 22.0f, ry + 4.0f, kText);
-            const std::string sub = a.host.empty() ? (model_.resolveHostnames ? TR("未解析域名") : std::string()) : a.ip;
+            std::string sub = a.host.empty() ? (model_.resolveHostnames ? TR("未解析域名") : std::string()) : a.ip;
+            if (ipGroup_ && a.groupIps > 1) {
+                sub = std::to_string(a.groupIps) + TR(" 个 IP · 主 IP ") + a.ip;
+            }
             if (!sub.empty()) {
                 p.DrawText(Font::Small, p.Fit(Font::Small, sub, nameW - 30.0f), colX[0] + 22.0f, ry + 24.0f,
                            kFaint);
@@ -2542,23 +2753,23 @@ void App::RenderConnections(Painter& p, float x, float y, float w, float h) {
 
     const float padX = 18.0f;
     const float inner = w - padX * 2.0f;
-    const float fixedW = 56.0f + 46.0f + 86.0f + 86.0f + 82.0f;
+    const float fixedW = 56.0f + 46.0f + 86.0f + 86.0f + 74.0f + 82.0f;
     const float rem = std::max(200.0f, inner - fixedW);
     const float nameW = rem * 0.42f;
     const float raddrW = rem - nameW;
-    const float cw[7] = { nameW, 56.0f, 46.0f, raddrW, 86.0f, 86.0f, 82.0f };
-    float colX[8];
+    const float cw[8] = { nameW, 56.0f, 46.0f, raddrW, 86.0f, 86.0f, 74.0f, 82.0f };
+    float colX[9];
     colX[0] = x + padX;
-    for (int i = 0; i < 7; ++i) colX[i + 1] = colX[i] + cw[i];
+    for (int i = 0; i < 8; ++i) colX[i + 1] = colX[i] + cw[i];
 
-    static const char* const kHead[7] = { "应用", "PID", "协议", "远程地址", "远程端口", "本地端口", "状态" };
+    static const char* const kHead[8] = { "应用", "PID", "协议", "远程地址", "远程端口", "本地端口", "时长", "状态" };
     const float headerH = 38.0f;
-    for (int i = 0; i < 7; ++i) {
+    for (int i = 0; i < 8; ++i) {
         if (Clickable(3030 + i, colX[i], ty + 4.0f, cw[i], headerH - 8.0f)) {
             if (connsSortCol_ == i) connsSortDesc_ = !connsSortDesc_;
             else {
                 connsSortCol_ = i;
-                connsSortDesc_ = (i == 1 || i == 4 || i == 5);
+                connsSortDesc_ = (i == 1 || i == 4 || i == 5 || i == 6);
             }
             SortModel();
         }
@@ -2618,7 +2829,9 @@ void App::RenderConnections(Painter& p, float x, float y, float w, float h) {
                 if (it != model_.ipHost.end()) host = it->second;
                 p.DrawText(Font::Body, p.Fit(Font::Body, host.empty() ? c.raddr : host, raddrW - 12.0f), colX[3],
                            nty, WithA(kDim, a));
-                p.DrawText(Font::Small, TcpStateText(c.state), colX[6] + 14.0f,
+                p.DrawText(Font::Small, FmtDuration(c.ageSec), colX[6],
+                           ry + (rowH - p.TextHeight(Font::Small)) * 0.5f - 1.0f, WithA(kFaint, a));
+                p.DrawText(Font::Small, TcpStateText(c.state), colX[7] + 14.0f,
                            ry + (rowH - p.TextHeight(Font::Small)) * 0.5f - 1.0f, WithA(kFaint, a));
                 continue;
             }
@@ -2651,10 +2864,12 @@ void App::RenderConnections(Painter& p, float x, float y, float w, float h) {
             }
             p.DrawText(Font::Body, std::to_string(c.rport), colX[4], nty, textC);
             p.DrawText(Font::Body, std::to_string(c.lport), colX[5], nty, dimC);
+            p.DrawText(Font::Small, FmtDuration(c.ageSec), colX[6],
+                       ry + (rowH - p.TextHeight(Font::Small)) * 0.5f - 1.0f, dimC);
             const bool isEst = (c.state == 5u);
             const Color sc = ended ? WithA(kFaint, 190) : (isEst ? kAllow : kWarn);
-            p.FillCircle(colX[6] + 4.0f, ry + rowH * 0.5f - 1.0f, 3.0f, ended ? WithA(kFaint, 110) : sc);
-            p.DrawText(Font::Small, TcpStateText(c.state), colX[6] + 14.0f,
+            p.FillCircle(colX[7] + 4.0f, ry + rowH * 0.5f - 1.0f, 3.0f, ended ? WithA(kFaint, 110) : sc);
+            p.DrawText(Font::Small, TcpStateText(c.state), colX[7] + 14.0f,
                        ry + (rowH - p.TextHeight(Font::Small)) * 0.5f - 1.0f, sc);
             if (Clickable(5300 + i, colX[0], ry, nameW, rowH - 2.0f)) {
                 p.PopClip();
@@ -2854,7 +3069,7 @@ void App::RenderSettings(Painter& p, float x, float y, float wOut, float h) {
     float cy = y - setScroll_;
 
     const float hApp = 206.0f, hData = 164.0f, hSvc = 250.0f, hStart = 118.0f, hTraffic = 122.0f,
-                hBackup = 158.0f, hExport = 132.0f, hHist = 300.0f, hDb = 130.0f, hRules = 124.0f,
+                hBackup = 158.0f, hExport = 132.0f, hHist = 340.0f, hDb = 130.0f, hRules = 124.0f,
                 hAbout = 104.0f, gap = 14.0f;
     const int limRows = std::min<int>(12, static_cast<int>(limitsList_.size()));
     const float hLim = 56.0f + static_cast<float>(std::max(1, limRows)) * 34.0f +
@@ -3136,8 +3351,18 @@ void App::RenderSettings(Painter& p, float x, float y, float wOut, float h) {
                        FmtBytes(model_.weekRx + model_.weekTx) + TR(" · 近 30 天 ") +
                        FmtBytes(model_.monthRx + model_.monthTx),
                    x + pad, cy + 64.0f, kDim);
+        p.DrawText(Font::Small,
+                   p.Fit(Font::Small,
+                         std::string(TR("历史表行数：")) + TR("日 ") + FmtNum(model_.histDays) + TR(" · ") +
+                             TR("小时 ") + FmtNum(model_.histHourRows) + TR(" · ") + TR("分钟 ") +
+                             FmtNum(model_.histMinuteRows) + TR(" · ") + TR("应用 ") +
+                             FmtNum(model_.histAppRows) + TR(" · ") + TR("目标 ") +
+                             FmtNum(model_.histTargetRows) + TR(" · ") + TR("端口 ") +
+                             FmtNum(model_.histPortRows),
+                         innerW),
+                   x + pad, cy + 84.0f, kFaint);
         const int hn = static_cast<int>(std::min(model_.histDailyRx.size(), model_.histDailyTx.size()));
-        const float gx = x + pad, gy = cy + 96.0f, gw = innerW, gh = 88.0f;
+        const float gx = x + pad, gy = cy + 106.0f, gw = innerW, gh = 78.0f;
         for (int i = 0; i <= 2; ++i) {
             const float ly = gy + gh * static_cast<float>(i) / 2.0f;
             p.FillRect(gx, ly, gw, 1.0f, WithA(kBorder, 140));
@@ -3170,7 +3395,10 @@ void App::RenderSettings(Painter& p, float x, float y, float wOut, float h) {
         } else {
             p.DrawTextCenter(Font::Small, TR("正在积累历史数据…"), gx + gw * 0.5f, gy + gh * 0.5f - 8.0f, kFaint);
         }
-        const float hy = cy + 206.0f;
+        const float rangeY = cy + 220.0f;
+        TextField(p, ui::kIdHistRange, x + pad, rangeY, innerW, 32.0f, &histCsvRange_,
+                  TR("导出日期范围 YYYY-MM-DD~YYYY-MM-DD（留空按当前统计周期）"), true);
+        const float hy = cy + 262.0f;
         const float bW = 132.0f;
         TextField(p, ui::kIdCsvDir, x + pad, hy, innerW - bW - 10.0f, 34.0f, &csvDir_,
                   TR("CSV 导出目录（留空默认：数据目录\\history_csv）"), true);
@@ -3180,7 +3408,7 @@ void App::RenderSettings(Painter& p, float x, float y, float wOut, float h) {
         const std::string hm = histExportMsg_.empty()
                                    ? TR("导出 daily / apps / targets / ports / recent_conns，CSV 带 UTF-8 BOM")
                                    : histExportMsg_;
-        p.DrawText(Font::Small, p.Fit(Font::Small, hm, innerW), x + pad, hy + 44.0f,
+        p.DrawText(Font::Small, p.Fit(Font::Small, hm, innerW), x + pad, hy + 42.0f,
                    histExportMsg_.empty() ? kFaint : kDim);
     }
     cy += hHist + gap;

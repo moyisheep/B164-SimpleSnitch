@@ -68,6 +68,8 @@ enum : int {
     kIdCtxMenu = 4600,
     // 行筛选清除按钮
     kIdFilterClear = 4570,
+    kIdHistRange = 4571,
+    kIdIpGroup = 4572,
     // 命令面板（Ctrl+K）
     kIdPalette = 4580,
 };

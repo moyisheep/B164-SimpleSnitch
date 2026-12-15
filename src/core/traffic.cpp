@@ -296,6 +296,7 @@ TrafficStore::ProcEnt& TrafficStore::ProcOf(std::uint32_t pid, std::uint64_t now
     if (procLookup_ && procLookup_(pid, &path) && !path.empty()) {
         e.path = path;
         e.name = BaseName(path);
+        if (serviceLookup_ && LowerCopy(e.name) == "svchost.exe") e.serviceTag = serviceLookup_(pid);
         e.expireMs = now + kProcTtlMs;
     } else {
         e.name = "pid " + std::to_string(pid);
@@ -315,8 +316,9 @@ const std::string& TrafficStore::HostFor(const IpAddr& ip, std::string* cache,
 }
 
 TrafficStore::AppEnt* TrafficStore::EnsureApp(const std::string& path, std::uint32_t pid,
-                                              std::uint64_t now) {
+                                              std::uint64_t now, const std::string& serviceTag) {
     std::string key = path.empty() ? ("pid:" + std::to_string(pid)) : LowerCopy(path);
+    if (!serviceTag.empty()) key += "|svc:" + serviceTag;
     const std::uint64_t h = HashKey(key);
     auto it = appIdx_.find(h);
     if (it != appIdx_.end()) {
@@ -345,6 +347,7 @@ TrafficStore::AppEnt* TrafficStore::EnsureApp(const std::string& path, std::uint
     a.appHash = h;
     a.path = path;
     a.name = path.empty() ? key : BaseName(path);
+    if (!serviceTag.empty()) a.name += " (" + serviceTag + ")";
     a.pid = pid;
     a.lastTick = now;
     appIdx_[h] = slot;
@@ -362,7 +365,7 @@ TrafficStore::AppEnt* TrafficStore::EnsureAppForProc(ProcEnt& pe, std::uint32_t 
             return &a;
         }
     }
-    AppEnt* a = EnsureApp(pe.path, pid, now);
+    AppEnt* a = EnsureApp(pe.path, pid, now, pe.serviceTag);
     if (a) {
         pe.appSlot = static_cast<std::size_t>(a - apps_.data());
         pe.appHash = a->appHash;

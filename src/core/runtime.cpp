@@ -168,6 +168,14 @@ bool Runtime::Init(const std::string& cliHome, bool demo) {
         }
         return dnsIndex_.Lookup(ip);  // 只读本机 DNS 缓存，不发起网络查询
     });
+    traffic_.SetServiceLookup([](std::uint32_t pid) -> std::string {
+#ifdef _WIN32
+        return QueryProcessServiceTag(pid);
+#else
+        (void)pid;
+        return std::string();
+#endif
+    });
     traffic_.SetProcLookup([this](std::uint32_t pid, std::string* path) -> bool {
         if (demo_) {
             if (pid >= kDemoPidBase && pid < kDemoPidBase + 8) {
@@ -378,16 +386,21 @@ void Runtime::Tick(std::uint64_t now) {
         connTick_ = now;
         const std::uint64_t t0 = SteadyUs();
         PollConnTable(&conns_);
-        // 记录新出现的连接（最近连接记录，按分钟聚合入历史库，保留 30 天）。
-        if (!demo_ && history_.Ready()) {
-            std::unordered_set<std::uint64_t> cur;
+        // 维护连接首次观测时间（用于界面“时长”列），同时记录新出现的连接入历史库（按分钟聚合）。
+        {
+            std::unordered_map<std::uint64_t, std::uint64_t> cur;
             cur.reserve(conns_.size() * 2 + 8);
             const std::int64_t sec = static_cast<std::int64_t>(std::time(nullptr));
             for (const ConnRow& c : conns_) {
                 if (c.raddr.IsZero() || c.rport == 0) continue;
                 const std::uint64_t key = ConnHashKey(c);
-                cur.insert(key);
-                if (seenConns_.find(key) != seenConns_.end()) continue;
+                auto it = connFirstSeen_.find(key);
+                if (it != connFirstSeen_.end()) {
+                    cur.emplace(key, it->second);
+                    continue;
+                }
+                cur.emplace(key, now);
+                if (demo_ || !history_.Ready()) continue;
                 const std::string ip = FormatIp(c.raddr);
                 std::string appName = c.name;
                 if (appName.empty() && c.pid == 0) continue;
@@ -395,7 +408,7 @@ void Runtime::Tick(std::uint64_t now) {
                 history_.NoteConnection(sec, appName, std::string(), ip, std::string(), c.rport,
                                         static_cast<std::uint8_t>(c.proto));
             }
-            seenConns_.swap(cur);
+            connFirstSeen_.swap(cur);
         }
         perfConns_.Add(SteadyUs() - t0);
     }
@@ -780,8 +793,55 @@ bool Runtime::SetLimit(int kind, const std::string& key, std::uint32_t rxKBps,
     return SetAppLimit(key, rxKBps, txKBps, msg);
 }
 
-bool Runtime::ExportHistoryCsv(const std::string& dir, std::string* msg) {
-    return history_.ExportCsv(dir, msg);
+bool Runtime::ExportHistoryCsv(const std::string& dir, std::string* msg, int period,
+                               const std::string& range) {
+    if (!history_.Ready()) {
+        if (msg) *msg = "历史数据库未就绪";
+        return false;
+    }
+    const std::int64_t nowSec = static_cast<std::int64_t>(std::time(nullptr));
+    const std::int64_t today = HistoryDb::LocalDayKey(nowSec);
+    std::int64_t fromDay = 0, toDay = 0;
+    auto parseYmd = [](const std::string& t, std::int64_t* outKey) -> bool {
+        int y = 0, m = 0, d = 0;
+        if (std::sscanf(t.c_str(), "%d-%d-%d", &y, &m, &d) != 3) return false;
+        if (y < 1970 || y > 2200 || m < 1 || m > 12 || d < 1 || d > 31) return false;
+        std::tm tm{};
+        tm.tm_year = y - 1900;
+        tm.tm_mon = m - 1;
+        tm.tm_mday = d;
+        tm.tm_hour = 12;
+        tm.tm_isdst = -1;
+        const std::time_t tt = std::mktime(&tm);
+        if (tt == static_cast<std::time_t>(-1)) return false;
+        *outKey = HistoryDb::LocalDayKey(static_cast<std::int64_t>(tt));
+        return true;
+    };
+    std::string trimmed = range;
+    while (!trimmed.empty() && (trimmed.front() == ' ' || trimmed.front() == '\t')) trimmed.erase(trimmed.begin());
+    while (!trimmed.empty() && (trimmed.back() == ' ' || trimmed.back() == '\t')) trimmed.pop_back();
+    bool rangeOk = true;
+    if (!trimmed.empty()) {
+        const std::size_t sep = trimmed.find('~');
+        const std::string a = sep == std::string::npos ? trimmed : trimmed.substr(0, sep);
+        const std::string b = sep == std::string::npos ? std::string() : trimmed.substr(sep + 1);
+        std::int64_t k1 = 0, k2 = 0;
+        if (!a.empty() && !parseYmd(a, &k1)) rangeOk = false;
+        if (!b.empty() && !parseYmd(b, &k2)) rangeOk = false;
+        if (rangeOk) {
+            fromDay = k1;
+            toDay = k2;
+            if (fromDay > 0 && toDay > 0 && fromDay > toDay) std::swap(fromDay, toDay);
+        }
+    } else if (period >= 0 && period < kPeriodCount && period != static_cast<int>(Period::All)) {
+        fromDay = PeriodStartDay(static_cast<Period>(period), nowSec);
+        toDay = today;
+    }
+    if (!rangeOk) {
+        if (msg) *msg = "日期范围格式应为 YYYY-MM-DD~YYYY-MM-DD";
+        return false;
+    }
+    return history_.ExportCsv(dir, msg, fromDay, toDay);
 }
 
 bool Runtime::SetDbAutoCompress(bool on) {
@@ -1376,6 +1436,10 @@ void Runtime::FillSnapshot(UiSnapshot* s, std::uint64_t now) {
         CopyStr(o.laddr, sizeof(o.laddr), FormatIp(c.laddr));
         o.state = c.state;
         o.proto = static_cast<std::uint8_t>(c.proto);
+        const auto fs = connFirstSeen_.find(ConnHashKey(c));
+        o.ageSec = (fs != connFirstSeen_.end() && now > fs->second)
+                       ? static_cast<std::uint32_t>((now - fs->second) / 1000ull)
+                       : 0u;
     }
 
     // 长期历史概要 + 最近 30 天日流量
@@ -1392,6 +1456,15 @@ void Runtime::FillSnapshot(UiSnapshot* s, std::uint64_t now) {
         s->weekTx = hs.weekTx;
         s->monthRx = hs.monthRx;
         s->monthTx = hs.monthTx;
+        s->prev7Rx = hs.prev7Rx;
+        s->prev7Tx = hs.prev7Tx;
+        s->prev30Rx = hs.prev30Rx;
+        s->prev30Tx = hs.prev30Tx;
+        s->histMinuteRows = static_cast<std::uint32_t>(hs.minuteRows);
+        s->histHourRows = static_cast<std::uint32_t>(hs.hourRows);
+        s->histAppRows = static_cast<std::uint32_t>(hs.appRows);
+        s->histTargetRows = static_cast<std::uint32_t>(hs.targetRows);
+        s->histPortRows = static_cast<std::uint32_t>(hs.portRows);
         s->histTotalRx = hs.totalRx;
         s->histTotalTx = hs.totalTx;
         s->histTotalDenied = hs.totalDenied;
@@ -1647,6 +1720,33 @@ std::string Runtime::AppDetailJson(const std::string& ident, Period period) {
     j["limitRx"] = AppLimitRxKBps(limKey);
     j["limitTx"] = AppLimitTxKBps(limKey);
     j["limitHits"] = LimitHits(0, limKey);
+    // 进程信息：发布者签名、父进程、命令行、svchost 托管服务（缺少权限时字段留空）
+    {
+        std::string publisher, parent, cmdline, services;
+        int sigState = 0;
+        if (d.pid != 0) {
+#ifdef _WIN32
+            ProcDetail pd;
+            if (QueryProcDetail(d.pid, &pd)) {
+                publisher = pd.publisher;
+                sigState = pd.sigState;
+                parent = pd.parentName;
+                cmdline = pd.cmdline;
+                services = pd.services;
+            }
+#endif
+        }
+        if (publisher.empty() && !d.path.empty()) {
+#ifdef _WIN32
+            publisher = QueryPublisherForFile(d.path, &sigState);
+#endif
+        }
+        j["publisher"] = publisher;
+        j["sigState"] = sigState;
+        j["parent"] = parent;
+        j["cmdline"] = cmdline;
+        j["services"] = services;
+    }
     j["conns"] = conns;
     {
         std::vector<HistoryRecentConn> rc;
