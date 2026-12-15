@@ -512,6 +512,23 @@ int main() {
             Check(cs.size() == 1 && cs[0].ruleA == 0 && cs[0].ruleB == 0 && cs[0].kind == 1,
                   "J13: id 为 0 的未签名规则按索引排序并保留原 id");
         }
+
+        // J14: 启用规则过多时跳过 O(n^2) 冲突扫描（诊断页/规则页按同一阈值判定）
+        {
+            std::vector<Rule> rules;
+            for (int i = 0; i <= static_cast<int>(kRuleConflictScanLimit); ++i) {
+                const std::string path = "C:\\Apps\\app" + std::to_string(i) + ".exe";
+                const std::string name = "r" + std::to_string(i);
+                rules.push_back(MakeProcRule(FilterAction::Allow, path.c_str(), 443, name.c_str()));
+            }
+            rules.push_back(MakeProcRule(FilterAction::Deny, "C:\\Apps\\app0.exe", 443, "conflict"));
+            Check(DetectRuleConflicts(rules).empty(),
+                  "J14a: 启用规则 > kRuleConflictScanLimit 时跳过扫描");
+            rules.resize(static_cast<std::size_t>(kRuleConflictScanLimit) - 2);
+            rules.push_back(MakeProcRule(FilterAction::Deny, "C:\\Apps\\app0.exe", 443, "conflict"));
+            Check(!DetectRuleConflicts(rules).empty(),
+                  "J14b: 启用规则 <= 阈值时仍正常检测出冲突");
+        }
     }
 
     std::printf(g_fail == 0 ? "ALL PASS (rules)\n" : "FAILED: %d\n", g_fail);
