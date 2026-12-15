@@ -62,6 +62,8 @@ public:
     // 黑名单制后端的规则同步：把当前所有 Deny 规则涉及的程序路径下发。
     // 默认放行的后端（WFP）据此只挂少量 BLOCK filter；扣包后端不关心，空实现。
     virtual void SyncDenies(const std::vector<std::string>& /*paths*/) {}
+    // 限速节流：暂时 BLOCK 指定程序（与黑名单独立，不记账），为空表示全部解除。
+    virtual void SyncPacing(const std::vector<std::string>& /*paths*/) {}
 };
 
 // 后端不可用时的统一文案，UI 直接显示，不抛异常。
@@ -69,7 +71,7 @@ inline const char* BackendStateHint(BackendState s) {
     switch (s) {
     case BackendState::Ok: return "拦截工作中";
     case BackendState::NoPermission: return "需要管理员权限才能拦截，当前仅显示活动连接";
-    case BackendState::BackendMissing: return "后端组件缺失（WinDivert 驱动文件或系统 WFP 组件）";
+    case BackendState::BackendMissing: return "后端组件缺失（系统 WFP 组件不可用）";
     case BackendState::LoadFailed: return "后端初始化失败，已降级为只观察";
     case BackendState::Unapproved: return "驱动未通过签名策略";
     case BackendState::AlreadyRunning: return "已有实例占用驱动";

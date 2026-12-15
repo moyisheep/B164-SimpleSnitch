@@ -76,11 +76,14 @@ int PrefixBits(Ipv4 mask) {
     return n;
 }
 
-bool NetMatch(const MatchSpec& s, Ipv4 addr, const char* host) {
+bool NetMatch(const MatchSpec& s, const IpAddr& addr, const char* host) {
     switch (s.netKind) {
     case NetKind::Any: return true;
-    case NetKind::Ipv4Exact: return s.net.mask == 0xFFFFFFFFu && s.net.addr == addr;
-    case NetKind::Cidr: return s.net.Contains(addr);
+    case NetKind::Ipv4Exact:
+        return !addr.v6 && s.net.mask == 0xFFFFFFFFu && s.net.addr == addr.V4();
+    case NetKind::Cidr: return !addr.v6 && s.net.Contains(addr.V4());
+    case NetKind::Ipv6Exact: return addr.v6 && Ipv6PrefixMatch(s.net6, addr.b, 128);
+    case NetKind::Cidr6: return addr.v6 && Ipv6PrefixMatch(s.net6, addr.b, s.net6Prefix);
     case NetKind::Hostname: return host && HostnameMatch(s.netValue.c_str(), host);
     case NetKind::DomainSuffix: return host && DomainSuffixMatch(s.netValue.c_str(), host);
     default: return false;
@@ -117,6 +120,8 @@ int SpecScore(const MatchSpec& s) {
     case NetKind::DomainSuffix: sc += 26; break;
     case NetKind::Ipv4Exact: sc += 22; break;
     case NetKind::Cidr: sc += 2 + (PrefixBits(s.net.mask) * 18) / 32; break;
+    case NetKind::Ipv6Exact: sc += 22; break;
+    case NetKind::Cidr6: sc += 2 + ((s.net6Prefix > 128 ? 128 : s.net6Prefix) * 18) / 128; break;
     default: break;
     }
     if (s.ports.size() == 1) sc += (s.ports[0].lo == s.ports[0].hi) ? 10 : 6;
@@ -278,9 +283,13 @@ Rule RuleSet::MakeFromFlow(const Flow& f, const ProcRef& p, FilterAction a,
     if (!f.host.empty()) {
         s.netKind = NetKind::DomainSuffix;
         s.netValue = f.host;
+    } else if (f.raddr.v6) {
+        s.netKind = NetKind::Ipv6Exact;
+        std::memcpy(s.net6, f.raddr.b, 16);
+        s.net6Prefix = 128;
     } else {
         s.netKind = NetKind::Ipv4Exact;
-        s.net.addr = f.raddr;
+        s.net.addr = f.raddr.V4();
         s.net.mask = 0xFFFFFFFFu;
     }
     r.name = s.procPattern.empty() ? "prompt-rule" : s.procPattern;

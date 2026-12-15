@@ -18,7 +18,6 @@
 #include <cstdio>
 #include <cstring>
 
-#include "dns_snoop.h"
 #include "log.h"
 #include "rules.h"
 #include "win_procinfo.h"
@@ -54,6 +53,21 @@ std::string BlobToNtPath(const FWP_BYTE_BLOB* b) {
     return s;
 }
 
+// 按事件头的地址族填充 Flow 的本地/远端地址（v6 直接拷贝 16 字节网络序）。
+inline void FillFlowAddrs(const FWPM_NET_EVENT_HEADER1& h, Flow* f) {
+    if (h.ipVersion == FWP_IP_VERSION_V6) {
+        f->laddr = IpAddr();
+        f->laddr.v6 = 1;
+        std::memcpy(f->laddr.b, h.localAddrV6.byteArray16, 16);
+        f->raddr = IpAddr();
+        f->raddr.v6 = 1;
+        std::memcpy(f->raddr.b, h.remoteAddrV6.byteArray16, 16);
+    } else {
+        f->laddr = IpAddr::FromV4(h.localAddrV4);
+        f->raddr = IpAddr::FromV4(h.remoteAddrV4);
+    }
+}
+
 }  // namespace
 
 // 事件不带 pid：五元组反查拥有进程，补路径/签名/SID。WFP 事件的地址与端口
@@ -62,9 +76,15 @@ void WfpBackend::FillProcInfoLocked(AppEnt& e, const void* hdrv) {
     const FWPM_NET_EVENT_HEADER1* h = static_cast<const FWPM_NET_EVENT_HEADER1*>(hdrv);
     if (h == nullptr || e.pid != 0) return;
     std::uint32_t pid = 0;
-    if (!QueryOwnerPid(h->ipProtocol, h->localAddrV4, h->localPort, h->remoteAddrV4,
-                       h->remotePort, &pid) || pid == 0)
-        return;
+    bool found = false;
+    if (h->ipVersion == FWP_IP_VERSION_V6) {
+        found = QueryOwnerPid6(h->ipProtocol, h->localAddrV6.byteArray16, h->localPort,
+                               h->remoteAddrV6.byteArray16, h->remotePort, &pid);
+    } else {
+        found = QueryOwnerPid(h->ipProtocol, h->localAddrV4, h->localPort, h->remoteAddrV4,
+                              h->remotePort, &pid);
+    }
+    if (!found || pid == 0) return;
     ProcInfo pi;
     const std::uint64_t now = NowMs();
     if (!procCache_.Get(pid, now, &pi)) {
@@ -86,9 +106,8 @@ void WfpBackend::PushEventLocked(AppEnt& e, std::uint64_t key, const void* hdrv,
     if (h == nullptr || flows_ == nullptr) return;
     FlowEvent ev;
     ev.flow.proto = (h->ipProtocol == 6) ? Protocol::Tcp : Protocol::Udp;
-    ev.flow.laddr = h->localAddrV4;
+    FillFlowAddrs(*h, &ev.flow);
     ev.flow.lport = h->localPort;
-    ev.flow.raddr = h->remoteAddrV4;
     ev.flow.rport = h->remotePort;
     ev.flow.pid = e.pid;
     ev.flow.pathHash = key;
@@ -99,9 +118,6 @@ void WfpBackend::PushEventLocked(AppEnt& e, std::uint64_t key, const void* hdrv,
     ev.ownerSid = e.ownerSid;
     ev.isNew = isNew;
     ev.inbound = false;
-    // host 必须在 push 之前填（FlowKey 含 host，engine 之后填会改变缓存键）。
-    DnsSnoop* d = dns_.load(std::memory_order_relaxed);
-    if (d != nullptr) d->Lookup(ev.flow.raddr, &ev.flow.host);
     flows_->TryPush(ev);
 }
 
@@ -159,7 +175,7 @@ void WfpBackend::HandleEvent(const void* evv) {
     eventsSeen_.fetch_add(1, std::memory_order_relaxed);
     if (ev->type != FWPM_NET_EVENT_TYPE_CLASSIFY_DROP || ev->classifyDrop == nullptr) return;
     const FWPM_NET_EVENT_HEADER1& h = ev->header;
-    if (h.ipVersion != FWP_IP_VERSION_V4) return;  // Flow 模型无 v6 地址位，计数后跳过
+    if (h.ipVersion != FWP_IP_VERSION_V4 && h.ipVersion != FWP_IP_VERSION_V6) return;
     if (h.ipProtocol != 6 && h.ipProtocol != 17) return;
     if ((h.flags & FWPM_NET_EVENT_FLAG_REMOTE_ADDR_SET) == 0) return;
     if ((h.flags & FWPM_NET_EVENT_FLAG_APP_ID_SET) == 0 || h.appId.size == 0) { ++noBlob_; return; }
@@ -171,6 +187,7 @@ void WfpBackend::HandleEvent(const void* evv) {
     const std::uint64_t fid = ev->classifyDrop->filterId;
     // 兜底块产生的事件走"询问/放行"流程；黑名单 BLOCK 产生的只记账。
     const bool ownDefault = blockOn_ && (fid == g4_ || fid == g6_);
+    if (paceByFilter_.count(fid) != 0) return;  // 限速节流造成的丢弃：不记账不询问
     if (!ownDefault) {
         PushDenyHitLocked(fid, &h);
         return;
@@ -232,9 +249,8 @@ bool WfpBackend::PushDenyHitLocked(std::uint64_t filterId, const void* hdrv) con
     FlowEvent ev;
     if (h != nullptr) {
         ev.flow.proto = (h->ipProtocol == 6) ? Protocol::Tcp : Protocol::Udp;
-        ev.flow.laddr = h->localAddrV4;
+        FillFlowAddrs(*h, &ev.flow);
         ev.flow.lport = h->localPort;
-        ev.flow.raddr = h->remoteAddrV4;
         ev.flow.rport = h->remotePort;
     }
     ev.flow.pathHash = HashPathLower(ref->second);
@@ -243,8 +259,6 @@ bool WfpBackend::PushDenyHitLocked(std::uint64_t filterId, const void* hdrv) con
     ev.path = ref->second;
     ev.count = a.pending + 1u;
     ev.denied = true;
-    DnsSnoop* d = dns_.load(std::memory_order_relaxed);
-    if (d != nullptr) d->Lookup(ev.flow.raddr, &ev.flow.host);
     if (flows_ != nullptr) flows_->TryPush(ev);
     a.pending = 0;
     a.lastMs = now;
@@ -319,6 +333,56 @@ void WfpBackend::SyncDenies(const std::vector<std::string>& paths) {
         ++added;
     }
     SSN_LOGI("wfp denies applied total=%zu added=%d", denies_.size(), added);
+}
+
+void WfpBackend::ClearPacingLocked() {
+    for (auto& kv : pacing_) {
+        DelFilterLocked(kv.second.id4);
+        DelFilterLocked(kv.second.id6);
+        FreeBlobLocked(kv.second);
+    }
+    pacing_.clear();
+    paceByFilter_.clear();
+}
+
+// 限速节流：按当前需要节流的程序集合增量挂/摘 BLOCK filter。
+void WfpBackend::SyncPacing(const std::vector<std::string>& paths) {
+    std::lock_guard<std::mutex> lk(mu_);
+    if (engine_ == nullptr) return;
+    std::unordered_map<std::string, int> want;
+    for (const std::string& p : paths) {
+        if (!p.empty()) want[p] = 1;
+    }
+    for (auto it = pacing_.begin(); it != pacing_.end();) {
+        if (want.count(it->first) != 0) {
+            ++it;
+            continue;
+        }
+        DelFilterLocked(it->second.id4);
+        DelFilterLocked(it->second.id6);
+        paceByFilter_.erase(it->second.id4);
+        paceByFilter_.erase(it->second.id6);
+        FreeBlobLocked(it->second);
+        it = pacing_.erase(it);
+    }
+    for (auto& kv : want) {
+        if (pacing_.count(kv.first) != 0) continue;
+        AppEnt e;
+        e.pathUtf8 = kv.first;
+        e.wpath = Utf8ToWide(kv.first);
+        if (!GetAppIdBlob(e)) continue;
+        const bool ok4 = AddFilterLocked(e, true, false, &e.id4);
+        const bool ok6 = AddFilterLocked(e, false, false, &e.id6);
+        if (!ok4 && !ok6) {
+            FreeBlobLocked(e);
+            continue;
+        }
+        e.state = 2;
+        e.sinceMs = NowMs();
+        paceByFilter_[e.id4] = kv.first;
+        if (e.id6 != 0) paceByFilter_[e.id6] = kv.first;
+        pacing_.emplace(kv.first, std::move(e));
+    }
 }
 
 }  // namespace ssn

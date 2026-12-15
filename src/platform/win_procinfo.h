@@ -25,9 +25,7 @@ std::uint64_t FlowTupleKey(std::uint8_t proto, Ipv4 laddr, std::uint16_t lport,
                            Ipv4 raddr, std::uint16_t rport);
 std::uint64_t HashPathLower(const std::string& path);
 
-// 四元组 -> PID 的 TTL 表，同时充当"该连接是否首次出现"的判据：
-// 未命中即新流（TCP SYN / UDP 首包），命中即已决策过的后续包。
-// 类本身无锁；WinBackend 用 heldMu_ 串行化捕获线程与 UI 线程的读写。
+// 四元组 -> PID 的 TTL 表。
 class PidCache {
 public:
     PidCache();
@@ -69,9 +67,13 @@ private:
 };
 
 // 出站四元组反查拥有进程。WinDivert 与 iphlpapi 对字节序的解释不统一，
-// 内部对两种序都尝试；laddr 为 0.0.0.0 绑定时放宽匹配。
+// 内部对两种序都尝试；laddr 为 0.0.0.0 绑定时放宽匹配（WFP 事件不带 pid 时兜底）。
 bool QueryOwnerPid(std::uint8_t proto, Ipv4 laddr, std::uint16_t lport,
                    Ipv4 raddr, std::uint16_t rport, std::uint32_t* pid);
+
+// IPv6 版本：地址为网络字节序的 16 字节。查不到返回 false。
+bool QueryOwnerPid6(std::uint8_t proto, const std::uint8_t* laddr16, std::uint16_t lport,
+                    const std::uint8_t* raddr16, std::uint16_t rport, std::uint32_t* pid);
 
 // 取镜像路径、发布者显示名、SID。失败只留空字段，不抛异常。
 bool QueryProcInfo(std::uint32_t pid, ProcInfo* out);

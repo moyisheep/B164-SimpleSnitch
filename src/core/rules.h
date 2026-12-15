@@ -38,7 +38,7 @@ struct Group {
 bool PathMatch(const char* pattern, const char* path);
 bool HostnameMatch(const char* pattern, const char* host);
 bool DomainSuffixMatch(const char* pattern, const char* host);
-bool NetMatch(const MatchSpec& s, Ipv4 addr, const char* host);
+bool NetMatch(const MatchSpec& s, const IpAddr& addr, const char* host);
 bool ProcessMatch(const MatchSpec& s, const ProcRef& p);
 bool OwnerMatch(const MatchSpec& s, const ProcRef& p);
 bool DirectionMatch(const MatchSpec& s, Direction d);

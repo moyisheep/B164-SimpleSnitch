@@ -43,6 +43,22 @@ enum : int {
     kIdPromptDeny = 711,
     kIdPromptDenyAll = 712,
     kIdBack = 730,
+    // 周期筛选（应用 / 目标 / 统计）：0 今日 1 本周 2 本月 3 本年 4 全部
+    kIdPeriodApps = 4500,
+    kIdPeriodIps = 4510,
+    kIdPeriodStats = 4520,
+    // 限速弹窗
+    kIdLimitRx = 4530,
+    kIdLimitTx = 4531,
+    kIdLimitSave = 4532,
+    kIdLimitClear = 4533,
+    kIdLimitCancel = 4534,
+    // 详情页卡片排序表头（应用详情：IP 卡 6 列 4540..4545，端口卡 3 列 + 标题 4546..4549；
+    // 目标详情：应用卡 5 列 4550..4554，端口卡 3 列 + 标题 4555..4558）
+    kIdAppDetIpHdr = 4540,
+    kIdAppDetPortHdr = 4546,
+    kIdIpDetAppHdr = 4550,
+    kIdIpDetPortHdr = 4555,
 };
 
 }  // namespace ui

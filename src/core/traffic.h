@@ -17,53 +17,6 @@
 
 namespace ssn {
 
-// 统一地址表示：v6=0 时 b[0..3] 为 IPv4（主机序高字节在前）；v6=1 时为 16 字节 IPv6。
-struct IpAddr {
-    std::uint8_t v6 = 0;
-    std::uint8_t b[16] = { 0 };
-
-    bool operator==(const IpAddr& o) const {
-        return v6 == o.v6 && std::memcmp(b, o.b, 16) == 0;
-    }
-    bool operator!=(const IpAddr& o) const { return !(*this == o); }
-
-    static IpAddr FromV4(std::uint32_t hostOrder) {
-        IpAddr a;
-        a.v6 = 0;
-        a.b[0] = static_cast<std::uint8_t>((hostOrder >> 24) & 0xFFu);
-        a.b[1] = static_cast<std::uint8_t>((hostOrder >> 16) & 0xFFu);
-        a.b[2] = static_cast<std::uint8_t>((hostOrder >> 8) & 0xFFu);
-        a.b[3] = static_cast<std::uint8_t>(hostOrder & 0xFFu);
-        return a;
-    }
-    std::uint32_t V4() const {
-        return (static_cast<std::uint32_t>(b[0]) << 24) | (static_cast<std::uint32_t>(b[1]) << 16) |
-               (static_cast<std::uint32_t>(b[2]) << 8) | static_cast<std::uint32_t>(b[3]);
-    }
-    bool IsZero() const {
-        for (int i = 0; i < 16; ++i)
-            if (b[i] != 0) return false;
-        return true;
-    }
-    std::uint64_t Hash() const {
-        std::uint64_t h = 1469598103934665603ull;
-        h ^= v6;
-        h *= 1099511628211ull;
-        for (int i = 0; i < 16; ++i) {
-            h ^= b[i];
-            h *= 1099511628211ull;
-        }
-        return h == 0 ? 1ull : h;
-    }
-};
-
-struct IpAddrHash {
-    std::size_t operator()(const IpAddr& a) const { return static_cast<std::size_t>(a.Hash()); }
-};
-
-std::string FormatIp(const IpAddr& a);
-bool ParseIp(const std::string& s, IpAddr* out);
-
 // 采集线程 → 运行时线程 的单条增量（POD）。
 struct TrafficDelta {
     std::uint32_t pid = 0;
@@ -140,6 +93,25 @@ struct TrafficAppPortRow {
     std::uint64_t bytes = 0;
 };
 
+// 全量 (应用, IP) 对与 (应用, 端口) 扁平行，供历史库计算增量。
+struct TrafficPairFlat {
+    std::string appKey;
+    std::string appName;
+    std::string appPath;
+    std::string ipStr;
+    std::string host;
+    std::uint16_t rport = 0;
+    std::uint64_t tx = 0, rx = 0, denied = 0;
+};
+
+struct TrafficAppPortFlat {
+    std::string appKey;
+    std::string appName;
+    std::string appPath;
+    std::uint16_t port = 0;
+    std::uint64_t bytes = 0;
+};
+
 struct TrafficPairRow {
     IpAddr ip;
     std::string ipStr;
@@ -202,6 +174,8 @@ public:
     void CollectApps(std::vector<TrafficAppRow>* out) const;
     void CollectIps(std::vector<TrafficIpRow>* out) const;
     void CollectPorts(std::vector<TrafficPortRow>* out) const;
+    void CollectPairs(std::vector<TrafficPairFlat>* out) const;
+    void CollectAppPorts(std::vector<TrafficAppPortFlat>* out) const;
     // ident 可为应用完整路径（不区分大小写）、exe 名称或内部 key。
     bool AppDetail(const std::string& ident, TrafficAppDetail* out) const;
     bool IpDetail(const std::string& ipText, TrafficIpDetail* out) const;

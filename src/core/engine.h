@@ -25,7 +25,7 @@ inline std::uint64_t FlowKey(const Flow& f) {
     std::uint64_t h = 1469598103934665603ull;
     h = Fnv1aByte(h, f.pid);
     h = Fnv1aByte(h, f.pathHash);
-    h = Fnv1aByte(h, f.raddr);
+    h = Fnv1aByte(h, f.raddr.Hash());
     h = Fnv1aByte(h, (static_cast<std::uint64_t>(f.rport) << 16) |
                      static_cast<std::uint64_t>(f.proto));
     for (const char* p = f.host.c_str(); *p; ++p) {

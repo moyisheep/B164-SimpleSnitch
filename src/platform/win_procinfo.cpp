@@ -77,6 +77,50 @@ bool LoadRows(bool tcp, std::vector<Row4>* rows) {
     return !rows->empty();
 }
 
+struct Row6 {
+    std::uint8_t la[16], ra[16];
+    std::uint32_t lp, rp, pid;
+    bool hasRemote;
+};
+
+bool LoadRows6(bool tcp, std::vector<Row6>* rows) {
+    ULONG len = 0;
+    DWORD r = tcp ? GetExtendedTcpTable(nullptr, &len, FALSE, AF_INET6, TCP_TABLE_OWNER_PID_ALL, 0)
+                  : GetExtendedUdpTable(nullptr, &len, FALSE, AF_INET6, UDP_TABLE_OWNER_PID, 0);
+    if (r != ERROR_INSUFFICIENT_BUFFER && r != NO_ERROR) return false;
+    if (len == 0 || len > (16u << 20)) return false;
+    std::vector<unsigned char> buf(len);
+    r = tcp ? GetExtendedTcpTable(buf.data(), &len, FALSE, AF_INET6, TCP_TABLE_OWNER_PID_ALL, 0)
+            : GetExtendedUdpTable(buf.data(), &len, FALSE, AF_INET6, UDP_TABLE_OWNER_PID, 0);
+    if (r != NO_ERROR) return false;
+    if (tcp) {
+        const MIB_TCP6TABLE_OWNER_PID* t =
+            reinterpret_cast<const MIB_TCP6TABLE_OWNER_PID*>(buf.data());
+        for (ULONG i = 0; i < t->dwNumEntries && i < 65536u; ++i) {
+            const MIB_TCP6ROW_OWNER_PID& e = t->table[i];
+            Row6 o;
+            std::memcpy(o.la, e.ucLocalAddr, 16);
+            std::memcpy(o.ra, e.ucRemoteAddr, 16);
+            o.lp = e.dwLocalPort; o.rp = e.dwRemotePort; o.pid = e.dwOwningPid;
+            o.hasRemote = true;
+            rows->push_back(o);
+        }
+    } else {
+        const MIB_UDP6TABLE_OWNER_PID* t =
+            reinterpret_cast<const MIB_UDP6TABLE_OWNER_PID*>(buf.data());
+        for (ULONG i = 0; i < t->dwNumEntries && i < 65536u; ++i) {
+            const MIB_UDP6ROW_OWNER_PID& e = t->table[i];
+            Row6 o;
+            std::memcpy(o.la, e.ucLocalAddr, 16);
+            std::memset(o.ra, 0, 16);
+            o.lp = e.dwLocalPort; o.rp = 0; o.pid = e.dwOwningPid;
+            o.hasRemote = false;
+            rows->push_back(o);
+        }
+    }
+    return !rows->empty();
+}
+
 std::string WToU8(const wchar_t* w) {
     if (!w || !*w) return std::string();
     const int n = WideCharToMultiByte(CP_UTF8, 0, w, -1, nullptr, 0, nullptr, nullptr);
@@ -236,6 +280,31 @@ bool QueryOwnerPid(std::uint8_t proto, Ipv4 laddr, std::uint16_t lport, Ipv4 rad
             if (e.pid == 0 || !PortEq(e.lp, lport)) continue;
             if (strict && e.la != 0 && !AddrEq(e.la, laddr)) continue;
             if (strict && raddr != 0 && e.ra != 0 && !AddrEq(e.ra, raddr)) continue;
+            if (rport != 0 && e.rp != 0 && !PortEq(e.rp, rport)) continue;
+            *pid = e.pid;
+            return true;
+        }
+    }
+    return false;
+}
+
+bool QueryOwnerPid6(std::uint8_t proto, const std::uint8_t* laddr16, std::uint16_t lport,
+                    const std::uint8_t* raddr16, std::uint16_t rport, std::uint32_t* pid) {
+    if (!pid || lport == 0) return false;
+    std::vector<Row6> rows;
+    if (!LoadRows6(proto == 6, &rows)) return false;
+    static const std::uint8_t kZero[16] = { 0 };
+    for (int pass = 0; pass < 2; ++pass) {
+        const bool strict = (pass == 0);
+        for (std::size_t i = 0; i < rows.size(); ++i) {
+            const Row6& e = rows[i];
+            if (e.pid == 0 || !PortEq(e.lp, lport)) continue;
+            if (strict && laddr16 != nullptr && std::memcmp(e.la, kZero, 16) != 0 &&
+                std::memcmp(e.la, laddr16, 16) != 0)
+                continue;
+            if (strict && e.hasRemote && raddr16 != nullptr &&
+                std::memcmp(e.ra, kZero, 16) != 0 && std::memcmp(e.ra, raddr16, 16) != 0)
+                continue;
             if (rport != 0 && e.rp != 0 && !PortEq(e.rp, rport)) continue;
             *pid = e.pid;
             return true;

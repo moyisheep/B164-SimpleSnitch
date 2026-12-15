@@ -27,18 +27,24 @@ struct Paths {
     std::string profilesDir;  // <root>/profiles，规则 Profile 快照目录
 };
 
+// 单应用限速（KB/s；0 表示不限）。路径小写归一化后匹配。
+struct AppLimit {
+    std::string path;
+    std::uint32_t rxKBps = 0;  // 下载限速
+    std::uint32_t txKBps = 0;  // 上传限速
+};
+
 struct Config {
     AppMode mode = AppMode::SilentAllow;  // 黑名单制：默认放行，只拦 Deny 规则
     FilterAction defaultFilter = FilterAction::Ask;
     bool observeOnly = false;
     bool autoStartBackend = true;
-    bool dnsSnoopEnabled = false;  // 默认关：WFP 构建下嗅探要开 WinDivert 驱动，会被火绒拦
-    bool sniEnabled = false;       // 额外嗅探出站 443 ClientHello 取 SNI
     bool resolveHostnames = true;  // 解析 IP→域名（轮询系统 DNS 缓存）；关闭后只显示 IP
     std::uint64_t askTimeoutMs = 20000;
     std::uint64_t cacheTtlSec = 300;
     std::size_t pendingCap = 128;
     int minLogLevel = 1;  // 0=trace 1=info 2=warn 3=error
+    std::vector<AppLimit> limits;  // 应用限速表（最多 64 条）
 
     // 越界值夹紧，避免配置文件被手改后把引擎调死。
     void Clamp() {
@@ -54,6 +60,11 @@ struct Config {
         mode = (m >= 0 && m < 5) ? mode : AppMode::Alert;
         const int f = static_cast<int>(defaultFilter);
         defaultFilter = (f >= 0 && f < 3) ? defaultFilter : FilterAction::Ask;
+        if (limits.size() > 64) limits.resize(64);
+        for (AppLimit& l : limits) {
+            if (l.rxKBps > 1048576u) l.rxKBps = 1048576u;
+            if (l.txKBps > 1048576u) l.txKBps = 1048576u;
+        }
     }
 };
 

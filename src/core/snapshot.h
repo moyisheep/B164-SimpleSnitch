@@ -7,7 +7,7 @@
 namespace ssn {
 
 constexpr std::uint32_t kSnapMagic = 0x53534E50u;  // 'SSNP'
-constexpr std::uint32_t kSnapVersion = 6u;
+constexpr std::uint32_t kSnapVersion = 7u;
 
 constexpr int SNAP_APPS = 256;
 constexpr int SNAP_IPS = 256;
@@ -30,7 +30,8 @@ struct SnapApp {
     std::uint32_t flows;  // 引擎判定过的流数（含放行/拒绝）
     std::uint16_t topPort;   // 流量最大的远端端口
     std::uint16_t topPort2;  // 次大远端端口
-    std::uint32_t pad;
+    std::uint16_t limitRx;   // 下载限速 KB/s（0=不限）
+    std::uint16_t limitTx;   // 上传限速 KB/s（0=不限）
     std::uint64_t tx;
     std::uint64_t rx;
     std::uint64_t txRate;
@@ -109,7 +110,7 @@ struct UiSnapshot {
     std::uint32_t promptCount;
     std::uint32_t histCount;
     std::uint32_t resolveHostnames;
-    std::uint32_t pad0;
+    std::uint32_t period;  // 当前统计周期（Period 枚举值：0今日 1本周 2本月 3本年 4全部）
     char backendName[32];
     char backendError[SNAP_HOST];
     char trafficName[32];

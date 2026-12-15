@@ -17,8 +17,6 @@ struct _GUID;
 
 namespace ssn {
 
-class DnsSnoop;  // src/net/dns_snoop.h，仅指针前置声明
-
 // API 槽位索引：fwpuclnt.dll 全部入口用 LoadLibraryW+GetProcAddress 动态取，
 // 不链接导入库，规避不同 Windows SDK 的声明差异（表见 win_wfp.cpp kFnNames）。
 enum WfpFn {
@@ -41,11 +39,11 @@ const struct _GUID& WfpCondAleAppId();
 // reinterpret_cast 回 void (CALLBACK*)(void*, const FWPM_NET_EVENT1*)。
 void __stdcall WfpEventCb0(void* context, const void* ev);
 
-// WFP 后端（b10 起为默认）：不加载任何第三方内核驱动，绕开火绒等安全软件对
-// WinDivert.sys 的拦截。
+// WFP 后端（唯一后端）：不加载任何第三方内核驱动，全部走系统自带
+// fwpuclnt.dll / BFE。
 //
-// 决策模式 = PromptMode::BlockThenAsk。机制（注意与 WinDivert 的"逐连接扣包"
-// 不同，WFP 用户态 API 无法暂停单个连接）：
+// 决策模式 = PromptMode::BlockThenAsk。机制（注意与"逐连接扣包"不同，
+// WFP 用户态 API 无法暂停单个连接）：
 //   1) Alert/SilentDeny 时在 FWPM_LAYER_ALE_AUTH_CONNECT_V4/V6 各挂一条
 //      无条件兜底 BLOCK（weight 最低）；
 //   2) 未放行程序的连接被兜底块拦下即产生 CLASSIFY_DROP net 事件（带
@@ -90,9 +88,10 @@ public:
     void OnVerdict(const FlowEvent& ev, const FlowVerdict& v);
     // 黑名单制：默认放行（不挂兜底块），只把 Deny 规则的程序落成 BLOCK filter。
     void SyncDenies(const std::vector<std::string>& paths) override;
+    // 应用限速节流：按路径集合增量挂/摘 BLOCK filter（事件只丢弃不记账）。
+    void SyncPacing(const std::vector<std::string>& paths) override;
+    void ClearPacingLocked();
     // 严格模式（Ask/Deny 全拦）才挂无条件兜底块；默认关，否则默认拒绝会直接断网。
-    // 挂上 DNS 嗅探表后在 push FlowEvent 之前填 flow.host（时序约束同 WinBackend）。
-    void SetDns(DnsSnoop* dns) { dns_.store(dns, std::memory_order_release); }
     void SetObserveOnly(bool on) { observeOnly_.store(on ? 1 : 0, std::memory_order_relaxed); }
     bool IsAvailable() const { return available_.load(std::memory_order_relaxed); }
 
@@ -118,7 +117,7 @@ private:
     };
 
     void* Fn(int idx) const { return api_[idx]; }
-    // 三 TU 分工（同类拆文件，先例 win_backend*.cpp；FWPM 结构体只出现在 .cpp）：
+    // 三 TU 分工（FWPM 结构体只出现在 .cpp）：
     // win_wfp.cpp=生命周期/订阅/工厂；win_wfp_filter.cpp=filter/blob CRUD+Resolve；
     // win_wfp_event.cpp=事件解析/SetMode/OnVerdict。
     bool AddFilterLocked(AppEnt& e, bool v4, bool permit, std::uint64_t* idOut);
@@ -130,6 +129,8 @@ private:
     void PurgeFiltersLocked();
     void EvictLocked();
     std::unordered_map<std::string, AppEnt> denies_;  // 黑名单条目（按路径字符串）
+    std::unordered_map<std::string, AppEnt> pacing_;  // 限速节流条目（按路径字符串）
+    std::unordered_map<std::uint64_t, std::string> paceByFilter_;  // filterId -> 节流程序路径
     // 黑名单 BLOCK filter 的命中记账：此前只认兜底块的 filterId，黑名单模式（默认）下
     // 被拦连接完全不进统计。按 filterId 反查程序路径，短窗口聚合后入环（denied=true）。
     // mutable：Info() 是 const 接口，顺带把聚合窗口内剩余次数补记进统计。
@@ -166,7 +167,6 @@ private:
     std::atomic<int> observeOnly_;
     std::atomic<bool> available_;
     std::atomic<bool> running_;
-    std::atomic<DnsSnoop*> dns_;
     std::atomic<std::uint64_t> eventsSeen_;
     std::atomic<std::uint64_t> blockedApps_;   // 当前待决弹窗的程序数
     std::atomic<std::uint64_t> permittedApps_;
@@ -176,8 +176,7 @@ private:
     std::string err_;
 };
 
-// 装配层工厂：定义了 SSN_BACKEND_WINDIVERT 时返回 WinBackend，否则默认 WFP。
-// 两者由 CMake 二选一编入源列表（见 docs/wfp-cmake.md），win_backend 实现未动。
+// 装配层工厂：始终返回 WFP 后端（系统自带，免驱动）。
 std::unique_ptr<IFirewallBackend> CreateBackend();
 
 }  // namespace ssn

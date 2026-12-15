@@ -8,7 +8,6 @@
 #include <memory>
 
 #include "backup.h"
-#include "dns_snoop.h"
 #include "log.h"
 #include "store.h"
 
@@ -17,9 +16,6 @@
 #include "win_autostart.h"
 #include "win_procinfo.h"
 #include "win_wfp.h"
-#ifdef SSN_BACKEND_WINDIVERT
-#include "win_backend.h"
-#endif
 #endif
 
 namespace ssn {
@@ -112,25 +108,6 @@ bool Runtime::Init(const std::string& cliHome, bool demo) {
     };
     engine_.SetHooks(hooks);
 
-    // DNS 嗅探是可选增强（依赖 WinDivert SNIFF 句柄）；默认改走系统 DNS 缓存索引，免驱动。
-    if (cfg_.dnsSnoopEnabled) {
-        dns_ = new DnsSnoop();
-        std::string derr;
-        if (dns_->Start(cfg_.sniEnabled, &derr)) {
-#ifdef _WIN32
-            if (std::strcmp(backend_->Name(), "wfp") == 0)
-                static_cast<WfpBackend*>(backend_.get())->SetDns(dns_);
-#ifdef SSN_BACKEND_WINDIVERT
-            else static_cast<WinBackend*>(backend_.get())->SetDns(dns_);
-#endif
-#endif
-        } else {
-            SSN_LOGW("dns snoop off: %s", derr.c_str());
-            delete dns_;
-            dns_ = nullptr;
-        }
-    }
-
     // 演示数据源：给界面预览用，不触碰真实网络。
     if (demo_) {
         demoHosts_.clear();
@@ -187,7 +164,6 @@ bool Runtime::Init(const std::string& cliHome, bool demo) {
             SSN_LOGW("history db open failed: %s", herr.c_str());
         else {
             SSN_LOGI("history db ready file=%s", history_.File().c_str());
-            LoadHistoryTotals();
         }
     }
     if (!demo_) {
@@ -209,26 +185,7 @@ bool Runtime::Init(const std::string& cliHome, bool demo) {
 
 bool Runtime::StartBackend() {
     if (!backend_) return false;
-#ifdef SSN_BACKEND_WINDIVERT
-    WinBackend* win = (std::strcmp(backend_->Name(), "wfp") != 0)
-                          ? static_cast<WinBackend*>(backend_.get()) : nullptr;
-    if (win != nullptr) win->SetHeldTtlMs(cfg_.askTimeoutMs + 2000ull);
-#endif
-    BackendState st = backend_->Start(&table_, &flows_, &prompts_);
-    if (st != BackendState::Ok) {
-#ifdef SSN_BACKEND_WINDIVERT
-        if (win != nullptr) {
-            SSN_LOGW("backend start failed state=%s, retry observe", ToString(st));
-            win->SetObserveOnly(true);
-            st = win->Start(&table_, &flows_, &prompts_);
-            if (st == BackendState::Ok) {
-                cfg_.mode = AppMode::Observe;
-                engine_.SetMode(AppMode::Observe);
-                backend_->SetMode(AppMode::Observe);
-            }
-        }
-#endif
-    }
+    const BackendState st = backend_->Start(&table_, &flows_, &prompts_);
     backendStarted_ = (st == BackendState::Ok);
     if (backendStarted_) PushDenyRules();
     if (!backendStarted_) SSN_LOGW("backend unavailable state=%s", ToString(st));
@@ -269,9 +226,8 @@ void Runtime::BindTokenToFlow(std::uint64_t token, const Flow& flow) {
         static_cast<WfpBackend*>(backend_.get())->BindToken(token, flow);
         return;
     }
-#ifdef SSN_BACKEND_WINDIVERT
-    static_cast<WinBackend*>(backend_.get())->BindToken(token, HeldKeyFromFlow(flow));
-#endif
+    (void)token;
+    (void)flow;
 #else
     (void)token;
     (void)flow;
@@ -313,6 +269,10 @@ void Runtime::Tick(std::uint64_t now) {
     if (now - connTick_ >= 1000ull) {
         connTick_ = now;
         PollConnTable(&conns_);
+    }
+    if (now - paceTick_ >= 200ull) {
+        paceTick_ = now;
+        ApplyPacing(now);
     }
     if (emergencyUntil_ != 0 && now >= emergencyUntil_) {
         emergencyUntil_ = 0;
@@ -460,7 +420,7 @@ void Runtime::InjectDemo(std::uint64_t now) {
         FlowEvent ev;
         ev.path = kDemoApps[ai];
         ev.flow.pid = static_cast<std::uint32_t>(kDemoPidBase + ai);
-        ev.flow.raddr = kIps[ii];
+        ev.flow.raddr = IpAddr::FromV4(kIps[ii]);
         ev.flow.rport = 443;
         ev.flow.startTick = now;
         FlowVerdict v;
@@ -469,30 +429,112 @@ void Runtime::InjectDemo(std::uint64_t now) {
     }
 }
 
-void Runtime::LoadHistoryTotals() {
-    histApps_.clear();
-    histTargets_.clear();
-    if (!history_.Ready()) return;
-    history_.QueryAppTotals(512, &histApps_);
-    history_.QueryTargetTotals(512, &histTargets_);
-    SSN_LOGI("history totals loaded apps=%zu targets=%zu", histApps_.size(), histTargets_.size());
+std::uint32_t Runtime::AppLimitRxKBps(const std::string& path) const {
+    const std::string key = LowerKey(path);
+    for (const AppLimit& l : cfg_.limits)
+        if (LowerKey(l.path) == key) return l.rxKBps;
+    return 0;
 }
 
-const HistoryAppTotal* Runtime::FindHistApp(const std::string& ident) const {
-    const std::string key = LowerKey(ident);
-    if (key.empty()) return nullptr;
-    for (const HistoryAppTotal& h : histApps_) {
-        if (LowerKey(h.path) == key || LowerKey(h.name) == key) return &h;
-    }
-    return nullptr;
+std::uint32_t Runtime::AppLimitTxKBps(const std::string& path) const {
+    const std::string key = LowerKey(path);
+    for (const AppLimit& l : cfg_.limits)
+        if (LowerKey(l.path) == key) return l.txKBps;
+    return 0;
 }
 
-const HistoryTargetTotal* Runtime::FindHistTarget(const std::string& ip) const {
-    if (ip.empty()) return nullptr;
-    for (const HistoryTargetTotal& h : histTargets_) {
-        if (h.ip == ip) return &h;
+bool Runtime::SetAppLimit(const std::string& path, std::uint32_t rxKBps, std::uint32_t txKBps,
+                          std::string* msg) {
+    const std::string key = LowerKey(TrimPathText(path));
+    if (key.empty()) {
+        if (msg) *msg = "路径为空";
+        return false;
     }
-    return nullptr;
+    if (rxKBps > 1048576u) rxKBps = 1048576u;
+    if (txKBps > 1048576u) txKBps = 1048576u;
+    for (auto it = cfg_.limits.begin(); it != cfg_.limits.end(); ++it) {
+        if (LowerKey(it->path) != key) continue;
+        if (rxKBps == 0 && txKBps == 0) {
+            cfg_.limits.erase(it);
+            cfgDirty_ = true;
+            if (msg) *msg = "已取消限速";
+        } else {
+            it->rxKBps = rxKBps;
+            it->txKBps = txKBps;
+            cfgDirty_ = true;
+            if (msg) *msg = "限速已保存";
+        }
+        return true;
+    }
+    if (rxKBps == 0 && txKBps == 0) {
+        if (msg) *msg = "未设置限速";
+        return true;
+    }
+    if (cfg_.limits.size() >= 64) {
+        if (msg) *msg = "限速条目已满（最多 64 条）";
+        return false;
+    }
+    AppLimit l;
+    l.path = key;
+    l.rxKBps = rxKBps;
+    l.txKBps = txKBps;
+    cfg_.limits.push_back(l);
+    cfgDirty_ = true;
+    if (msg) *msg = "限速已保存";
+    SSN_LOGI("rate limit set path=%s rx=%uKB/s tx=%uKB/s", key.c_str(), rxKBps, txKBps);
+    return true;
+}
+
+// 限速节流：按 200ms 窗口检查各限速应用的实时速率，超限则临时挂 BLOCK filter
+// 约 180ms 后再放开（bang-bang 节流），把平均速率压到设定值附近。
+void Runtime::ApplyPacing(std::uint64_t now) {
+    if (!backend_) return;
+    if (cfg_.limits.empty()) {
+        if (!paceApplied_.empty()) {
+            paceApplied_.clear();
+            backend_->SyncPacing(std::vector<std::string>());
+        }
+        return;
+    }
+    std::vector<TrafficAppRow> apps;
+    traffic_.CollectApps(&apps);
+    std::unordered_map<std::string, std::uint64_t> next;
+    std::vector<std::string> paths;
+    for (const AppLimit& l : cfg_.limits) {
+        const std::string key = LowerKey(l.path);
+        const TrafficAppRow* hit = nullptr;
+        for (const TrafficAppRow& a : apps) {
+            if (LowerKey(a.path.empty() ? a.name : a.path) == key || LowerKey(a.name) == key) {
+                hit = &a;
+                break;
+            }
+        }
+        const auto prev = paceUntil_.find(key);
+        const bool wasPaced = prev != paceUntil_.end() && prev->second > now;
+        if (hit != nullptr) {
+            const bool overRx =
+                l.rxKBps != 0 && hit->rxRate > static_cast<std::uint64_t>(l.rxKBps) * 1024ull;
+            const bool overTx =
+                l.txKBps != 0 && hit->txRate > static_cast<std::uint64_t>(l.txKBps) * 1024ull;
+            if (overRx || overTx) {
+                next[key] = now + 180ull;
+            } else if (wasPaced) {
+                next[key] = prev->second;
+            }
+        }
+        if (next.count(key) != 0) paths.push_back(key);
+    }
+    paceUntil_ = next;
+    std::sort(paths.begin(), paths.end());
+    std::string joined;
+    for (const std::string& p : paths) {
+        joined += p;
+        joined += '\n';
+    }
+    if (joined != paceApplied_) {
+        paceApplied_ = joined;
+        backend_->SyncPacing(paths);
+    }
 }
 
 void Runtime::FillSnapshot(UiSnapshot* s, std::uint64_t now) {
@@ -559,41 +601,63 @@ void Runtime::FillSnapshot(UiSnapshot* s, std::uint64_t now) {
         if (c.pid != 0) ++live[c.pid];
     }
 
+    // 当前统计周期的应用 / 目标 / 端口：以历史库按周期聚合为主（含未落盘增量），
+    // 再用本次会话的实时字段（PID/速率/趋势/连接数）补齐；历史库不可用时退回会话数据。
+    s->period = static_cast<std::uint32_t>(period_);
+    std::unordered_map<std::string, const AppLimit*> limMap;
+    for (const AppLimit& l : cfg_.limits) limMap[LowerKey(l.path)] = &l;
+
+    std::vector<TrafficAppRow> sessApps;
+    traffic_.CollectApps(&sessApps);
+    std::vector<HistoryAppTotal> histApps;
+    const bool histAppsOk =
+        history_.Ready() && history_.QueryAppTotals(1024, period_, &histApps);
     std::vector<TrafficAppRow> apps;
-    traffic_.CollectApps(&apps);
-    if (!histApps_.empty()) {
-        // 合并跨重启的历史累计：本次会话出现过的应用在会话值上叠加历史值，
-        // 未出现的应用以历史值单独成行（速率/趋势为 0，仅展示累计流量）。
+    if (histAppsOk) {
+        apps.reserve(histApps.size() + 4);
+        for (const HistoryAppTotal& h : histApps) {
+            TrafficAppRow r;
+            r.name = h.name;
+            r.path = h.path;
+            r.rx = h.rx;
+            r.tx = h.tx;
+            r.denied = h.denied;
+            r.topPort = h.topPort;
+            apps.push_back(std::move(r));
+        }
         std::unordered_map<std::string, std::size_t> idx;
         idx.reserve(apps.size() * 2 + 8);
-        for (std::size_t i = 0; i < apps.size(); ++i) {
+        for (std::size_t i = 0; i < apps.size(); ++i)
             idx[LowerKey(apps[i].path.empty() ? apps[i].name : apps[i].path)] = i;
-        }
-        for (const HistoryAppTotal& h : histApps_) {
-            const std::string key = LowerKey(h.path.empty() ? h.name : h.path);
+        for (const TrafficAppRow& a : sessApps) {
+            const std::string key = LowerKey(a.path.empty() ? a.name : a.path);
             auto it = idx.find(key);
-            if (it != idx.end()) {
-                TrafficAppRow& r = apps[it->second];
-                r.rx += h.rx;
-                r.tx += h.tx;
-                r.denied += h.denied;
-                if (r.topPort == 0) r.topPort = h.topPort;
-                if (r.name.empty()) r.name = h.name;
-                if (r.path.empty()) r.path = h.path;
-            } else {
-                TrafficAppRow r;
-                r.name = h.name;
-                r.path = h.path;
-                r.rx = h.rx;
-                r.tx = h.tx;
-                r.denied = h.denied;
-                r.topPort = h.topPort;
-                apps.push_back(std::move(r));
+            if (it == idx.end()) {
+                idx[key] = apps.size();
+                apps.push_back(a);
+                continue;
+            }
+            TrafficAppRow& r = apps[it->second];
+            r.pid = a.pid;
+            r.ips = a.ips;
+            r.flows = a.flows;
+            r.txRate = a.txRate;
+            r.rxRate = a.rxRate;
+            r.lastTick = a.lastTick;
+            if (r.topPort == 0) r.topPort = a.topPort;
+            r.topPort2 = a.topPort2;
+            if (r.name.empty()) r.name = a.name;
+            if (r.path.empty()) r.path = a.path;
+            for (int k = 0; k < kAppSparkPoints; ++k) {
+                r.sparkRx[k] = a.sparkRx[k];
+                r.sparkTx[k] = a.sparkTx[k];
             }
         }
         std::sort(apps.begin(), apps.end(), [](const TrafficAppRow& a, const TrafficAppRow& b) {
             return (a.rx + a.tx) > (b.rx + b.tx);
         });
+    } else {
+        apps = sessApps;
     }
     const std::size_t na = apps.size() < SNAP_APPS ? apps.size() : SNAP_APPS;
     s->appCount = static_cast<std::uint32_t>(na);
@@ -610,6 +674,16 @@ void Runtime::FillSnapshot(UiSnapshot* s, std::uint64_t now) {
         o.flows = a.flows;
         o.topPort = a.topPort;
         o.topPort2 = a.topPort2;
+        const auto lm = limMap.find(LowerKey(a.path.empty() ? a.name : a.path));
+        if (lm != limMap.end()) {
+            o.limitRx = static_cast<std::uint16_t>(
+                lm->second->rxKBps > 65535u ? 65535u : lm->second->rxKBps);
+            o.limitTx = static_cast<std::uint16_t>(
+                lm->second->txKBps > 65535u ? 65535u : lm->second->txKBps);
+        } else {
+            o.limitRx = 0;
+            o.limitTx = 0;
+        }
         o.tx = a.tx;
         o.rx = a.rx;
         o.txRate = a.txRate;
@@ -622,35 +696,48 @@ void Runtime::FillSnapshot(UiSnapshot* s, std::uint64_t now) {
         }
     }
 
+    std::vector<TrafficIpRow> sessIps;
+    traffic_.CollectIps(&sessIps);
+    std::vector<HistoryTargetTotal> histTargets;
+    const bool histIpsOk =
+        history_.Ready() && history_.QueryTargetTotals(1024, period_, &histTargets);
     std::vector<TrafficIpRow> ips;
-    traffic_.CollectIps(&ips);
-    if (!histTargets_.empty()) {
+    if (histIpsOk) {
+        ips.reserve(histTargets.size() + 4);
+        for (const HistoryTargetTotal& h : histTargets) {
+            TrafficIpRow r;
+            r.ip = h.ip;
+            r.host = h.host;
+            r.rx = h.rx;
+            r.tx = h.tx;
+            r.denied = h.denied;
+            r.topPort = h.topPort;
+            ips.push_back(std::move(r));
+        }
         std::unordered_map<std::string, std::size_t> idx;
         idx.reserve(ips.size() * 2 + 8);
         for (std::size_t i = 0; i < ips.size(); ++i) idx[ips[i].ip] = i;
-        for (const HistoryTargetTotal& h : histTargets_) {
-            auto it = idx.find(h.ip);
-            if (it != idx.end()) {
-                TrafficIpRow& r = ips[it->second];
-                r.rx += h.rx;
-                r.tx += h.tx;
-                r.denied += h.denied;
-                if (r.topPort == 0) r.topPort = h.topPort;
-                if (r.host.empty()) r.host = h.host;
-            } else {
-                TrafficIpRow r;
-                r.ip = h.ip;
-                r.host = h.host;
-                r.rx = h.rx;
-                r.tx = h.tx;
-                r.denied = h.denied;
-                r.topPort = h.topPort;
-                ips.push_back(std::move(r));
+        for (const TrafficIpRow& a : sessIps) {
+            auto it = idx.find(a.ip);
+            if (it == idx.end()) {
+                idx[a.ip] = ips.size();
+                ips.push_back(a);
+                continue;
             }
+            TrafficIpRow& r = ips[it->second];
+            r.apps = a.apps;
+            r.topPort2 = a.topPort2;
+            r.txRate = a.txRate;
+            r.rxRate = a.rxRate;
+            r.lastTick = a.lastTick;
+            if (r.topPort == 0) r.topPort = a.topPort;
+            if (r.host.empty()) r.host = a.host;
         }
         std::sort(ips.begin(), ips.end(), [](const TrafficIpRow& a, const TrafficIpRow& b) {
             return (a.rx + a.tx) > (b.rx + b.tx);
         });
+    } else {
+        ips = sessIps;
     }
     const std::size_t ni = ips.size() < SNAP_IPS ? ips.size() : SNAP_IPS;
     s->ipCount = static_cast<std::uint32_t>(ni);
@@ -670,8 +757,46 @@ void Runtime::FillSnapshot(UiSnapshot* s, std::uint64_t now) {
         o.lastTick = r.lastTick;
     }
 
+    std::vector<TrafficPortRow> sessPorts;
+    traffic_.CollectPorts(&sessPorts);
+    std::vector<HistoryPortTotal> histPorts;
+    const bool histPortsOk =
+        history_.Ready() && history_.QueryPortTotals(256, period_, &histPorts);
     std::vector<TrafficPortRow> ports;
-    traffic_.CollectPorts(&ports);
+    if (histPortsOk) {
+        ports.reserve(histPorts.size() + 4);
+        for (const HistoryPortTotal& h : histPorts) {
+            TrafficPortRow r;
+            r.port = h.port;
+            r.apps = h.apps;
+            r.rx = h.rx;
+            r.tx = h.tx;
+            r.denied = h.denied;
+            r.lastTick = h.lastDay;
+            ports.push_back(r);
+        }
+        std::unordered_map<std::uint16_t, std::size_t> idx;
+        idx.reserve(ports.size() * 2 + 8);
+        for (std::size_t i = 0; i < ports.size(); ++i) idx[ports[i].port] = i;
+        for (const TrafficPortRow& a : sessPorts) {
+            auto it = idx.find(a.port);
+            if (it == idx.end()) {
+                idx[a.port] = ports.size();
+                ports.push_back(a);
+                continue;
+            }
+            TrafficPortRow& r = ports[it->second];
+            if (r.apps == 0) r.apps = a.apps;
+            r.tcpBytes = a.tcpBytes;
+            r.udpBytes = a.udpBytes;
+            r.lastTick = a.lastTick;
+        }
+        std::sort(ports.begin(), ports.end(), [](const TrafficPortRow& a, const TrafficPortRow& b) {
+            return (a.rx + a.tx) > (b.rx + b.tx);
+        });
+    } else {
+        ports = sessPorts;
+    }
     const std::size_t npt = ports.size() < SNAP_PORTS ? ports.size() : SNAP_PORTS;
     s->portCount = static_cast<std::uint32_t>(npt);
     for (std::size_t i = 0; i < npt; ++i) {
@@ -696,8 +821,8 @@ void Runtime::FillSnapshot(UiSnapshot* s, std::uint64_t now) {
         o.pid = c.pid;
         o.rport = c.rport;
         o.lport = c.lport;
-        CopyStr(o.raddr, sizeof(o.raddr), FmtIp(c.raddr));
-        CopyStr(o.laddr, sizeof(o.laddr), FmtIp(c.laddr));
+        CopyStr(o.raddr, sizeof(o.raddr), FormatIp(c.raddr));
+        CopyStr(o.laddr, sizeof(o.laddr), FormatIp(c.laddr));
         o.state = c.state;
         o.proto = static_cast<std::uint8_t>(c.proto);
     }
@@ -741,7 +866,7 @@ void Runtime::FillSnapshot(UiSnapshot* s, std::uint64_t now) {
         CopyStr(o.app, sizeof(o.app), req.path.empty() ? ("pid " + std::to_string(req.flow.pid)) : BaseName(req.path));
         CopyStr(o.path, sizeof(o.path), req.path);
         CopyStr(o.host, sizeof(o.host), req.host);
-        CopyStr(o.ip, sizeof(o.ip), FmtIp(req.flow.raddr));
+        CopyStr(o.ip, sizeof(o.ip), FormatIp(req.flow.raddr));
         o.pid = req.flow.pid;
         o.rport = req.flow.rport;
         o.proto = static_cast<std::uint16_t>(req.flow.proto);
@@ -752,11 +877,6 @@ void Runtime::FillSnapshot(UiSnapshot* s, std::uint64_t now) {
 void Runtime::Shutdown() {
     if (!inited_) return;
     inited_ = false;
-    if (dns_) {
-        dns_->Stop();
-        delete dns_;
-        dns_ = nullptr;
-    }
     if (trafficSrc_) {
         trafficSrc_->Stop();
         trafficSrc_.reset();
@@ -830,7 +950,6 @@ bool Runtime::RestoreFrom(const std::string& file, std::string* msg) {
     dnsTick_ = 0;
     std::string herr;
     history_.Open(dbFile, &herr);
-    LoadHistoryTotals();
     ResetStats();  // 历史累计已包含本次已落盘数据，清空会话避免重复计数
     if (msg) *msg = "已从备份恢复";
     SSN_LOGI("restore ok file=%s history=%d", file.c_str(), history_.Ready() ? 1 : 0);
@@ -876,38 +995,53 @@ bool Runtime::ChangeDataDir(const std::string& newRoot, std::string* msg) {
         return false;
     }
     lastDnsCount_ = static_cast<std::size_t>(-1);
-    LoadHistoryTotals();
     ResetStats();  // 历史累计已包含本次已落盘数据，清空会话避免重复计数
     if (msg) *msg = "数据目录已更改为 " + newPath.string();
     SSN_LOGI("data dir changed %s -> %s", oldRootStr.c_str(), newPath.string().c_str());
     return true;
 }
 
-std::string Runtime::AppDetailJson(const std::string& ident) {
+std::string Runtime::AppDetailJson(const std::string& ident, Period period) {
     nlohmann::json j;
     TrafficAppDetail d;
     const bool inSession = traffic_.AppDetail(ident, &d) && d.found;
-    const HistoryAppTotal* h = FindHistApp(ident);
-    if (!inSession && h == nullptr) {
+    HistoryAppTotal h;
+    const bool inHist = history_.Ready() && history_.QueryAppTotal(ident, period, &h);
+    if (!inSession && !inHist) {
         j["ok"] = false;
         j["kind"] = "app_detail";
         return j.dump();
     }
-    if (!inSession) {
-        // 本次会话未出现、仅存在于历史库的应用。
+    if (inHist) {
+        // 周期总量以历史库为准（含未落盘增量）；会话数据只补实时字段。
         d.found = true;
-        d.name = h->name.empty() ? BaseName(h->path) : h->name;
-        d.path = h->path;
-        d.rx = h->rx;
-        d.tx = h->tx;
-        d.denied = h->denied;
-    } else if (h != nullptr) {
-        d.rx += h->rx;
-        d.tx += h->tx;
-        d.denied += h->denied;
-        if (d.name.empty()) d.name = h->name;
-        if (d.path.empty()) d.path = h->path;
+        if (d.name.empty()) d.name = h.name.empty() ? BaseName(h.path) : h.name;
+        if (d.path.empty()) d.path = h.path;
+        d.rx = h.rx;
+        d.tx = h.tx;
+        d.denied = h.denied;
     }
+    const std::uint64_t now = NowMs();
+    std::uint32_t live = 0;
+    std::vector<std::string> liveIps;
+    std::vector<std::uint16_t> livePorts;
+    nlohmann::json conns = nlohmann::json::array();
+    for (const ConnRow& c : conns_) {
+        const bool match = (!d.name.empty() && c.name == d.name) || (d.pid != 0 && c.pid == d.pid);
+        if (!match) continue;
+        ++live;
+        liveIps.push_back(FormatIp(c.raddr));
+        livePorts.push_back(c.rport);
+        nlohmann::json cj;
+        cj["raddr"] = FormatIp(c.raddr);
+        cj["rport"] = c.rport;
+        cj["lport"] = c.lport;
+        cj["proto"] = c.proto;
+        cj["state"] = c.state;
+        conns.push_back(cj);
+    }
+    const bool recent = inSession && d.lastTick != 0 && now - d.lastTick < 180000ull;
+    const bool appActive = recent || live != 0;
     j["ok"] = true;
     j["kind"] = "app_detail";
     j["name"] = d.name;
@@ -919,38 +1053,117 @@ std::string Runtime::AppDetailJson(const std::string& ident) {
     j["rxRate"] = d.rxRate;
     j["denied"] = d.denied;
     j["flows"] = d.flows;
-    std::uint32_t live = 0;
-    nlohmann::json conns = nlohmann::json::array();
-    for (const ConnRow& c : conns_) {
-        if (c.name != d.name && c.pid != d.pid) continue;
-        if (c.name == d.name) ++live;
-        nlohmann::json cj;
-        cj["raddr"] = FormatIp(IpAddr::FromV4(c.raddr));
-        cj["rport"] = c.rport;
-        cj["lport"] = c.lport;
-        cj["proto"] = c.proto;
-        cj["state"] = c.state;
-        conns.push_back(cj);
-    }
     j["live"] = live;
+    j["active"] = appActive;
+    j["period"] = PeriodName(period);
+    const std::string limKey = d.path.empty() ? d.name : d.path;
+    j["limitRx"] = AppLimitRxKBps(limKey);
+    j["limitTx"] = AppLimitTxKBps(limKey);
     j["conns"] = conns;
-    nlohmann::json ips = nlohmann::json::array();
+
+    // 目标 IP：历史（周期）为主 + 会话标记活动状态。
+    struct IpOut {
+        std::string ip, host;
+        std::uint64_t rx = 0, tx = 0, denied = 0;
+        std::uint16_t rport = 0;
+        bool active = false;
+    };
+    std::vector<HistoryPairTotal> hp;
+    if (history_.Ready()) history_.QueryAppTargets(ident, 256, period, &hp);
+    std::vector<IpOut> ipRows;
+    std::unordered_map<std::string, std::size_t> ipIdx;
+    ipRows.reserve(hp.size() + d.ips.size());
+    for (const HistoryPairTotal& p : hp) {
+        ipIdx[p.ip] = ipRows.size();
+        IpOut o;
+        o.ip = p.ip;
+        o.host = p.host;
+        o.rx = p.rx;
+        o.tx = p.tx;
+        o.denied = p.denied;
+        o.rport = p.topPort;
+        ipRows.push_back(std::move(o));
+    }
     for (const TrafficPairRow& p : d.ips) {
+        const bool active = (p.lastTick != 0 && now - p.lastTick < 180000ull) ||
+                            std::find(liveIps.begin(), liveIps.end(), p.ipStr) != liveIps.end();
+        auto it = ipIdx.find(p.ipStr);
+        if (it != ipIdx.end()) {
+            IpOut& o = ipRows[it->second];
+            if (o.host.empty()) o.host = p.host;
+            if (o.rport == 0) o.rport = p.rport;
+            o.active = o.active || active;
+        } else {
+            ipIdx[p.ipStr] = ipRows.size();
+            IpOut o;
+            o.ip = p.ipStr;
+            o.host = p.host;
+            o.rx = p.rx;
+            o.tx = p.tx;
+            o.denied = p.denied;
+            o.rport = p.rport;
+            o.active = active;
+            ipRows.push_back(std::move(o));
+        }
+    }
+    std::sort(ipRows.begin(), ipRows.end(), [](const IpOut& a, const IpOut& b) {
+        return (a.rx + a.tx) > (b.rx + b.tx);
+    });
+    nlohmann::json ips = nlohmann::json::array();
+    for (const IpOut& p : ipRows) {
         nlohmann::json pj;
-        pj["ip"] = p.ipStr;
+        pj["ip"] = p.ip;
         pj["host"] = p.host;
         pj["rx"] = p.rx;
         pj["tx"] = p.tx;
         pj["denied"] = p.denied;
         pj["rport"] = p.rport;
+        pj["active"] = p.active;
         ips.push_back(pj);
     }
     j["ips"] = ips;
-    nlohmann::json ports = nlohmann::json::array();
+
+    // 远端端口：历史 + 会话合并。
+    struct PortOut {
+        std::uint16_t port = 0;
+        std::uint64_t bytes = 0;
+        bool active = false;
+    };
+    std::vector<HistoryPortBytes> hpo;
+    if (history_.Ready()) history_.QueryAppPorts(ident, 64, period, &hpo);
+    std::vector<PortOut> portRows;
+    std::unordered_map<std::uint16_t, std::size_t> portIdx;
+    for (const HistoryPortBytes& p : hpo) {
+        portIdx[p.port] = portRows.size();
+        PortOut o;
+        o.port = p.port;
+        o.bytes = p.rx + p.tx;
+        portRows.push_back(o);
+    }
     for (const TrafficAppPortRow& p : d.ports) {
+        const bool active = recent || std::find(livePorts.begin(), livePorts.end(), p.port) != livePorts.end();
+        auto it = portIdx.find(p.port);
+        if (it != portIdx.end()) {
+            portRows[it->second].active = portRows[it->second].active || active;
+            if (portRows[it->second].bytes == 0) portRows[it->second].bytes = p.bytes;
+        } else {
+            portIdx[p.port] = portRows.size();
+            PortOut o;
+            o.port = p.port;
+            o.bytes = p.bytes;
+            o.active = active;
+            portRows.push_back(o);
+        }
+    }
+    std::sort(portRows.begin(), portRows.end(), [](const PortOut& a, const PortOut& b) {
+        return a.bytes > b.bytes;
+    });
+    nlohmann::json ports = nlohmann::json::array();
+    for (const PortOut& p : portRows) {
         nlohmann::json pj;
         pj["port"] = p.port;
         pj["bytes"] = p.bytes;
+        pj["active"] = p.active;
         ports.push_back(pj);
     }
     j["ports"] = ports;
@@ -970,29 +1183,41 @@ std::string Runtime::AppDetailJson(const std::string& ident) {
     return j.dump();
 }
 
-std::string Runtime::IpDetailJson(const std::string& ip) {
+std::string Runtime::IpDetailJson(const std::string& ip, Period period) {
     nlohmann::json j;
     TrafficIpDetail d;
     const bool inSession = traffic_.IpDetail(ip, &d) && d.found;
-    const HistoryTargetTotal* h = FindHistTarget(ip);
-    if (!inSession && h == nullptr) {
+    HistoryTargetTotal h;
+    const bool inHist = history_.Ready() && history_.QueryTargetTotal(ip, period, &h);
+    if (!inSession && !inHist) {
         j["ok"] = false;
         j["kind"] = "ip_detail";
         return j.dump();
     }
-    if (!inSession) {
-        // 本次会话未出现、仅存在于历史库的目标 IP。
+    if (inHist) {
         d.found = true;
-        d.ip = ip;
-        d.host = h->host;
-        d.rx = h->rx;
-        d.tx = h->tx;
-        d.denied = h->denied;
-    } else if (h != nullptr) {
-        d.rx += h->rx;
-        d.tx += h->tx;
-        d.denied += h->denied;
-        if (d.host.empty()) d.host = h->host;
+        if (d.ip.empty()) d.ip = h.ip;
+        if (d.host.empty()) d.host = h.host;
+        d.rx = h.rx;
+        d.tx = h.tx;
+        d.denied = h.denied;
+    }
+    const std::uint64_t now = NowMs();
+    std::vector<std::string> liveApps;  // 连向该 IP 的进程名
+    bool hasConn = false;
+    nlohmann::json conns = nlohmann::json::array();
+    for (const ConnRow& c : conns_) {
+        if (FormatIp(c.raddr) != d.ip) continue;
+        hasConn = true;
+        if (!c.name.empty()) liveApps.push_back(c.name);
+        nlohmann::json cj;
+        cj["name"] = c.name;
+        cj["pid"] = c.pid;
+        cj["rport"] = c.rport;
+        cj["lport"] = c.lport;
+        cj["proto"] = c.proto;
+        cj["state"] = c.state;
+        conns.push_back(cj);
     }
     j["ok"] = true;
     j["kind"] = "ip_detail";
@@ -1003,37 +1228,122 @@ std::string Runtime::IpDetailJson(const std::string& ip) {
     j["txRate"] = d.txRate;
     j["rxRate"] = d.rxRate;
     j["denied"] = d.denied;
-    nlohmann::json apps = nlohmann::json::array();
+    j["period"] = PeriodName(period);
+    const bool recent = inSession && d.lastTick != 0 && now - d.lastTick < 180000ull;
+    j["active"] = recent || hasConn;
+
+    // 会话中最近活跃的应用名集合，用于判断历史应用是否"正在活动"。
+    std::vector<TrafficAppRow> sessApps;
+    traffic_.CollectApps(&sessApps);
+    auto appActive = [&](const std::string& name, const std::string& path) -> bool {
+        if (std::find(liveApps.begin(), liveApps.end(), name) != liveApps.end()) return true;
+        const std::string lp = LowerKey(path.empty() ? name : path);
+        for (const TrafficAppRow& a : sessApps) {
+            if (LowerKey(a.path.empty() ? a.name : a.path) != lp && LowerKey(a.name) != LowerKey(name))
+                continue;
+            if (a.lastTick != 0 && now - a.lastTick < 180000ull) return true;
+        }
+        return false;
+    };
+
+    struct AppOut {
+        std::string name, path;
+        std::uint64_t rx = 0, tx = 0, denied = 0;
+        bool active = false;
+    };
+    std::vector<HistoryAppRefTotal> ha;
+    if (history_.Ready()) history_.QueryTargetApps(d.ip, 256, period, &ha);
+    std::vector<AppOut> appRows;
+    std::unordered_map<std::string, std::size_t> appIdx;
+    appRows.reserve(ha.size() + d.apps.size());
+    for (const HistoryAppRefTotal& a : ha) {
+        const std::string key = LowerKey(a.path.empty() ? a.name : a.path);
+        appIdx[key] = appRows.size();
+        AppOut o;
+        o.name = a.name;
+        o.path = a.path;
+        o.rx = a.rx;
+        o.tx = a.tx;
+        o.denied = a.denied;
+        o.active = appActive(a.name, a.path);
+        appRows.push_back(std::move(o));
+    }
     for (const TrafficIpAppRow& a : d.apps) {
+        const std::string key = LowerKey(a.path.empty() ? a.name : a.path);
+        const bool active = appActive(a.name, a.path);
+        auto it = appIdx.find(key);
+        if (it != appIdx.end()) {
+            appRows[it->second].active = appRows[it->second].active || active;
+        } else {
+            appIdx[key] = appRows.size();
+            AppOut o;
+            o.name = a.name;
+            o.path = a.path;
+            o.rx = a.rx;
+            o.tx = a.tx;
+            o.denied = a.denied;
+            o.active = active;
+            appRows.push_back(std::move(o));
+        }
+    }
+    std::sort(appRows.begin(), appRows.end(), [](const AppOut& a, const AppOut& b) {
+        return (a.rx + a.tx) > (b.rx + b.tx);
+    });
+    nlohmann::json apps = nlohmann::json::array();
+    for (const AppOut& a : appRows) {
         nlohmann::json aj;
         aj["name"] = a.name;
         aj["path"] = a.path;
         aj["rx"] = a.rx;
         aj["tx"] = a.tx;
         aj["denied"] = a.denied;
+        aj["active"] = a.active;
         apps.push_back(aj);
     }
     j["apps"] = apps;
-    nlohmann::json ports = nlohmann::json::array();
+
+    struct PortOut {
+        std::uint16_t port = 0;
+        std::uint64_t bytes = 0;
+        bool active = false;
+    };
+    std::vector<HistoryPortBytes> hpo;
+    if (history_.Ready()) history_.QueryTargetPorts(d.ip, 64, period, &hpo);
+    std::vector<PortOut> portRows;
+    std::unordered_map<std::uint16_t, std::size_t> portIdx;
+    for (const HistoryPortBytes& p : hpo) {
+        portIdx[p.port] = portRows.size();
+        PortOut o;
+        o.port = p.port;
+        o.bytes = p.rx + p.tx;
+        portRows.push_back(o);
+    }
     for (const TrafficAppPortRow& p : d.ports) {
+        auto it = portIdx.find(p.port);
+        if (it != portIdx.end()) {
+            portRows[it->second].active = recent || hasConn;
+            if (portRows[it->second].bytes == 0) portRows[it->second].bytes = p.bytes;
+        } else {
+            portIdx[p.port] = portRows.size();
+            PortOut o;
+            o.port = p.port;
+            o.bytes = p.bytes;
+            o.active = recent || hasConn;
+            portRows.push_back(o);
+        }
+    }
+    std::sort(portRows.begin(), portRows.end(), [](const PortOut& a, const PortOut& b) {
+        return a.bytes > b.bytes;
+    });
+    nlohmann::json ports = nlohmann::json::array();
+    for (const PortOut& p : portRows) {
         nlohmann::json pj;
         pj["port"] = p.port;
         pj["bytes"] = p.bytes;
+        pj["active"] = p.active;
         ports.push_back(pj);
     }
     j["ports"] = ports;
-    nlohmann::json conns = nlohmann::json::array();
-    for (const ConnRow& c : conns_) {
-        if (FormatIp(IpAddr::FromV4(c.raddr)) != d.ip) continue;
-        nlohmann::json cj;
-        cj["name"] = c.name;
-        cj["pid"] = c.pid;
-        cj["rport"] = c.rport;
-        cj["lport"] = c.lport;
-        cj["proto"] = c.proto;
-        cj["state"] = c.state;
-        conns.push_back(cj);
-    }
     j["conns"] = conns;
     return j.dump();
 }

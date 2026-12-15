@@ -17,19 +17,8 @@ find_package(SDL3_ttf CONFIG REQUIRED)
 find_package(nlohmann_json CONFIG REQUIRED)
 find_package(SQLite3 REQUIRED)
 
-set(WD_DIR "${CMAKE_CURRENT_SOURCE_DIR}/third_party/windivert")
-
-# 拦截后端：wfp（默认，系统自带，免驱动） | windivert（需要内核驱动，火绒会拦）
-set(SS_BACKEND "wfp" CACHE STRING "防火墙后端: wfp | windivert")
-set_property(CACHE SS_BACKEND PROPERTY STRINGS wfp windivert)
-
+# 拦截后端固定为系统自带 WFP（fwpuclnt.dll 动态加载，免第三方驱动）。
 file(GLOB_RECURSE SNITCH_SRC CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/src/*.cpp")
-
-if(SS_BACKEND STREQUAL "windivert")
-  list(FILTER SNITCH_SRC EXCLUDE REGEX "/src/platform/win_wfp(_filter|_event)?\\.cpp$")
-else()
-  list(FILTER SNITCH_SRC EXCLUDE REGEX "/src/platform/win_backend(_recv)?\\.cpp$")
-endif()
 
 add_executable(SimpleSnitch WIN32 ${SNITCH_SRC})
 
@@ -40,14 +29,12 @@ target_include_directories(SimpleSnitch PRIVATE
   src/ui
   src/net
   src/service
-  "${WD_DIR}/include"
 )
 target_link_libraries(SimpleSnitch PRIVATE
   SDL3::SDL3
   SDL3_ttf::SDL3_ttf
   nlohmann_json::nlohmann_json
   SQLite::SQLite3
-  "${WD_DIR}/lib/WinDivert.lib"
   opengl32
   ws2_32
   iphlpapi
@@ -62,11 +49,6 @@ target_compile_options(SimpleSnitch PRIVATE /utf-8 /W4 /permissive- /wd4244 /wd4
   "/FI${CMAKE_CURRENT_SOURCE_DIR}/src/platform/win_prelude.h")
 
 target_link_options(SimpleSnitch PRIVATE /DEBUG)
-
-add_custom_command(TARGET SimpleSnitch POST_BUILD
-  COMMAND ${CMAKE_COMMAND} -E copy_if_different "${WD_DIR}/lib/WinDivert.dll" "$<TARGET_FILE_DIR:SimpleSnitch>"
-  COMMAND ${CMAKE_COMMAND} -E copy_if_different "${WD_DIR}/lib/WinDivert64.sys" "$<TARGET_FILE_DIR:SimpleSnitch>"
-)
 
 # SDL3_ttf 运行期依赖（freetype / libpng / brotli / bzip2 / zlib），从 vcpkg 安装目录复制到 exe 旁。
 set(SS_VCPKG_BIN "${VCPKG_INSTALLED_DIR}/${VCPKG_TARGET_TRIPLET}/bin")

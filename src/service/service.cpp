@@ -209,6 +209,14 @@ private:
                 rt->ResetStats();
             } else if (cmd == "set_resolve") {
                 rt->SetResolveHostnames(j.value("on", 1) != 0);
+            } else if (cmd == "period") {
+                const int pv = j.value("period", 4);
+                rt->SetPeriod(static_cast<Period>(pv >= 0 && pv < kPeriodCount ? pv : 4));
+            } else if (cmd == "set_limit") {
+                std::string msg;
+                const bool ok = rt->SetAppLimit(j.value("path", std::string()),
+                                                j.value("rx", 0u), j.value("tx", 0u), &msg);
+                reply("limit", ok, msg);
             } else if (cmd == "set_rules") {
                 std::string err;
                 if (!rt->ReplaceRulesJson(j.value("json", std::string()), &err))
@@ -225,9 +233,13 @@ private:
                 reply("restore", ok, msg);
                 if (ok) pendingRules_ = rt->RulesJson();
             } else if (cmd == "app_detail") {
-                replyJson(rt->AppDetailJson(j.value("ident", std::string())));
+                const int pv = j.value("period", static_cast<int>(rt->GetPeriod()));
+                const Period p = (pv >= 0 && pv < kPeriodCount) ? static_cast<Period>(pv) : Period::All;
+                replyJson(rt->AppDetailJson(j.value("ident", std::string()), p));
             } else if (cmd == "ip_detail") {
-                replyJson(rt->IpDetailJson(j.value("ip", std::string())));
+                const int pv = j.value("period", static_cast<int>(rt->GetPeriod()));
+                const Period p = (pv >= 0 && pv < kPeriodCount) ? static_cast<Period>(pv) : Period::All;
+                replyJson(rt->IpDetailJson(j.value("ip", std::string()), p));
             } else if (cmd == "history") {
                 replyJson(rt->HistorySummaryJson());
             } else if (cmd == "set_data_dir") {

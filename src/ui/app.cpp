@@ -199,13 +199,15 @@ void App::Tick() {
                 j["cmd"] = detailKind_ == 1 ? "app_detail" : "ip_detail";
                 if (detailKind_ == 1) j["ident"] = detailKey_;
                 else j["ip"] = detailKey_;
+                j["period"] = period_;
                 j["req"] = ++reqSeq_;
                 detailReq_ = reqSeq_;
                 SendCmd(j.dump());
             }
         } else if (runtime_) {
-            ApplyDetailReply(detailKind_ == 1 ? runtime_->AppDetailJson(detailKey_)
-                                              : runtime_->IpDetailJson(detailKey_));
+            ApplyDetailReply(detailKind_ == 1
+                                 ? runtime_->AppDetailJson(detailKey_, static_cast<Period>(period_))
+                                 : runtime_->IpDetailJson(detailKey_, static_cast<Period>(period_)));
         }
     }
     // 规则页停留时定期同步命中计数。
@@ -298,6 +300,8 @@ void App::FromSnapshot(const UiSnapshot& s) {
         r.rxRate = a.rxRate;
         r.denied = a.denied;
         r.lastTick = a.lastTick;
+        r.limitRx = a.limitRx;
+        r.limitTx = a.limitTx;
         for (int k = 0; k < SNAP_SPARK; ++k) {
             r.sparkRx[k] = a.sparkRx[k];
             r.sparkTx[k] = a.sparkTx[k];
@@ -641,6 +645,71 @@ void App::OnDataDirChanged(const std::string& newRoot, bool ok, const std::strin
     model_.dataDir = newRoot;
 }
 
+void App::DoSetPeriod(int p) {
+    if (p < 0) p = 0;
+    if (p > 4) p = 4;
+    if (p == period_) return;
+    period_ = p;
+    appsScroll_ = ipsScroll_ = statsScroll_ = 0.0f;
+    if (remote_) {
+        nlohmann::json j;
+        j["cmd"] = "period";
+        j["period"] = p;
+        SendCmd(j.dump());
+    } else if (runtime_) {
+        runtime_->SetPeriod(static_cast<Period>(p));
+    }
+    if (detailKind_ != 0) {
+        detailReq_ = 0;
+        detailTick_ = 0;
+        RequestDetail(true);
+    }
+    lastModelTick_ = 0;
+}
+
+void App::SwitchPage(int p) {
+    if (p < 0) p = 0;
+    if (p > 6) p = 6;
+    if (p == page_ && detailKind_ == 0) return;
+    page_ = p;
+    detailKind_ = 0;
+    detailBackKind_ = 0;
+    focusId_ = 0;
+    modeOpen_ = false;
+    limitOpen_ = false;
+    pageEnterTick_ = now_;
+}
+
+void App::OpenLimitDialog(const std::string& key, const std::string& name, std::uint32_t rxKBps,
+                          std::uint32_t txKBps) {
+    if (key.empty()) return;
+    limitOpen_ = true;
+    limitKey_ = key;
+    limitName_ = name.empty() ? key : name;
+    limitRxBuf_ = rxKBps > 0 ? std::to_string(rxKBps) : std::string();
+    limitTxBuf_ = txKBps > 0 ? std::to_string(txKBps) : std::string();
+    focusId_ = ui::kIdLimitRx;
+}
+
+void App::DoSetLimit(const std::string& key, std::uint32_t rxKBps, std::uint32_t txKBps) {
+    if (key.empty()) return;
+    if (remote_) {
+        nlohmann::json j;
+        j["cmd"] = "set_limit";
+        j["path"] = key;
+        j["rx"] = rxKBps;
+        j["tx"] = txKBps;
+        SendCmd(j.dump());
+        Toast(TR("限速已保存"));
+    } else if (runtime_) {
+        std::string msg;
+        const bool ok = runtime_->SetAppLimit(key, rxKBps, txKBps, &msg);
+        Toast(ok ? TR("限速已保存") : std::string(TR("限速设置失败：")) + msg);
+    }
+    lastModelTick_ = 0;
+    detailTick_ = 0;
+}
+
 void App::DoSetTheme(int theme) {
     theme_ = (theme == 1) ? 1 : 0;
     ui::SetTheme(theme_);
@@ -966,13 +1035,15 @@ void App::RequestDetail(bool force) {
             j["cmd"] = detailKind_ == 1 ? "app_detail" : "ip_detail";
             if (detailKind_ == 1) j["ident"] = detailKey_;
             else j["ip"] = detailKey_;
+            j["period"] = period_;
             j["req"] = ++reqSeq_;
             detailReq_ = reqSeq_;
             SendCmd(j.dump());
         }
     } else if (runtime_) {
-        ApplyDetailReply(detailKind_ == 1 ? runtime_->AppDetailJson(detailKey_)
-                                          : runtime_->IpDetailJson(detailKey_));
+        ApplyDetailReply(detailKind_ == 1
+                             ? runtime_->AppDetailJson(detailKey_, static_cast<Period>(period_))
+                             : runtime_->IpDetailJson(detailKey_, static_cast<Period>(period_)));
     }
 }
 
@@ -993,6 +1064,9 @@ void App::ApplyDetailReply(const std::string& json) {
             d.rxRate = j.value("rxRate", 0ull);
             d.denied = j.value("denied", 0ull);
             d.flows = j.value("flows", 0ull);
+            d.active = j.value("active", false);
+            d.limitRx = j.value("limitRx", 0u);
+            d.limitTx = j.value("limitTx", 0u);
             if (j.contains("ips") && j.at("ips").is_array()) {
                 for (const auto& x : j.at("ips")) {
                     DetailPair p;
@@ -1002,6 +1076,7 @@ void App::ApplyDetailReply(const std::string& json) {
                     p.tx = x.value("tx", 0ull);
                     p.denied = x.value("denied", 0ull);
                     p.rport = static_cast<std::uint16_t>(x.value("rport", 0));
+                    p.active = x.value("active", false);
                     d.ips.push_back(std::move(p));
                 }
             }
@@ -1010,6 +1085,7 @@ void App::ApplyDetailReply(const std::string& json) {
                     DetailPort p;
                     p.port = static_cast<std::uint16_t>(x.value("port", 0));
                     p.bytes = x.value("bytes", 0ull);
+                    p.active = x.value("active", false);
                     d.ports.push_back(p);
                 }
             }
@@ -1040,6 +1116,7 @@ void App::ApplyDetailReply(const std::string& json) {
             d.txRate = j.value("txRate", 0ull);
             d.rxRate = j.value("rxRate", 0ull);
             d.denied = j.value("denied", 0ull);
+            d.active = j.value("active", false);
             if (j.contains("apps") && j.at("apps").is_array()) {
                 for (const auto& x : j.at("apps")) {
                     DetailAppRef a;
@@ -1048,6 +1125,7 @@ void App::ApplyDetailReply(const std::string& json) {
                     a.rx = x.value("rx", 0ull);
                     a.tx = x.value("tx", 0ull);
                     a.denied = x.value("denied", 0ull);
+                    a.active = x.value("active", false);
                     d.apps.push_back(std::move(a));
                 }
             }
@@ -1056,6 +1134,7 @@ void App::ApplyDetailReply(const std::string& json) {
                     DetailPort p;
                     p.port = static_cast<std::uint16_t>(x.value("port", 0));
                     p.bytes = x.value("bytes", 0ull);
+                    p.active = x.value("active", false);
                     d.ports.push_back(p);
                 }
             }
@@ -1149,6 +1228,8 @@ std::string* App::FocusedText() {
     case ui::kIdBackupPath: return &backupPath_;
     case ui::kIdExportPath: return &exportPath_;
     case ui::kIdDataDir: return &dataDirInput_;
+    case ui::kIdLimitRx: return &limitRxBuf_;
+    case ui::kIdLimitTx: return &limitTxBuf_;
     default: return nullptr;
     }
 }
@@ -1178,18 +1259,72 @@ void App::OnText(const char* utf8) {
     if (!utf8) return;
     std::string* s = FocusedText();
     if (!s) return;
+    if (focusId_ == ui::kIdLimitRx || focusId_ == ui::kIdLimitTx) {
+        // 限速输入框只接受数字，最多 7 位。
+        for (const char* c = utf8; *c; ++c) {
+            if (*c >= '0' && *c <= '9' && s->size() < 7) s->push_back(*c);
+        }
+        return;
+    }
     s->append(utf8);
     if (s->size() > 240) s->resize(240);
 }
 
 void App::OnKey(int sdlKey, bool ctrl, bool shift) {
     (void)ctrl;
-    (void)shift;
-    if (sdlKey == SDLK_ESCAPE && focusId_ == 0 && detailKind_ != 0) {
-        GoBackDetail();
+    if (focusId_ == 0) {
+        if (sdlKey == SDLK_ESCAPE) {
+            if (limitOpen_) {
+                limitOpen_ = false;
+                return;
+            }
+            if (modeOpen_) {
+                modeOpen_ = false;
+                return;
+            }
+            if (detailKind_ != 0) {
+                GoBackDetail();
+                return;
+            }
+            return;
+        }
+        if (limitOpen_ || modeOpen_) return;
+        // 键盘导航：Tab / ←→ 切页，数字键 1-7 直达，Home/End/PageUp/PageDown 滚动当前列表。
+        if (sdlKey == SDLK_TAB) {
+            SwitchPage(shift ? (page_ + 6) % 7 : (page_ + 1) % 7);
+            return;
+        }
+        if (sdlKey == SDLK_RIGHT) {
+            SwitchPage((page_ + 1) % 7);
+            return;
+        }
+        if (sdlKey == SDLK_LEFT) {
+            SwitchPage((page_ + 6) % 7);
+            return;
+        }
+        if (sdlKey >= SDLK_1 && sdlKey <= SDLK_7) {
+            SwitchPage(sdlKey - SDLK_1);
+            return;
+        }
+        float* sc = nullptr;
+        if (page_ == 1) sc = &statsScroll_;
+        else if (page_ == 2) sc = (detailKind_ == 1) ? &appDetailScroll_ : &appsScroll_;
+        else if (page_ == 3) sc = (detailKind_ == 2) ? &ipDetailScroll_ : &ipsScroll_;
+        else if (page_ == 4) sc = &connsScroll_;
+        else if (page_ == 5) sc = &rulesScroll_;
+        else if (page_ == 6) sc = &setScroll_;
+        if (sc) {
+            if (sdlKey == SDLK_HOME) *sc = 0.0f;
+            else if (sdlKey == SDLK_END) *sc = 1000000.0f;
+            else if (sdlKey == SDLK_PAGEUP) {
+                *sc -= 320.0f;
+                if (*sc < 0.0f) *sc = 0.0f;
+            } else if (sdlKey == SDLK_PAGEDOWN) {
+                *sc += 320.0f;
+            }
+        }
         return;
     }
-    if (focusId_ == 0) return;
     std::string* s = FocusedText();
     if (!s) {
         focusId_ = 0;
@@ -1203,6 +1338,7 @@ void App::OnKey(int sdlKey, bool ctrl, bool shift) {
         }
     } else if (sdlKey == SDLK_RETURN || sdlKey == SDLK_ESCAPE) {
         focusId_ = 0;
+        if (sdlKey == SDLK_ESCAPE && limitOpen_) limitOpen_ = false;
     }
 }
 
@@ -1362,7 +1498,7 @@ void App::Toggle(Painter& p, int id, float x, float y, bool on, bool* changed) {
 }
 
 void App::TextField(Painter& p, int id, float x, float y, float w, float h, std::string* text,
-                    const std::string& hint) {
+                    const std::string& hint, bool clearable) {
     const bool hit = Hover(x, y, w, h);
     if (hit) {
         hoverId_ = id;
@@ -1377,6 +1513,17 @@ void App::TextField(Painter& p, int id, float x, float y, float w, float h, std:
         }
     }
     const bool focused = (focusId_ == id);
+    const bool showClear = clearable && !text->empty();
+    const float clearX = x + w - 26.0f;
+    if (showClear) {
+        if (Clickable(id + 7000, clearX, y + 4.0f, 22.0f, h - 8.0f)) {
+            text->clear();
+            focusId_ = id;
+            p.FillRoundRect(x, y, w, h, 9.0f, kSurface2);
+            p.StrokeRoundRect(x, y, w, h, 9.0f, 1.0f, kAccent);
+            return;
+        }
+    }
     p.FillRoundRect(x, y, w, h, 9.0f, kSurface2);
     p.StrokeRoundRect(x, y, w, h, 9.0f, 1.0f, focused ? kAccent : (hit ? kBorderHi : kBorder));
     const float ix = x + 14.0f, iy = y + h * 0.5f - 1.0f;
@@ -1384,14 +1531,22 @@ void App::TextField(Painter& p, int id, float x, float y, float w, float h, std:
     p.Line(ix + 3.2f, iy + 3.2f, ix + 6.5f, iy + 6.5f, 1.6f, focused ? kAccent : kFaint);
     const float ty = y + (h - p.TextHeight(Font::Body)) * 0.5f;
     const float tx = x + 28.0f;
+    const float avail = w - 40.0f - (showClear ? 22.0f : 0.0f);
     if (text->empty()) {
         p.DrawText(Font::Body, p.Fit(Font::Body, hint, w - 40.0f), tx, ty, kFaint);
     } else {
-        const std::string shown = p.Fit(Font::Body, *text, w - 40.0f);
+        const std::string shown = p.Fit(Font::Body, *text, avail);
         const float tw = p.DrawText(Font::Body, shown, tx, ty, kText);
         if (focused && shown == *text && (now_ % 1000ull) < 620ull) {
             p.FillRect(tx + tw + 1.5f, y + 8.0f, 1.5f, h - 16.0f, kAccent);
         }
+    }
+    if (showClear) {
+        const float cx = clearX + 11.0f, cy = y + h * 0.5f;
+        const bool ch = Hover(clearX, y + 4.0f, 22.0f, h - 8.0f);
+        p.FillCircle(cx, cy, 8.0f, ch ? kSurface2 : WithA(kBorderHi, 90));
+        p.Line(cx - 3.2f, cy - 3.2f, cx + 3.2f, cy + 3.2f, 1.5f, ch ? kText : kDim);
+        p.Line(cx + 3.2f, cy - 3.2f, cx - 3.2f, cy + 3.2f, 1.5f, ch ? kText : kDim);
     }
 }
 
@@ -1688,6 +1843,7 @@ void App::Render(Painter* p, float w, float h) {
     }
 
     if (modeOpen_) RenderModePopup(*p, modeBtnX_, modeBtnY_ + modeBtnH_ + 6.0f, modeBtnW_);
+    RenderLimitModal(*p, w, h);
     RenderPromptModal(*p, w, h);
     RenderToast(*p, w, h);
     if (in_.released) pressId_ = 0;
@@ -1697,6 +1853,74 @@ void App::Render(Painter* p, float w, float h) {
 }
 
 // ---------------- 弹窗 / Toast ----------------
+
+void App::RenderLimitModal(Painter& p, float w, float h) {
+    if (!limitOpen_) return;
+    const float pw = 440.0f, ph = 300.0f;
+    const float x = (w - pw) * 0.5f;
+    const float y = std::max(40.0f, (h - ph) * 0.5f - 20.0f);
+    if (in_.pressed && !Hover(x, y, pw, ph)) {
+        limitOpen_ = false;
+        focusId_ = 0;
+        return;
+    }
+    p.FillRect(0, 0, w, h, kOverlay);
+    p.FillRoundRect(x, y + 6.0f, pw, ph, 16.0f, kShadow);
+    p.FillRoundRect(x, y, pw, ph, 16.0f, kCard);
+    p.StrokeRoundRect(x, y, pw, ph, 16.0f, 1.0f, kBorderHi);
+
+    const float px = x + 24.0f;
+    float cy = y + 20.0f;
+    p.DrawText(Font::Medium, TR("应用限速设置"), px, cy, kText);
+    cy += 28.0f;
+    p.DrawText(Font::Small, p.Fit(Font::Small, limitName_, pw - 48.0f), px, cy, kFaint);
+    cy += 26.0f;
+
+    p.DrawText(Font::Small, TR("下载限速（KB/s，留空或 0 表示不限）"), px, cy, kDim);
+    cy += 20.0f;
+    TextField(p, ui::kIdLimitRx, px, cy, pw - 48.0f, 34.0f, &limitRxBuf_, TR("例如 1024"));
+    cy += 44.0f;
+    p.DrawText(Font::Small, TR("上传限速（KB/s，留空或 0 表示不限）"), px, cy, kDim);
+    cy += 20.0f;
+    TextField(p, ui::kIdLimitTx, px, cy, pw - 48.0f, 34.0f, &limitTxBuf_, TR("例如 256"));
+    cy += 42.0f;
+    p.DrawText(Font::Small, TR("超限时临时拦截该程序连接以压低平均速率；上限 1048576 KB/s。"), px, cy, kFaint);
+    cy += 26.0f;
+
+    auto parseK = [](const std::string& s) -> std::uint32_t {
+        std::uint64_t v = 0;
+        for (char c : s) {
+            if (c < '0' || c > '9') continue;
+            v = v * 10 + static_cast<std::uint64_t>(c - '0');
+            if (v > 1048576ull) {
+                v = 1048576ull;
+                break;
+            }
+        }
+        return static_cast<std::uint32_t>(v);
+    };
+
+    const float bwid = (pw - 48.0f - 16.0f) / 3.0f;
+    if (Button(p, ui::kIdLimitSave, px, cy, bwid, 36.0f, TR("保存限速"), kAccent, kOnAccent)) {
+        const std::string key = limitKey_;
+        DoSetLimit(key, parseK(limitRxBuf_), parseK(limitTxBuf_));
+        limitOpen_ = false;
+        focusId_ = 0;
+        return;
+    }
+    if (Button(p, ui::kIdLimitClear, px + bwid + 8.0f, cy, bwid, 36.0f, TR("取消限速"), kDeny, kDeny, true)) {
+        const std::string key = limitKey_;
+        DoSetLimit(key, 0, 0);
+        limitOpen_ = false;
+        focusId_ = 0;
+        return;
+    }
+    if (Button(p, ui::kIdLimitCancel, px + (bwid + 8.0f) * 2.0f, cy, bwid, 36.0f, TR("取消"), kSurface2, kText)) {
+        limitOpen_ = false;
+        focusId_ = 0;
+        return;
+    }
+}
 
 void App::RenderPromptModal(Painter& p, float w, float h) {
     if (model_.prompts.empty() && !demoPrompt_) return;

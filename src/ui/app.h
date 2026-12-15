@@ -58,6 +58,7 @@ private:
         std::uint32_t pid = 0, live = 0, ips = 0, flows = 0;
         std::uint16_t topPort = 0, topPort2 = 0;
         std::uint64_t tx = 0, rx = 0, txRate = 0, rxRate = 0, denied = 0, lastTick = 0;
+        std::uint32_t limitRx = 0, limitTx = 0;  // KB/s，0 表示不限
         std::uint32_t sparkRx[SNAP_SPARK] = {};
         std::uint32_t sparkTx[SNAP_SPARK] = {};
     };
@@ -119,14 +120,17 @@ private:
         std::string ip, host;
         std::uint64_t rx = 0, tx = 0, denied = 0;
         std::uint16_t rport = 0;
+        bool active = false;
     };
     struct DetailAppRef {
         std::string name, path;
         std::uint64_t rx = 0, tx = 0, denied = 0;
+        bool active = false;
     };
     struct DetailPort {
         std::uint16_t port = 0;
         std::uint64_t bytes = 0;
+        bool active = false;
     };
     struct DetailConn {
         std::string name, raddr;
@@ -135,17 +139,18 @@ private:
         std::uint8_t proto = 0, state = 0;
     };
     struct AppDetailData {
-        bool ok = false;
+        bool ok = false, active = false;
         std::string name, path;
         std::uint32_t pid = 0, live = 0;
         std::uint64_t tx = 0, rx = 0, txRate = 0, rxRate = 0, denied = 0, flows = 0;
+        std::uint32_t limitRx = 0, limitTx = 0;
         std::vector<DetailPair> ips;
         std::vector<DetailPort> ports;
         std::vector<DetailConn> conns;
         std::vector<std::pair<std::uint64_t, std::uint64_t>> hist;  // (rx,tx) 近 14 天
     };
     struct IpDetailData {
-        bool ok = false;
+        bool ok = false, active = false;
         std::string ip, host;
         std::uint64_t tx = 0, rx = 0, txRate = 0, rxRate = 0, denied = 0;
         std::vector<DetailAppRef> apps;
@@ -163,6 +168,11 @@ private:
     void DoEmergency();
     void DoReset();
     void DoSetResolve(bool on);
+    void DoSetPeriod(int p);
+    void SwitchPage(int p);
+    void OpenLimitDialog(const std::string& key, const std::string& name, std::uint32_t rxKBps,
+                         std::uint32_t txKBps);
+    void DoSetLimit(const std::string& key, std::uint32_t rxKBps, std::uint32_t txKBps);
     void DoSetTheme(int theme);
     void DoSetLang(int lang);
     void DoBackup();
@@ -188,6 +198,7 @@ private:
 
     // ---- 绘制 ----
     void RenderSidebar(Painter& p, float w, float h);
+    void PeriodBar(Painter& p, int idBase, float x, float y);
     void RenderHeader(Painter& p, float x, float w, float h);
     void RenderModePopup(Painter& p, float x, float y, float w);
     void RenderOverview(Painter& p, float x, float y, float w, float h);
@@ -200,6 +211,7 @@ private:
     void RenderRules(Painter& p, float x, float y, float w, float h);
     void RenderSettings(Painter& p, float x, float y, float w, float h);
     void RenderPromptModal(Painter& p, float w, float h);
+    void RenderLimitModal(Painter& p, float w, float h);
     void RenderToast(Painter& p, float w, float h);
     void DrawIcon(Painter& p, int which, float cx, float cy, Color c);
 
@@ -211,7 +223,7 @@ private:
     void Card(Painter& p, float x, float y, float w, float h);
     void Toggle(Painter& p, int id, float x, float y, bool on, bool* changed);
     void TextField(Painter& p, int id, float x, float y, float w, float h, std::string* text,
-                   const std::string& hint);
+                   const std::string& hint, bool clearable = false);
     void StatCard(Painter& p, float x, float y, float w, float h, const std::string& label,
                   const std::string& value, const std::string& sub, Color dot);
     void Scrollbar(Painter& p, float x, float y, float h, float content, float view, float scroll);
@@ -281,6 +293,21 @@ private:
     bool ipsSortDesc_ = true;
     int connsSortCol_ = 6;
     bool connsSortDesc_ = false;
+    int period_ = 4;  // 周期筛选：0 今日 1 本周 2 本月 3 本年 4 全部（默认全部）
+
+    // 详情页卡片排序（应用详情：IP/端口；目标详情：应用/端口）
+    int appDetIpCol_ = 2;
+    bool appDetIpDesc_ = true;
+    int appDetPortCol_ = 2;
+    bool appDetPortDesc_ = true;
+    int ipDetAppCol_ = 2;
+    bool ipDetAppDesc_ = true;
+    int ipDetPortCol_ = 2;
+    bool ipDetPortDesc_ = true;
+
+    // 应用限速弹窗
+    bool limitOpen_ = false;
+    std::string limitKey_, limitName_, limitRxBuf_, limitTxBuf_;
 
     // 偏好与设置
     int theme_ = 0;  // 0 深色 1 浅色

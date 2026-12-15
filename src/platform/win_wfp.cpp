@@ -1,6 +1,6 @@
 // WfpBackend 生命周期：动态加载 fwpuclnt.dll、引擎会话、provider/sublayer、
 // 事件订阅、统计快照、工厂。filter/blob CRUD 与 token 释放在 win_wfp_filter.cpp，
-// 事件解析与判定落地在 win_wfp_event.cpp（同类三 TU，先例 win_backend*）。
+// 事件解析与判定落地在 win_wfp_event.cpp（同类三 TU）。
 #include "win_wfp.h"
 
 #ifndef _WIN32_WINNT
@@ -18,9 +18,6 @@
 
 #include "log.h"
 #include "rules.h"
-#ifdef SSN_BACKEND_WINDIVERT
-#include "win_backend.h"  // CreateBackend 的 MakeWinBackend 分支
-#endif
 
 #ifndef RPC_C_AUTHN_WINNT
 #define RPC_C_AUTHN_WINNT 10  // rpcndr.h 的值，windows.h 不保证带入
@@ -152,7 +149,6 @@ WfpBackend::WfpBackend()
       observeOnly_(0),
       available_(false),
       running_(false),
-      dns_(nullptr),
       eventsSeen_(0),
       blockedApps_(0),
       permittedApps_(0),
@@ -298,6 +294,7 @@ void WfpBackend::Stop() {
     std::lock_guard<std::mutex> lk(mu_);
     if (engine_ != nullptr) {
         PurgeFiltersLocked();  // 删兜底块 + 逐程序 filter、释放 blob，双保险防泄漏
+        ClearPacingLocked();
         FnEngineClose engClose = reinterpret_cast<FnEngineClose>(Fn(kFnEngineClose));
         engClose(static_cast<HANDLE>(engine_));
         engine_ = nullptr;
@@ -325,11 +322,7 @@ void WfpBackend::Info(BackendInfo* out) const {
 }
 
 std::unique_ptr<IFirewallBackend> CreateBackend() {
-#ifdef SSN_BACKEND_WINDIVERT
-    return MakeWinBackend();
-#else
     return std::unique_ptr<IFirewallBackend>(new WfpBackend());
-#endif
 }
 
 }  // namespace ssn

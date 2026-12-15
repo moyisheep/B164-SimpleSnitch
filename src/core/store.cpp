@@ -44,6 +44,18 @@ json RuleToJson(const Rule& r) {
     j["netKind"] = ToString(s.netKind); j["netValue"] = s.netValue;
     // Ipv4 按主机字节序存整数（192.168.1.7 -> 0xC0A80107），避免点分解析歧义。
     j["netAddr"] = s.net.addr; j["netPrefix"] = PrefixBits(s.net.mask);
+    // IPv6 网络：16 字节按大端十六进制字符串存（32 字符），避免 JSON 数组冗长。
+    {
+        static const char* const kHex = "0123456789abcdef";
+        std::string h;
+        h.reserve(32);
+        for (int i = 0; i < 16; ++i) {
+            h += kHex[(s.net6[i] >> 4) & 0x0F];
+            h += kHex[s.net6[i] & 0x0F];
+        }
+        j["net6Addr"] = h;
+        j["net6Prefix"] = s.net6Prefix;
+    }
     j["hits"] = r.stats.hits;
     j["lastUsedTick"] = r.stats.lastUsedTick;
     json pt = json::array();
@@ -65,12 +77,34 @@ Rule RuleFromJson(const json& j) {
     r.source = ParseEnum(j.is_object() ? JStr(j, "source") : "", RuleSource::User, 4);
     s.direction = ParseEnum(j.is_object() ? JStr(j, "direction") : "", Direction::Out, 3);
     s.proto = ParseEnum(j.is_object() ? JStr(j, "proto") : "", Protocol::Any, 4);
-    s.netKind = ParseEnum(j.is_object() ? JStr(j, "netKind") : "", NetKind::Any, 5);
+    s.netKind = ParseEnum(j.is_object() ? JStr(j, "netKind") : "", NetKind::Any, 7);
     s.procPattern = JStr(j, "proc"); s.signature = JStr(j, "signature");
     s.useSignature = JGet<bool>(j, "useSignature", false); s.ownerSid = JStr(j, "ownerSid");
     s.netValue = JStr(j, "netValue");
     s.net.addr = JGet<Ipv4>(j, "netAddr", 0);
     s.net.mask = MaskFromPrefix(JGet<int>(j, "netPrefix", 32));
+    s.net6Prefix = JGet<int>(j, "net6Prefix", 128);
+    if (s.net6Prefix < 0) s.net6Prefix = 0;
+    if (s.net6Prefix > 128) s.net6Prefix = 128;
+    {
+        const std::string h = JStr(j, "net6Addr");
+        if (h.size() == 32) {
+            auto hv = [](char c) -> int {
+                if (c >= '0' && c <= '9') return c - '0';
+                if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+                if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+                return -1;
+            };
+            bool ok = true;
+            for (int i = 0; i < 16; ++i) {
+                const int hi = hv(h[i * 2]);
+                const int lo = hv(h[i * 2 + 1]);
+                if (hi < 0 || lo < 0) { ok = false; break; }
+                s.net6[i] = static_cast<std::uint8_t>((hi << 4) | lo);
+            }
+            if (!ok) std::memset(s.net6, 0, sizeof(s.net6));
+        }
+    }
     s.profileTag = JGet<std::uint32_t>(j, "profileTag", kProfileAny);
     r.stats.hits = JGet<std::uint64_t>(j, "hits", 0ull);
     r.stats.lastUsedTick = JGet<std::uint64_t>(j, "lastUsedTick", 0ull);
@@ -178,11 +212,19 @@ std::string Store::ConfigJson(const Config& c) {
     j["format"] = 1; j["mode"] = ToString(c.mode);
     j["defaultFilter"] = ToString(c.defaultFilter);
     j["observeOnly"] = c.observeOnly; j["autoStartBackend"] = c.autoStartBackend;
-    j["dnsSnoopEnabled"] = c.dnsSnoopEnabled; j["sniEnabled"] = c.sniEnabled;
     j["resolveHostnames"] = c.resolveHostnames;
     j["askTimeoutMs"] = c.askTimeoutMs; j["cacheTtlSec"] = c.cacheTtlSec;
     j["pendingCap"] = c.pendingCap;
     j["minLogLevel"] = c.minLogLevel;
+    json lim = json::array();
+    for (const AppLimit& l : c.limits) {
+        json x;
+        x["path"] = l.path;
+        x["rxKBps"] = l.rxKBps;
+        x["txKBps"] = l.txKBps;
+        lim.push_back(x);
+    }
+    j["limits"] = lim;
     return j.dump(2);
 }
 
@@ -200,12 +242,22 @@ bool Store::ConfigFromJson(const std::string& text, Config* c, std::string* err)
     c->defaultFilter = ParseEnum(JStr(j, "defaultFilter"), c->defaultFilter, 3);
     c->observeOnly = JGet<bool>(j, "observeOnly", c->observeOnly);
     c->autoStartBackend = JGet<bool>(j, "autoStartBackend", c->autoStartBackend);
-    c->dnsSnoopEnabled = JGet<bool>(j, "dnsSnoopEnabled", c->dnsSnoopEnabled); c->sniEnabled = JGet<bool>(j, "sniEnabled", c->sniEnabled);
     c->resolveHostnames = JGet<bool>(j, "resolveHostnames", c->resolveHostnames);
     c->askTimeoutMs = JGet<std::uint64_t>(j, "askTimeoutMs", c->askTimeoutMs);
     c->cacheTtlSec = JGet<std::uint64_t>(j, "cacheTtlSec", c->cacheTtlSec);
     c->pendingCap = JGet<std::size_t>(j, "pendingCap", c->pendingCap);
     c->minLogLevel = JGet<int>(j, "minLogLevel", c->minLogLevel);
+    c->limits.clear();
+    if (j.contains("limits") && j["limits"].is_array()) {
+        for (const auto& x : j["limits"]) {
+            if (!x.is_object()) continue;
+            AppLimit l;
+            l.path = JStr(x, "path");
+            l.rxKBps = static_cast<std::uint32_t>(JGet<std::uint64_t>(x, "rxKBps", 0ull));
+            l.txKBps = static_cast<std::uint32_t>(JGet<std::uint64_t>(x, "txKBps", 0ull));
+            if (!l.path.empty() && (l.rxKBps != 0 || l.txKBps != 0)) c->limits.push_back(l);
+        }
+    }
     c->Clamp();
     return true;
 }

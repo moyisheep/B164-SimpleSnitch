@@ -24,8 +24,6 @@
 
 namespace ssn {
 
-class DnsSnoop;
-
 class Runtime {
 public:
     Runtime();
@@ -48,6 +46,14 @@ public:
     void ResetStats();
     bool Answer(std::uint64_t token, FilterAction action, DecisionKind kind, std::uint64_t ttlSec,
                 bool narrow);
+    // 统计周期（应用页/目标页/详情页）：默认全部。
+    void SetPeriod(Period p) { period_ = p; }
+    Period GetPeriod() const { return period_; }
+    // 应用限速（KB/s，0=不限；两者都为 0 表示移除）。按路径小写匹配。
+    bool SetAppLimit(const std::string& path, std::uint32_t rxKBps, std::uint32_t txKBps,
+                     std::string* msg);
+    std::uint32_t AppLimitRxKBps(const std::string& path) const;
+    std::uint32_t AppLimitTxKBps(const std::string& path) const;
 
     // 整表替换规则（UI 编辑后整包下发）；JSON 为 Store::RulesJson 格式。
     bool ReplaceRulesJson(const std::string& json, std::string* err);
@@ -60,9 +66,9 @@ public:
     bool RestoreFrom(const std::string& file, std::string* msg);
     // 切换数据目录：复制现有数据到新目录、重开历史库并保存配置规则。
     bool ChangeDataDir(const std::string& newRoot, std::string* msg);
-    // 详情查询（JSON），供界面详情页使用。
-    std::string AppDetailJson(const std::string& ident);
-    std::string IpDetailJson(const std::string& ip);
+    // 详情查询（JSON），供界面详情页使用；period 为统计周期。
+    std::string AppDetailJson(const std::string& ident, Period period);
+    std::string IpDetailJson(const std::string& ip, Period period);
     std::string HistorySummaryJson();
 
     const Paths& PathsRef() const { return paths_; }
@@ -77,10 +83,7 @@ private:
     void PushDenyRules();
     void MaybeSave(std::uint64_t now);
     void InjectDemo(std::uint64_t now);
-    // 载入历史库中的跨重启应用/目标累计，用于应用页、目标页与详情页。
-    void LoadHistoryTotals();
-    const HistoryAppTotal* FindHistApp(const std::string& ident) const;
-    const HistoryTargetTotal* FindHistTarget(const std::string& ip) const;
+    void ApplyPacing(std::uint64_t now);
 
     Config cfg_;
     Paths paths_;
@@ -91,15 +94,16 @@ private:
     Ring<FlowEvent> flows_{ 4096 };
     Ring<PromptReq> prompts_{ 1024 };
     std::unique_ptr<IFirewallBackend> backend_;
-    DnsSnoop* dns_ = nullptr;  // 仅配置启用时创建
     DnsIndex dnsIndex_;
     std::unique_ptr<ITrafficSource> trafficSrc_;
     TrafficStore traffic_;
     HistoryDb history_;
-    std::vector<HistoryAppTotal> histApps_;
-    std::vector<HistoryTargetTotal> histTargets_;
     std::vector<ConnRow> conns_;
     std::vector<TrafficDelta> deltaScratch_;
+    Period period_ = Period::All;
+    std::unordered_map<std::string, std::uint64_t> paceUntil_;
+    std::uint64_t paceTick_ = 0;
+    std::string paceApplied_;
 
     bool demo_ = false;
     bool paused_ = false;

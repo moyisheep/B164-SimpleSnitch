@@ -59,6 +59,43 @@ struct HistoryTargetTotal {
     std::uint16_t topPort = 0;
 };
 
+// 统计周期（应用页/目标页/详情页筛选按钮）。默认 All（全部）。
+enum class Period : std::uint8_t { Today = 0, Week = 1, Month = 2, Year = 3, All = 4 };
+constexpr int kPeriodCount = 5;
+
+const char* PeriodName(Period p);                 // "today" / "week" / "month" / "year" / "all"
+Period PeriodFromName(const std::string& s);      // 未知返回 All
+std::int64_t PeriodStartDay(Period p, std::int64_t nowSec);
+
+struct HistoryPortTotal {
+    std::uint16_t port = 0;
+    std::uint32_t apps = 0;
+    std::uint64_t rx = 0, tx = 0, denied = 0;
+    std::int64_t lastDay = 0;
+};
+
+// 应用 → 目标 IP（或目标 IP → 应用）的历史累计行。
+struct HistoryPairTotal {
+    std::string ip;
+    std::string host;
+    std::uint64_t rx = 0, tx = 0, denied = 0;
+    std::uint16_t topPort = 0;
+    std::int64_t lastDay = 0;
+};
+
+struct HistoryAppRefTotal {
+    std::string name;
+    std::string path;
+    std::uint64_t rx = 0, tx = 0, denied = 0;
+    std::uint16_t topPort = 0;
+    std::int64_t lastDay = 0;
+};
+
+struct HistoryPortBytes {
+    std::uint16_t port = 0;
+    std::uint64_t rx = 0, tx = 0, denied = 0;
+};
+
 class HistoryDb {
 public:
     HistoryDb();
@@ -84,9 +121,23 @@ public:
     // 按应用查询最近 days 天（ident 可为路径或 exe 名）。
     bool QueryAppDays(const std::string& ident, int days, std::vector<HistoryDayPoint>* out) const;
 
-    // 历史累计 Top N 应用 / 目标（按 rx+tx 降序）。
-    bool QueryAppTotals(int limit, std::vector<HistoryAppTotal>* out) const;
-    bool QueryTargetTotals(int limit, std::vector<HistoryTargetTotal>* out) const;
+    // 历史累计 Top N 应用 / 目标 / 端口（按 rx+tx 降序，按周期过滤）。
+    // 会合并尚未落盘的当前分钟增量（今日始终包含在内）。
+    bool QueryAppTotals(int limit, Period period, std::vector<HistoryAppTotal>* out);
+    bool QueryTargetTotals(int limit, Period period, std::vector<HistoryTargetTotal>* out);
+    bool QueryPortTotals(int limit, Period period, std::vector<HistoryPortTotal>* out);
+    bool QueryAppTotal(const std::string& ident, Period period, HistoryAppTotal* out);
+    bool QueryTargetTotal(const std::string& ip, Period period, HistoryTargetTotal* out);
+
+    // 详情页历史明细（跨重启）：应用访问过的 IP、目标被哪些应用访问、各自的端口。
+    bool QueryAppTargets(const std::string& ident, int limit, Period period,
+                         std::vector<HistoryPairTotal>* out);
+    bool QueryTargetApps(const std::string& ip, int limit, Period period,
+                         std::vector<HistoryAppRefTotal>* out);
+    bool QueryAppPorts(const std::string& ident, int limit, Period period,
+                       std::vector<HistoryPortBytes>* out);
+    bool QueryTargetPorts(const std::string& ip, int limit, Period period,
+                          std::vector<HistoryPortBytes>* out);
 
     // 用 SQLite 在线备份 API 导出一致性快照（备份用）。
     bool SnapshotTo(const std::string& file, std::string* err) const;
@@ -104,6 +155,22 @@ private:
         std::uint64_t rx = 0, tx = 0, denied = 0;
         std::uint16_t port = 0;
     };
+    struct PairDelta {
+        std::string appKey;
+        std::string appName;
+        std::string appPath;
+        std::string ip;
+        std::string host;
+        std::uint64_t rx = 0, tx = 0, denied = 0;
+        std::uint16_t port = 0;
+    };
+    struct AppPortDelta {
+        std::string appKey;
+        std::string appName;
+        std::string appPath;
+        std::uint16_t port = 0;
+        std::uint64_t rx = 0, tx = 0, denied = 0;
+    };
 
     bool Exec(const char* sql);
     bool CreateSchema();
@@ -112,6 +179,8 @@ private:
     void Prune();
     std::int64_t AppId(const std::string& path, const std::string& name);
     std::int64_t TargetId(const std::string& ip, const std::string& host);
+    std::int64_t FindAppId(const std::string& ident) const;
+    std::int64_t FindTargetId(const std::string& ip) const;
     std::uint64_t FileBytes() const;
 
     sqlite3* db_ = nullptr;
@@ -132,6 +201,8 @@ private:
     std::unordered_map<std::string, EntDelta> pendingApps_;
     std::unordered_map<std::string, EntDelta> pendingTargets_;
     std::unordered_map<std::uint16_t, EntDelta> pendingPorts_;
+    std::unordered_map<std::string, PairDelta> pendingPairs_;
+    std::unordered_map<std::string, AppPortDelta> pendingAppPorts_;
 
     // 上一次看到的累计值（用于计算增量）
     struct LastEnt {
@@ -142,6 +213,8 @@ private:
     std::unordered_map<std::string, LastEnt> lastApps_;
     std::unordered_map<std::string, LastEnt> lastTargets_;
     std::unordered_map<std::uint16_t, LastEnt> lastPorts_;
+    std::unordered_map<std::string, LastEnt> lastPairs_;
+    std::unordered_map<std::string, LastEnt> lastAppPorts_;
     std::unordered_map<std::string, std::int64_t> appIds_;
     std::unordered_map<std::string, std::int64_t> targetIds_;
 };

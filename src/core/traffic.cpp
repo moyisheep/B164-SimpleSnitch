@@ -483,8 +483,8 @@ void TrafficStore::NoteFlow(const FlowEvent& ev, const FlowVerdict& v, std::uint
         a->denied += ev.count;
         deniedFlows_ += ev.count;
     }
-    if (ev.flow.raddr == 0) return;
-    const IpAddr ia = IpAddr::FromV4(ev.flow.raddr);
+    if (ev.flow.raddr.IsZero()) return;
+    const IpAddr ia = ev.flow.raddr;
     IpEnt* ip = EnsureIp(ia, now);
     if (deny) ip->denied += ev.count;
     if (deny && ev.flow.rport != 0) {
@@ -797,6 +797,46 @@ bool TrafficStore::IpDetail(const std::string& ipText, TrafficIpDetail* out) con
     std::sort(out->ports.begin(), out->ports.end(),
               [](const TrafficAppPortRow& a, const TrafficAppPortRow& b) { return a.bytes > b.bytes; });
     return true;
+}
+
+void TrafficStore::CollectPairs(std::vector<TrafficPairFlat>* out) const {
+    if (!out) return;
+    out->clear();
+    out->reserve(pairs_.size());
+    for (const PairEnt& p : pairs_) {
+        if (p.tx == 0 && p.rx == 0 && p.denied == 0) continue;
+        auto ai = appIdx_.find(p.appKey);
+        if (ai == appIdx_.end()) continue;
+        const AppEnt& a = apps_[ai->second];
+        TrafficPairFlat r;
+        r.appKey = a.key;
+        r.appName = a.name;
+        r.appPath = a.path;
+        r.ipStr = FormatIp(p.ip);
+        r.host = hostLookup_ ? hostLookup_(p.ip) : std::string();
+        r.rport = p.rport;
+        r.tx = p.tx;
+        r.rx = p.rx;
+        r.denied = p.denied;
+        out->push_back(std::move(r));
+    }
+}
+
+void TrafficStore::CollectAppPorts(std::vector<TrafficAppPortFlat>* out) const {
+    if (!out) return;
+    out->clear();
+    for (const AppEnt& a : apps_) {
+        for (const PortCount& pc : a.ports) {
+            if (pc.port == 0 || pc.bytes == 0) continue;
+            TrafficAppPortFlat r;
+            r.appKey = a.key;
+            r.appName = a.name;
+            r.appPath = a.path;
+            r.port = pc.port;
+            r.bytes = pc.bytes;
+            out->push_back(std::move(r));
+        }
+    }
 }
 
 void TrafficStore::HistCopy(float* rx, float* tx, std::size_t cap) const {

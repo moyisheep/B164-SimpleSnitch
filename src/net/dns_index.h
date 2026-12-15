@@ -1,7 +1,7 @@
 #pragma once
 
 // IP → 主机名索引：只读取本机 DNS 解析缓存（dnsapi!DnsGetCacheDataTable），
-// 普通权限可用、不联网查询、不依赖 WinDivert 驱动。支持 A（IPv4）与 AAAA（IPv6）记录。
+// 普通权限可用、不联网查询、不依赖任何内核驱动。支持 A（IPv4）与 AAAA（IPv6）记录。
 #include <cstdint>
 #include <mutex>
 #include <string>

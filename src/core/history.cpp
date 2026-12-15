@@ -67,7 +67,23 @@ const char* kSchemaSql =
     "CREATE TABLE IF NOT EXISTS port_day(day INTEGER NOT NULL, port INTEGER NOT NULL,"
     " rx INTEGER NOT NULL DEFAULT 0, tx INTEGER NOT NULL DEFAULT 0, denied INTEGER NOT NULL DEFAULT 0,"
     " apps INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(day, port));"
-    "PRAGMA user_version=1;";
+    "CREATE TABLE IF NOT EXISTS app_target_day(day INTEGER NOT NULL, app_id INTEGER NOT NULL,"
+    " target_id INTEGER NOT NULL, rx INTEGER NOT NULL DEFAULT 0, tx INTEGER NOT NULL DEFAULT 0,"
+    " denied INTEGER NOT NULL DEFAULT 0, top_port INTEGER NOT NULL DEFAULT 0,"
+    " PRIMARY KEY(day, app_id, target_id));"
+    "CREATE INDEX IF NOT EXISTS idx_atd_app ON app_target_day(app_id, day);"
+    "CREATE INDEX IF NOT EXISTS idx_atd_target ON app_target_day(target_id, day);"
+    "CREATE TABLE IF NOT EXISTS app_port_day(day INTEGER NOT NULL, app_id INTEGER NOT NULL,"
+    " port INTEGER NOT NULL, rx INTEGER NOT NULL DEFAULT 0, tx INTEGER NOT NULL DEFAULT 0,"
+    " denied INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(day, app_id, port));"
+    "CREATE INDEX IF NOT EXISTS idx_apd_app ON app_port_day(app_id, day);"
+    "PRAGMA user_version=2;";
+
+std::string LowerCopy(std::string s) {
+    for (char& c : s)
+        if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
+    return s;
+}
 
 void LocalTm(std::int64_t unixSec, std::tm* out) {
 #ifdef _WIN32
@@ -80,6 +96,45 @@ void LocalTm(std::int64_t unixSec, std::tm* out) {
 }
 
 }  // namespace
+
+const char* PeriodName(Period p) {
+    switch (p) {
+    case Period::Today: return "today";
+    case Period::Week: return "week";
+    case Period::Month: return "month";
+    case Period::Year: return "year";
+    default: return "all";
+    }
+}
+
+Period PeriodFromName(const std::string& s) {
+    if (s == "today") return Period::Today;
+    if (s == "week") return Period::Week;
+    if (s == "month") return Period::Month;
+    if (s == "year") return Period::Year;
+    return Period::All;
+}
+
+std::int64_t PeriodStartDay(Period p, std::int64_t nowSec) {
+    if (p == Period::All) return 0;
+    std::tm tm;
+    LocalTm(nowSec, &tm);
+    tm.tm_hour = 0;
+    tm.tm_min = 0;
+    tm.tm_sec = 0;
+    tm.tm_isdst = -1;
+    if (p == Period::Today) return static_cast<std::int64_t>(std::mktime(&tm)) / 86400;
+    if (p == Period::Week) {
+        const int off = (tm.tm_wday + 6) % 7;  // 周一为一周起点
+        tm.tm_mday -= off;
+    } else if (p == Period::Month) {
+        tm.tm_mday = 1;
+    } else if (p == Period::Year) {
+        tm.tm_mon = 0;
+        tm.tm_mday = 1;
+    }
+    return static_cast<std::int64_t>(std::mktime(&tm)) / 86400;
+}
 
 HistoryDb::HistoryDb() = default;
 HistoryDb::~HistoryDb() { Close(); }
@@ -144,9 +199,13 @@ bool HistoryDb::Open(const std::string& file, std::string* err) {
     pendingApps_.clear();
     pendingTargets_.clear();
     pendingPorts_.clear();
+    pendingPairs_.clear();
+    pendingAppPorts_.clear();
     lastApps_.clear();
     lastTargets_.clear();
     lastPorts_.clear();
+    lastPairs_.clear();
+    lastAppPorts_.clear();
     appIds_.clear();
     targetIds_.clear();
     return true;
@@ -224,6 +283,21 @@ std::int64_t HistoryDb::TargetId(const std::string& ip, const std::string& host)
     }
     if (id != 0) targetIds_[ip] = id;
     return id;
+}
+
+std::int64_t HistoryDb::FindAppId(const std::string& ident) const {
+    if (!db_ || !schemaOk_ || ident.empty()) return 0;
+    const std::string low = LowerCopy(ident);
+    Stmt q(db_, "SELECT id FROM app WHERE lower(path)=?1 OR lower(name)=?1 LIMIT 1");
+    q.BindText(1, low);
+    return q.Step() ? q.ColI64(0) : 0;
+}
+
+std::int64_t HistoryDb::FindTargetId(const std::string& ip) const {
+    if (!db_ || !schemaOk_ || ip.empty()) return 0;
+    Stmt q(db_, "SELECT id FROM target WHERE ip=?1 LIMIT 1");
+    q.BindText(1, ip);
+    return q.Step() ? q.ColI64(0) : 0;
 }
 
 void HistoryDb::Sample(std::uint64_t nowMs, const TrafficStore& traffic) {
@@ -310,6 +384,8 @@ void HistoryDb::Sample(std::uint64_t nowMs, const TrafficStore& traffic) {
         lastApps_.clear();
         lastTargets_.clear();
         lastPorts_.clear();
+        lastPairs_.clear();
+        lastAppPorts_.clear();
     }
     Totals d;
     auto diff = [](std::uint64_t c, std::uint64_t l) -> std::uint64_t { return c >= l ? c - l : c; };
@@ -400,6 +476,54 @@ void HistoryDb::Sample(std::uint64_t nowMs, const TrafficStore& traffic) {
             e.port = r.port;
         }
     }
+    // (应用, 目标 IP) 增量。
+    std::vector<TrafficPairFlat> pairs;
+    traffic.CollectPairs(&pairs);
+    for (const TrafficPairFlat& r : pairs) {
+        const std::string key = r.appKey + "|" + r.ipStr;
+        LastEnt& last = lastPairs_[key];
+        const std::uint64_t drx = diff(r.rx, last.rx);
+        const std::uint64_t dtx = diff(r.tx, last.tx);
+        const std::uint64_t dden = diff(r.denied, last.denied);
+        last.rx = r.rx;
+        last.tx = r.tx;
+        last.denied = r.denied;
+        last.name = r.appName;
+        last.path = r.appPath;
+        last.host = r.host;
+        if (r.rport != 0) last.port = r.rport;
+        if (drx || dtx || dden) {
+            PairDelta& e = pendingPairs_[key];
+            e.appKey = r.appKey;
+            e.appName = r.appName;
+            e.appPath = r.appPath;
+            e.ip = r.ipStr;
+            e.host = r.host;
+            e.rx += drx;
+            e.tx += dtx;
+            e.denied += dden;
+            if (r.rport != 0) e.port = r.rport;
+        }
+    }
+    // (应用, 端口) 增量（字节累计，记入 rx 列）。
+    std::vector<TrafficAppPortFlat> aport;
+    traffic.CollectAppPorts(&aport);
+    for (const TrafficAppPortFlat& r : aport) {
+        const std::string key = r.appKey + "|" + std::to_string(r.port);
+        LastEnt& last = lastAppPorts_[key];
+        const std::uint64_t db = diff(r.bytes, last.rx);
+        last.rx = r.bytes;
+        last.name = r.appName;
+        last.path = r.appPath;
+        if (db) {
+            AppPortDelta& e = pendingAppPorts_[key];
+            e.appKey = r.appKey;
+            e.appName = r.appName;
+            e.appPath = r.appPath;
+            e.port = r.port;
+            e.rx += db;
+        }
+    }
 }
 
 void HistoryDb::FlushMinute(bool /*force*/) {
@@ -471,10 +595,43 @@ void HistoryDb::FlushMinute(bool /*force*/) {
         q.BindI64(6, 1);
         q.Done();
     }
+    for (const auto& kv : pendingAppPorts_) {
+        const std::int64_t id = AppId(kv.second.appPath, kv.second.appName);
+        if (id == 0) continue;
+        Stmt q(db_, "INSERT INTO app_port_day(day,app_id,port,rx,tx,denied) VALUES(?1,?2,?3,?4,?5,?6)"
+                    " ON CONFLICT(day,app_id,port) DO UPDATE SET rx=rx+excluded.rx, tx=tx+excluded.tx,"
+                    " denied=denied+excluded.denied");
+        q.BindI64(1, curDay_);
+        q.BindI64(2, id);
+        q.BindI64(3, static_cast<std::int64_t>(kv.second.port));
+        q.BindI64(4, static_cast<std::int64_t>(kv.second.rx));
+        q.BindI64(5, static_cast<std::int64_t>(kv.second.tx));
+        q.BindI64(6, static_cast<std::int64_t>(kv.second.denied));
+        q.Done();
+    }
+    for (const auto& kv : pendingPairs_) {
+        const std::int64_t aid = AppId(kv.second.appPath, kv.second.appName);
+        const std::int64_t tid = TargetId(kv.second.ip, kv.second.host);
+        if (aid == 0 || tid == 0) continue;
+        Stmt q(db_, "INSERT INTO app_target_day(day,app_id,target_id,rx,tx,denied,top_port)"
+                    " VALUES(?1,?2,?3,?4,?5,?6,?7)"
+                    " ON CONFLICT(day,app_id,target_id) DO UPDATE SET rx=rx+excluded.rx,"
+                    " tx=tx+excluded.tx, denied=denied+excluded.denied, top_port=excluded.top_port");
+        q.BindI64(1, curDay_);
+        q.BindI64(2, aid);
+        q.BindI64(3, tid);
+        q.BindI64(4, static_cast<std::int64_t>(kv.second.rx));
+        q.BindI64(5, static_cast<std::int64_t>(kv.second.tx));
+        q.BindI64(6, static_cast<std::int64_t>(kv.second.denied));
+        q.BindI64(7, static_cast<std::int64_t>(kv.second.port));
+        q.Done();
+    }
     Exec("COMMIT;");
     pendingApps_.clear();
     pendingTargets_.clear();
     pendingPorts_.clear();
+    pendingPairs_.clear();
+    pendingAppPorts_.clear();
 }
 
 void HistoryDb::RollDay(std::int64_t newDay) {
@@ -494,6 +651,20 @@ void HistoryDb::RollDay(std::int64_t newDay) {
     trim("app_day", "app_id", kTopAppsPerDay);
     trim("target_day", "target_id", kTopTargetsPerDay);
     trim("port_day", "port", kTopPortsPerDay);
+    // 关联表按 (rx+tx) 裁剪：每天最多保留 Top 64 个 (应用,目标) 对与每应用 Top 8 端口。
+    {
+        Stmt q(db_, "DELETE FROM app_target_day WHERE day=?1 AND (SELECT COUNT(*) FROM app_target_day b"
+                    " WHERE b.day=?1 AND (b.rx+b.tx) > (app_target_day.rx+app_target_day.tx)) >= 64");
+        q.BindI64(1, curDay_);
+        q.Done();
+    }
+    {
+        Stmt q(db_, "DELETE FROM app_port_day WHERE day=?1 AND (SELECT COUNT(*) FROM app_port_day b"
+                    " WHERE b.day=?1 AND b.app_id=app_port_day.app_id AND"
+                    " (b.rx+b.tx) > (app_port_day.rx+app_port_day.tx)) >= 8");
+        q.BindI64(1, curDay_);
+        q.Done();
+    }
     Exec("COMMIT;");
     curDay_ = newDay;
     Prune();
@@ -518,9 +689,13 @@ void HistoryDb::Prune() {
     del("DELETE FROM app_day WHERE day<?1;", dayCut20);
     del("DELETE FROM target_day WHERE day<?1;", dayCut10);
     del("DELETE FROM port_day WHERE day<?1;", dayCut20);
+    del("DELETE FROM app_target_day WHERE day<?1;", dayCut10);
+    del("DELETE FROM app_port_day WHERE day<?1;", dayCut10);
     // 清理已不再被引用的应用/目标登记项（保留仍被引用的）。
-    Exec("DELETE FROM app WHERE id NOT IN (SELECT DISTINCT app_id FROM app_day);");
-    Exec("DELETE FROM target WHERE id NOT IN (SELECT DISTINCT target_id FROM target_day);");
+    Exec("DELETE FROM app WHERE id NOT IN (SELECT DISTINCT app_id FROM app_day)"
+         " AND id NOT IN (SELECT DISTINCT app_id FROM app_target_day);");
+    Exec("DELETE FROM target WHERE id NOT IN (SELECT DISTINCT target_id FROM target_day)"
+         " AND id NOT IN (SELECT DISTINCT target_id FROM app_target_day);");
     Exec("COMMIT;");
     appIds_.clear();
     targetIds_.clear();
@@ -679,20 +854,24 @@ bool HistoryDb::QueryAppDays(const std::string& ident, int days,
     return true;
 }
 
-bool HistoryDb::QueryAppTotals(int limit, std::vector<HistoryAppTotal>* out) const {
+bool HistoryDb::QueryAppTotals(int limit, Period period, std::vector<HistoryAppTotal>* out) {
     if (!out) return false;
     out->clear();
     if (!db_ || !schemaOk_) return false;
     if (limit < 1) limit = 1;
     if (limit > 1024) limit = 1024;
+    const std::int64_t sec = static_cast<std::int64_t>(std::time(nullptr));
+    const std::int64_t fromDay = PeriodStartDay(period, sec);
+    const std::int64_t today = LocalDayKey(sec);
     Stmt q(db_,
            "SELECT a.name, a.path, COALESCE(SUM(d.rx),0), COALESCE(SUM(d.tx),0),"
            " COALESCE(SUM(d.denied),0), COALESCE(MAX(d.day),0),"
-           " COALESCE((SELECT d2.top_port FROM app_day d2 WHERE d2.app_id=d.app_id"
+           " COALESCE((SELECT d2.top_port FROM app_day d2 WHERE d2.app_id=d.app_id AND d2.day>=?2"
            " ORDER BY d2.day DESC LIMIT 1),0)"
-           " FROM app_day d JOIN app a ON a.id=d.app_id"
+           " FROM app_day d JOIN app a ON a.id=d.app_id WHERE d.day>=?2"
            " GROUP BY d.app_id ORDER BY SUM(d.rx+d.tx) DESC LIMIT ?1");
     q.BindI64(1, limit);
+    q.BindI64(2, fromDay);
     while (q.Step()) {
         HistoryAppTotal t;
         t.name = q.ColText(0);
@@ -705,23 +884,59 @@ bool HistoryDb::QueryAppTotals(int limit, std::vector<HistoryAppTotal>* out) con
         t.topPort = (port > 0 && port <= 65535) ? static_cast<std::uint16_t>(port) : 0;
         out->push_back(std::move(t));
     }
+    // 合并尚未落盘的当前分钟增量。
+    for (const auto& kv : pendingApps_) {
+        const EntDelta& e = kv.second;
+        const std::string key = LowerCopy(e.path.empty() ? e.name : e.path);
+        bool found = false;
+        for (HistoryAppTotal& t : *out) {
+            if (LowerCopy(t.path.empty() ? t.name : t.path) != key) continue;
+            t.rx += e.rx;
+            t.tx += e.tx;
+            t.denied += e.denied;
+            if (e.port != 0) t.topPort = e.port;
+            if (t.lastDay < today) t.lastDay = today;
+            found = true;
+            break;
+        }
+        if (!found) {
+            HistoryAppTotal t;
+            t.name = e.name;
+            t.path = e.path;
+            t.rx = e.rx;
+            t.tx = e.tx;
+            t.denied = e.denied;
+            t.topPort = e.port;
+            t.lastDay = today;
+            out->push_back(std::move(t));
+        }
+    }
+    std::sort(out->begin(), out->end(), [](const HistoryAppTotal& a, const HistoryAppTotal& b) {
+        return (a.rx + a.tx) > (b.rx + b.tx);
+    });
+    if (static_cast<int>(out->size()) > limit) out->resize(static_cast<std::size_t>(limit));
     return true;
 }
 
-bool HistoryDb::QueryTargetTotals(int limit, std::vector<HistoryTargetTotal>* out) const {
+bool HistoryDb::QueryTargetTotals(int limit, Period period,
+                                  std::vector<HistoryTargetTotal>* out) {
     if (!out) return false;
     out->clear();
     if (!db_ || !schemaOk_) return false;
     if (limit < 1) limit = 1;
     if (limit > 1024) limit = 1024;
+    const std::int64_t sec = static_cast<std::int64_t>(std::time(nullptr));
+    const std::int64_t fromDay = PeriodStartDay(period, sec);
+    const std::int64_t today = LocalDayKey(sec);
     Stmt q(db_,
            "SELECT t.ip, t.host, COALESCE(SUM(d.rx),0), COALESCE(SUM(d.tx),0),"
            " COALESCE(SUM(d.denied),0), COALESCE(MAX(d.day),0),"
            " COALESCE((SELECT d2.top_port FROM target_day d2 WHERE d2.target_id=d.target_id"
-           " ORDER BY d2.day DESC LIMIT 1),0)"
-           " FROM target_day d JOIN target t ON t.id=d.target_id"
+           " AND d2.day>=?2 ORDER BY d2.day DESC LIMIT 1),0)"
+           " FROM target_day d JOIN target t ON t.id=d.target_id WHERE d.day>=?2"
            " GROUP BY d.target_id ORDER BY SUM(d.rx+d.tx) DESC LIMIT ?1");
     q.BindI64(1, limit);
+    q.BindI64(2, fromDay);
     while (q.Step()) {
         HistoryTargetTotal t;
         t.ip = q.ColText(0);
@@ -734,6 +949,448 @@ bool HistoryDb::QueryTargetTotals(int limit, std::vector<HistoryTargetTotal>* ou
         t.topPort = (port > 0 && port <= 65535) ? static_cast<std::uint16_t>(port) : 0;
         out->push_back(std::move(t));
     }
+    for (const auto& kv : pendingTargets_) {
+        const EntDelta& e = kv.second;
+        bool found = false;
+        for (HistoryTargetTotal& t : *out) {
+            if (t.ip != kv.first) continue;
+            t.rx += e.rx;
+            t.tx += e.tx;
+            t.denied += e.denied;
+            if (e.port != 0) t.topPort = e.port;
+            if (t.lastDay < today) t.lastDay = today;
+            found = true;
+            break;
+        }
+        if (!found) {
+            HistoryTargetTotal t;
+            t.ip = kv.first;
+            t.host = e.host;
+            t.rx = e.rx;
+            t.tx = e.tx;
+            t.denied = e.denied;
+            t.topPort = e.port;
+            t.lastDay = today;
+            out->push_back(std::move(t));
+        }
+    }
+    std::sort(out->begin(), out->end(), [](const HistoryTargetTotal& a, const HistoryTargetTotal& b) {
+        return (a.rx + a.tx) > (b.rx + b.tx);
+    });
+    if (static_cast<int>(out->size()) > limit) out->resize(static_cast<std::size_t>(limit));
+    return true;
+}
+
+bool HistoryDb::QueryAppTotal(const std::string& ident, Period period, HistoryAppTotal* out) {
+    if (!out || ident.empty()) return false;
+    *out = HistoryAppTotal();
+    bool found = false;
+    if (db_ && schemaOk_) {
+        const std::int64_t sec = static_cast<std::int64_t>(std::time(nullptr));
+        const std::int64_t fromDay = PeriodStartDay(period, sec);
+        const std::int64_t today = LocalDayKey(sec);
+        const std::int64_t id = FindAppId(ident);
+        if (id != 0) {
+            Stmt q(db_,
+                   "SELECT a.name, a.path, COALESCE(SUM(d.rx),0), COALESCE(SUM(d.tx),0),"
+                   " COALESCE(SUM(d.denied),0), COALESCE(MAX(d.day),0),"
+                   " COALESCE((SELECT d2.top_port FROM app_day d2 WHERE d2.app_id=a.id AND d2.day>=?2"
+                   " ORDER BY d2.day DESC LIMIT 1),0)"
+                   " FROM app_day d JOIN app a ON a.id=d.app_id WHERE d.app_id=?1 AND d.day>=?2"
+                   " GROUP BY a.id LIMIT 1");
+            q.BindI64(1, id);
+            q.BindI64(2, fromDay);
+            if (q.Step()) {
+                out->name = q.ColText(0);
+                out->path = q.ColText(1);
+                out->rx = static_cast<std::uint64_t>(q.ColI64(2));
+                out->tx = static_cast<std::uint64_t>(q.ColI64(3));
+                out->denied = static_cast<std::uint64_t>(q.ColI64(4));
+                out->lastDay = q.ColI64(5);
+                const std::int64_t port = q.ColI64(6);
+                out->topPort = (port > 0 && port <= 65535) ? static_cast<std::uint16_t>(port) : 0;
+                found = true;
+            }
+        }
+        const std::string low = LowerCopy(ident);
+        for (const auto& kv : pendingApps_) {
+            const EntDelta& e = kv.second;
+            const std::string pkey = LowerCopy(e.path.empty() ? e.name : e.path);
+            if (pkey != low && LowerCopy(e.name) != low) continue;
+            if (!found) {
+                out->name = e.name;
+                out->path = e.path;
+                found = true;
+            }
+            out->rx += e.rx;
+            out->tx += e.tx;
+            out->denied += e.denied;
+            if (e.port != 0) out->topPort = e.port;
+            if (out->lastDay < today) out->lastDay = today;
+        }
+    }
+    return found;
+}
+
+bool HistoryDb::QueryTargetTotal(const std::string& ip, Period period, HistoryTargetTotal* out) {
+    if (!out || ip.empty()) return false;
+    *out = HistoryTargetTotal();
+    bool found = false;
+    if (db_ && schemaOk_) {
+        const std::int64_t sec = static_cast<std::int64_t>(std::time(nullptr));
+        const std::int64_t fromDay = PeriodStartDay(period, sec);
+        const std::int64_t today = LocalDayKey(sec);
+        const std::int64_t id = FindTargetId(ip);
+        if (id != 0) {
+            Stmt q(db_,
+                   "SELECT t.ip, t.host, COALESCE(SUM(d.rx),0), COALESCE(SUM(d.tx),0),"
+                   " COALESCE(SUM(d.denied),0), COALESCE(MAX(d.day),0),"
+                   " COALESCE((SELECT d2.top_port FROM target_day d2 WHERE d2.target_id=t.id"
+                   " AND d2.day>=?2 ORDER BY d2.day DESC LIMIT 1),0)"
+                   " FROM target_day d JOIN target t ON t.id=d.target_id"
+                   " WHERE d.target_id=?1 AND d.day>=?2 GROUP BY t.id LIMIT 1");
+            q.BindI64(1, id);
+            q.BindI64(2, fromDay);
+            if (q.Step()) {
+                out->ip = q.ColText(0);
+                out->host = q.ColText(1);
+                out->rx = static_cast<std::uint64_t>(q.ColI64(2));
+                out->tx = static_cast<std::uint64_t>(q.ColI64(3));
+                out->denied = static_cast<std::uint64_t>(q.ColI64(4));
+                out->lastDay = q.ColI64(5);
+                const std::int64_t port = q.ColI64(6);
+                out->topPort = (port > 0 && port <= 65535) ? static_cast<std::uint16_t>(port) : 0;
+                found = true;
+            }
+        }
+        auto it = pendingTargets_.find(ip);
+        if (it != pendingTargets_.end()) {
+            const EntDelta& e = it->second;
+            if (!found) {
+                out->ip = ip;
+                out->host = e.host;
+                found = true;
+            }
+            out->rx += e.rx;
+            out->tx += e.tx;
+            out->denied += e.denied;
+            if (e.port != 0) out->topPort = e.port;
+            if (out->lastDay < today) out->lastDay = today;
+        }
+    }
+    return found;
+}
+
+bool HistoryDb::QueryPortTotals(int limit, Period period, std::vector<HistoryPortTotal>* out) {
+    if (!out) return false;
+    out->clear();
+    if (!db_ || !schemaOk_) return false;
+    if (limit < 1) limit = 1;
+    if (limit > 256) limit = 256;
+    const std::int64_t sec = static_cast<std::int64_t>(std::time(nullptr));
+    const std::int64_t fromDay = PeriodStartDay(period, sec);
+    const std::int64_t today = LocalDayKey(sec);
+    Stmt q(db_,
+           "SELECT port, COALESCE(SUM(rx),0), COALESCE(SUM(tx),0), COALESCE(SUM(denied),0),"
+           " COALESCE(MAX(day),0),"
+           " COALESCE((SELECT COUNT(DISTINCT p.app_id) FROM app_port_day p"
+           " WHERE p.port=port_day.port AND p.day>=?2),0)"
+           " FROM port_day WHERE day>=?2 GROUP BY port ORDER BY SUM(rx+tx) DESC LIMIT ?1");
+    q.BindI64(1, limit);
+    q.BindI64(2, fromDay);
+    while (q.Step()) {
+        HistoryPortTotal t;
+        const std::int64_t port = q.ColI64(0);
+        t.port = (port > 0 && port <= 65535) ? static_cast<std::uint16_t>(port) : 0;
+        t.rx = static_cast<std::uint64_t>(q.ColI64(1));
+        t.tx = static_cast<std::uint64_t>(q.ColI64(2));
+        t.denied = static_cast<std::uint64_t>(q.ColI64(3));
+        t.lastDay = q.ColI64(4);
+        t.apps = static_cast<std::uint32_t>(q.ColI64(5));
+        out->push_back(t);
+    }
+    for (const auto& kv : pendingPorts_) {
+        const EntDelta& e = kv.second;
+        bool found = false;
+        for (HistoryPortTotal& t : *out) {
+            if (t.port != kv.first) continue;
+            t.rx += e.rx;
+            t.tx += e.tx;
+            t.denied += e.denied;
+            if (t.lastDay < today) t.lastDay = today;
+            found = true;
+            break;
+        }
+        if (!found) {
+            HistoryPortTotal t;
+            t.port = kv.first;
+            t.rx = e.rx;
+            t.tx = e.tx;
+            t.denied = e.denied;
+            t.apps = 1;
+            t.lastDay = today;
+            out->push_back(t);
+        }
+    }
+    std::sort(out->begin(), out->end(), [](const HistoryPortTotal& a, const HistoryPortTotal& b) {
+        return (a.rx + a.tx) > (b.rx + b.tx);
+    });
+    if (static_cast<int>(out->size()) > limit) out->resize(static_cast<std::size_t>(limit));
+    return true;
+}
+
+bool HistoryDb::QueryAppTargets(const std::string& ident, int limit, Period period,
+                                std::vector<HistoryPairTotal>* out) {
+    if (!out) return false;
+    out->clear();
+    if (ident.empty()) return false;
+    if (limit < 1) limit = 1;
+    if (limit > 512) limit = 512;
+    if (!db_ || !schemaOk_) return false;
+    const std::int64_t sec = static_cast<std::int64_t>(std::time(nullptr));
+    const std::int64_t fromDay = PeriodStartDay(period, sec);
+    const std::int64_t today = LocalDayKey(sec);
+    const std::int64_t aid = FindAppId(ident);
+    if (aid != 0) {
+        Stmt q(db_,
+               "SELECT t.ip, t.host, COALESCE(SUM(d.rx),0), COALESCE(SUM(d.tx),0),"
+               " COALESCE(SUM(d.denied),0), COALESCE(MAX(d.day),0),"
+               " COALESCE((SELECT d2.top_port FROM app_target_day d2 WHERE d2.app_id=d.app_id"
+               " AND d2.target_id=d.target_id AND d2.day>=?3 ORDER BY d2.day DESC LIMIT 1),0)"
+               " FROM app_target_day d JOIN target t ON t.id=d.target_id"
+               " WHERE d.app_id=?1 AND d.day>=?3 GROUP BY d.target_id"
+               " ORDER BY SUM(d.rx+d.tx) DESC LIMIT ?2");
+        q.BindI64(1, aid);
+        q.BindI64(2, limit);
+        q.BindI64(3, fromDay);
+        while (q.Step()) {
+            HistoryPairTotal t;
+            t.ip = q.ColText(0);
+            t.host = q.ColText(1);
+            t.rx = static_cast<std::uint64_t>(q.ColI64(2));
+            t.tx = static_cast<std::uint64_t>(q.ColI64(3));
+            t.denied = static_cast<std::uint64_t>(q.ColI64(4));
+            t.lastDay = q.ColI64(5);
+            const std::int64_t port = q.ColI64(6);
+            t.topPort = (port > 0 && port <= 65535) ? static_cast<std::uint16_t>(port) : 0;
+            out->push_back(std::move(t));
+        }
+    }
+    const std::string low = LowerCopy(ident);
+    for (const auto& kv : pendingPairs_) {
+        const PairDelta& e = kv.second;
+        if (LowerCopy(e.appPath.empty() ? e.appName : e.appPath) != low &&
+            LowerCopy(e.appName) != low && e.appKey != low)
+            continue;
+        bool found = false;
+        for (HistoryPairTotal& t : *out) {
+            if (t.ip != e.ip) continue;
+            t.rx += e.rx;
+            t.tx += e.tx;
+            t.denied += e.denied;
+            if (e.port != 0) t.topPort = e.port;
+            if (t.lastDay < today) t.lastDay = today;
+            found = true;
+            break;
+        }
+        if (!found) {
+            HistoryPairTotal t;
+            t.ip = e.ip;
+            t.host = e.host;
+            t.rx = e.rx;
+            t.tx = e.tx;
+            t.denied = e.denied;
+            t.topPort = e.port;
+            t.lastDay = today;
+            out->push_back(std::move(t));
+        }
+    }
+    std::sort(out->begin(), out->end(), [](const HistoryPairTotal& a, const HistoryPairTotal& b) {
+        return (a.rx + a.tx) > (b.rx + b.tx);
+    });
+    if (static_cast<int>(out->size()) > limit) out->resize(static_cast<std::size_t>(limit));
+    return true;
+}
+
+bool HistoryDb::QueryTargetApps(const std::string& ip, int limit, Period period,
+                                std::vector<HistoryAppRefTotal>* out) {
+    if (!out) return false;
+    out->clear();
+    if (ip.empty()) return false;
+    if (limit < 1) limit = 1;
+    if (limit > 512) limit = 512;
+    if (!db_ || !schemaOk_) return false;
+    const std::int64_t sec = static_cast<std::int64_t>(std::time(nullptr));
+    const std::int64_t fromDay = PeriodStartDay(period, sec);
+    const std::int64_t today = LocalDayKey(sec);
+    const std::int64_t tid = FindTargetId(ip);
+    if (tid != 0) {
+        Stmt q(db_,
+               "SELECT a.name, a.path, COALESCE(SUM(d.rx),0), COALESCE(SUM(d.tx),0),"
+               " COALESCE(SUM(d.denied),0), COALESCE(MAX(d.day),0),"
+               " COALESCE((SELECT d2.top_port FROM app_target_day d2 WHERE d2.app_id=d.app_id"
+               " AND d2.target_id=d.target_id AND d2.day>=?3 ORDER BY d2.day DESC LIMIT 1),0)"
+               " FROM app_target_day d JOIN app a ON a.id=d.app_id"
+               " WHERE d.target_id=?1 AND d.day>=?3 GROUP BY d.app_id"
+               " ORDER BY SUM(d.rx+d.tx) DESC LIMIT ?2");
+        q.BindI64(1, tid);
+        q.BindI64(2, limit);
+        q.BindI64(3, fromDay);
+        while (q.Step()) {
+            HistoryAppRefTotal t;
+            t.name = q.ColText(0);
+            t.path = q.ColText(1);
+            t.rx = static_cast<std::uint64_t>(q.ColI64(2));
+            t.tx = static_cast<std::uint64_t>(q.ColI64(3));
+            t.denied = static_cast<std::uint64_t>(q.ColI64(4));
+            t.lastDay = q.ColI64(5);
+            const std::int64_t port = q.ColI64(6);
+            t.topPort = (port > 0 && port <= 65535) ? static_cast<std::uint16_t>(port) : 0;
+            out->push_back(std::move(t));
+        }
+    }
+    for (const auto& kv : pendingPairs_) {
+        const PairDelta& e = kv.second;
+        if (e.ip != ip) continue;
+        bool found = false;
+        for (HistoryAppRefTotal& t : *out) {
+            if (LowerCopy(t.path.empty() ? t.name : t.path) !=
+                LowerCopy(e.appPath.empty() ? e.appName : e.appPath))
+                continue;
+            t.rx += e.rx;
+            t.tx += e.tx;
+            t.denied += e.denied;
+            if (e.port != 0) t.topPort = e.port;
+            if (t.lastDay < today) t.lastDay = today;
+            found = true;
+            break;
+        }
+        if (!found) {
+            HistoryAppRefTotal t;
+            t.name = e.appName;
+            t.path = e.appPath;
+            t.rx = e.rx;
+            t.tx = e.tx;
+            t.denied = e.denied;
+            t.topPort = e.port;
+            t.lastDay = today;
+            out->push_back(std::move(t));
+        }
+    }
+    std::sort(out->begin(), out->end(), [](const HistoryAppRefTotal& a, const HistoryAppRefTotal& b) {
+        return (a.rx + a.tx) > (b.rx + b.tx);
+    });
+    if (static_cast<int>(out->size()) > limit) out->resize(static_cast<std::size_t>(limit));
+    return true;
+}
+
+bool HistoryDb::QueryAppPorts(const std::string& ident, int limit, Period period,
+                              std::vector<HistoryPortBytes>* out) {
+    if (!out) return false;
+    out->clear();
+    if (ident.empty()) return false;
+    if (limit < 1) limit = 1;
+    if (limit > 64) limit = 64;
+    if (!db_ || !schemaOk_) return false;
+    const std::int64_t sec = static_cast<std::int64_t>(std::time(nullptr));
+    const std::int64_t fromDay = PeriodStartDay(period, sec);
+    const std::int64_t aid = FindAppId(ident);
+    if (aid != 0) {
+        Stmt q(db_,
+               "SELECT port, COALESCE(SUM(rx+tx),0), COALESCE(SUM(denied),0) FROM app_port_day"
+               " WHERE app_id=?1 AND day>=?3 GROUP BY port ORDER BY SUM(rx+tx) DESC LIMIT ?2");
+        q.BindI64(1, aid);
+        q.BindI64(2, limit);
+        q.BindI64(3, fromDay);
+        while (q.Step()) {
+            HistoryPortBytes t;
+            const std::int64_t port = q.ColI64(0);
+            t.port = (port > 0 && port <= 65535) ? static_cast<std::uint16_t>(port) : 0;
+            t.rx = static_cast<std::uint64_t>(q.ColI64(1));
+            t.denied = static_cast<std::uint64_t>(q.ColI64(2));
+            out->push_back(t);
+        }
+    }
+    const std::string low = LowerCopy(ident);
+    for (const auto& kv : pendingAppPorts_) {
+        const AppPortDelta& e = kv.second;
+        if (LowerCopy(e.appPath.empty() ? e.appName : e.appPath) != low &&
+            LowerCopy(e.appName) != low && e.appKey != low)
+            continue;
+        bool found = false;
+        for (HistoryPortBytes& t : *out) {
+            if (t.port != e.port) continue;
+            t.rx += e.rx + e.tx;
+            t.denied += e.denied;
+            found = true;
+            break;
+        }
+        if (!found) {
+            HistoryPortBytes t;
+            t.port = e.port;
+            t.rx = e.rx + e.tx;
+            t.denied = e.denied;
+            out->push_back(t);
+        }
+    }
+    std::sort(out->begin(), out->end(), [](const HistoryPortBytes& a, const HistoryPortBytes& b) {
+        return (a.rx + a.tx) > (b.rx + b.tx);
+    });
+    if (static_cast<int>(out->size()) > limit) out->resize(static_cast<std::size_t>(limit));
+    return true;
+}
+
+bool HistoryDb::QueryTargetPorts(const std::string& ip, int limit, Period period,
+                                 std::vector<HistoryPortBytes>* out) {
+    if (!out) return false;
+    out->clear();
+    if (ip.empty()) return false;
+    if (limit < 1) limit = 1;
+    if (limit > 64) limit = 64;
+    if (!db_ || !schemaOk_) return false;
+    const std::int64_t sec = static_cast<std::int64_t>(std::time(nullptr));
+    const std::int64_t fromDay = PeriodStartDay(period, sec);
+    const std::int64_t tid = FindTargetId(ip);
+    if (tid != 0) {
+        Stmt q(db_,
+               "SELECT top_port, COALESCE(SUM(rx+tx),0), COALESCE(SUM(denied),0)"
+               " FROM app_target_day WHERE target_id=?1 AND day>=?3 AND top_port<>0"
+               " GROUP BY top_port ORDER BY SUM(rx+tx) DESC LIMIT ?2");
+        q.BindI64(1, tid);
+        q.BindI64(2, limit);
+        q.BindI64(3, fromDay);
+        while (q.Step()) {
+            HistoryPortBytes t;
+            const std::int64_t port = q.ColI64(0);
+            t.port = (port > 0 && port <= 65535) ? static_cast<std::uint16_t>(port) : 0;
+            t.rx = static_cast<std::uint64_t>(q.ColI64(1));
+            t.denied = static_cast<std::uint64_t>(q.ColI64(2));
+            out->push_back(t);
+        }
+    }
+    for (const auto& kv : pendingPairs_) {
+        const PairDelta& e = kv.second;
+        if (e.ip != ip || e.port == 0) continue;
+        bool found = false;
+        for (HistoryPortBytes& t : *out) {
+            if (t.port != e.port) continue;
+            t.rx += e.rx + e.tx;
+            t.denied += e.denied;
+            found = true;
+            break;
+        }
+        if (!found) {
+            HistoryPortBytes t;
+            t.port = e.port;
+            t.rx = e.rx + e.tx;
+            t.denied = e.denied;
+            out->push_back(t);
+        }
+    }
+    std::sort(out->begin(), out->end(), [](const HistoryPortBytes& a, const HistoryPortBytes& b) {
+        return (a.rx + a.tx) > (b.rx + b.tx);
+    });
+    if (static_cast<int>(out->size()) > limit) out->resize(static_cast<std::size_t>(limit));
     return true;
 }
 

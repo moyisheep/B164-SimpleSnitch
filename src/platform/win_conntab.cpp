@@ -13,6 +13,7 @@
 #include <iphlpapi.h>
 
 #include <cstdio>
+#include <cstring>
 #include <unordered_map>
 #include <vector>
 
@@ -90,6 +91,75 @@ std::string QueryName(std::uint32_t pid) {
     return name;
 }
 
+// 把 IPv6 表里的 16 字节地址转成统一 IpAddr；IPv4-mapped（::ffff:a.b.c.d）归一成 v4。
+IpAddr FromV6Bytes(const UCHAR* b) {
+    IpAddr a;
+    a.v6 = 1;
+    std::memcpy(a.b, b, 16);
+    bool mapped = true;
+    for (int i = 0; i < 10; ++i)
+        if (a.b[i] != 0) mapped = false;
+    if (mapped && a.b[10] == 0xFF && a.b[11] == 0xFF) {
+        IpAddr v4;
+        v4.v6 = 0;
+        std::memcpy(v4.b, a.b + 12, 4);
+        return v4;
+    }
+    return a;
+}
+
+bool PollV4(std::vector<ConnRow>* rows) {
+    ULONG len = 0;
+    DWORD r = GetExtendedTcpTable(nullptr, &len, FALSE, AF_INET, TCP_TABLE_OWNER_PID_ALL, 0);
+    if (r != ERROR_INSUFFICIENT_BUFFER && r != NO_ERROR) return false;
+    if (len == 0 || len > (16u << 20)) return false;
+    std::vector<unsigned char> buf(len);
+    r = GetExtendedTcpTable(buf.data(), &len, FALSE, AF_INET, TCP_TABLE_OWNER_PID_ALL, 0);
+    if (r != NO_ERROR) return false;
+    const MIB_TCPTABLE_OWNER_PID* t = reinterpret_cast<const MIB_TCPTABLE_OWNER_PID*>(buf.data());
+    if (t->dwNumEntries > 65536u) return false;
+    for (ULONG i = 0; i < t->dwNumEntries; ++i) {
+        const MIB_TCPROW_OWNER_PID& e = t->table[i];
+        if (e.dwState == MIB_TCP_STATE_LISTEN) continue;  // 监听套接字不是"连接"
+        if (rows->size() >= kMaxRows) break;
+        ConnRow c;
+        c.pid = e.dwOwningPid;
+        c.laddr = IpAddr::FromV4(Ntohl(e.dwLocalAddr));
+        c.lport = Ntohs(e.dwLocalPort);
+        c.raddr = IpAddr::FromV4(Ntohl(e.dwRemoteAddr));
+        c.rport = Ntohs(e.dwRemotePort);
+        c.state = static_cast<std::uint8_t>(e.dwState);
+        rows->push_back(c);
+    }
+    return true;
+}
+
+bool PollV6(std::vector<ConnRow>* rows) {
+    ULONG len = 0;
+    DWORD r = GetExtendedTcpTable(nullptr, &len, FALSE, AF_INET6, TCP_TABLE_OWNER_PID_ALL, 0);
+    if (r != ERROR_INSUFFICIENT_BUFFER && r != NO_ERROR) return false;
+    if (len == 0 || len > (32u << 20)) return false;
+    std::vector<unsigned char> buf(len);
+    r = GetExtendedTcpTable(buf.data(), &len, FALSE, AF_INET6, TCP_TABLE_OWNER_PID_ALL, 0);
+    if (r != NO_ERROR) return false;
+    const MIB_TCP6TABLE_OWNER_PID* t = reinterpret_cast<const MIB_TCP6TABLE_OWNER_PID*>(buf.data());
+    if (t->dwNumEntries > 65536u) return false;
+    for (ULONG i = 0; i < t->dwNumEntries; ++i) {
+        const MIB_TCP6ROW_OWNER_PID& e = t->table[i];
+        if (e.dwState == MIB_TCP_STATE_LISTEN) continue;
+        if (rows->size() >= kMaxRows) break;
+        ConnRow c;
+        c.pid = e.dwOwningPid;
+        c.laddr = FromV6Bytes(e.ucLocalAddr);
+        c.lport = Ntohs(e.dwLocalPort);
+        c.raddr = FromV6Bytes(e.ucRemoteAddr);
+        c.rport = Ntohs(e.dwRemotePort);
+        c.state = static_cast<std::uint8_t>(e.dwState);
+        rows->push_back(c);
+    }
+    return true;
+}
+
 }  // namespace
 
 const char* TcpStateName(std::uint8_t s) {
@@ -110,31 +180,11 @@ const char* TcpStateName(std::uint8_t s) {
 
 bool PollConnTable(std::vector<ConnRow>* out) {
     if (out == nullptr) return false;
-    ULONG len = 0;
-    DWORD r = GetExtendedTcpTable(nullptr, &len, FALSE, AF_INET, TCP_TABLE_OWNER_PID_ALL, 0);
-    if (r != ERROR_INSUFFICIENT_BUFFER && r != NO_ERROR) return false;
-    if (len == 0 || len > (16u << 20)) return false;
-    std::vector<unsigned char> buf(len);
-    r = GetExtendedTcpTable(buf.data(), &len, FALSE, AF_INET, TCP_TABLE_OWNER_PID_ALL, 0);
-    if (r != NO_ERROR) return false;
-    const MIB_TCPTABLE_OWNER_PID* t = reinterpret_cast<const MIB_TCPTABLE_OWNER_PID*>(buf.data());
-    if (t->dwNumEntries > 65536u) return false;
-
     std::vector<ConnRow> rows;
-    rows.reserve(t->dwNumEntries < kMaxRows ? t->dwNumEntries : kMaxRows);
-    for (ULONG i = 0; i < t->dwNumEntries; ++i) {
-        const MIB_TCPROW_OWNER_PID& e = t->table[i];
-        if (e.dwState == MIB_TCP_STATE_LISTEN) continue;  // 监听套接字不是"连接"
-        if (rows.size() >= kMaxRows) break;
-        ConnRow c;
-        c.pid = e.dwOwningPid;
-        c.laddr = Ntohl(e.dwLocalAddr);
-        c.lport = Ntohs(e.dwLocalPort);
-        c.raddr = Ntohl(e.dwRemoteAddr);
-        c.rport = Ntohs(e.dwRemotePort);
-        c.state = static_cast<std::uint8_t>(e.dwState);
-        rows.push_back(c);
-    }
+    rows.reserve(256);
+    const bool ok4 = PollV4(&rows);
+    PollV6(&rows);  // IPv6 失败不影响 v4 结果
+    if (!ok4 && rows.empty()) return false;
     // 进程名解析放在整表读完后做：缓存未命中时要开句柄，不能在持有表缓冲时逐行查。
     for (std::size_t i = 0; i < rows.size(); ++i) rows[i].name = QueryName(rows[i].pid);
     out->swap(rows);

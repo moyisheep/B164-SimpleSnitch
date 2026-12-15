@@ -14,9 +14,9 @@ namespace ssn {
 struct ConnRow {
     std::uint32_t pid = 0;
     Protocol proto = Protocol::Tcp;
-    Ipv4 laddr = 0;
+    IpAddr laddr;
     std::uint16_t lport = 0;
-    Ipv4 raddr = 0;
+    IpAddr raddr;
     std::uint16_t rport = 0;
     std::uint8_t state = 0;  // MIB_TCP_STATE 原值
     std::string name;        // 进程名（基名）；取不到为空
