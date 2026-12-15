@@ -42,6 +42,23 @@ struct HistorySummary {
     std::uint64_t appRows = 0, targetRows = 0, portRows = 0;
 };
 
+// 历史库里的累计条目（应用 / 目标 IP），用于应用页与目标页展示跨重启的历史记录。
+struct HistoryAppTotal {
+    std::string name;
+    std::string path;
+    std::uint64_t rx = 0, tx = 0, denied = 0;
+    std::int64_t lastDay = 0;
+    std::uint16_t topPort = 0;
+};
+
+struct HistoryTargetTotal {
+    std::string ip;
+    std::string host;
+    std::uint64_t rx = 0, tx = 0, denied = 0;
+    std::int64_t lastDay = 0;
+    std::uint16_t topPort = 0;
+};
+
 class HistoryDb {
 public:
     HistoryDb();
@@ -67,10 +84,12 @@ public:
     // 按应用查询最近 days 天（ident 可为路径或 exe 名）。
     bool QueryAppDays(const std::string& ident, int days, std::vector<HistoryDayPoint>* out) const;
 
+    // 历史累计 Top N 应用 / 目标（按 rx+tx 降序）。
+    bool QueryAppTotals(int limit, std::vector<HistoryAppTotal>* out) const;
+    bool QueryTargetTotals(int limit, std::vector<HistoryTargetTotal>* out) const;
+
     // 用 SQLite 在线备份 API 导出一致性快照（备份用）。
     bool SnapshotTo(const std::string& file, std::string* err) const;
-    // 重新打开（恢复备份后调用）。
-    bool Reopen(std::string* err);
 
     static std::int64_t LocalDayKey(std::int64_t unixSec);
 

@@ -166,12 +166,6 @@ void HistoryDb::Close() {
     started_ = false;
 }
 
-bool HistoryDb::Reopen(std::string* err) {
-    const std::string f = file_;
-    Close();
-    return Open(f, err);
-}
-
 std::int64_t HistoryDb::AppId(const std::string& path, const std::string& name) {
     std::string key = path.empty() ? name : path;
     for (char& c : key)
@@ -682,6 +676,64 @@ bool HistoryDb::QueryAppDays(const std::string& ident, int days,
         out->push_back(p);
     }
     std::reverse(out->begin(), out->end());
+    return true;
+}
+
+bool HistoryDb::QueryAppTotals(int limit, std::vector<HistoryAppTotal>* out) const {
+    if (!out) return false;
+    out->clear();
+    if (!db_ || !schemaOk_) return false;
+    if (limit < 1) limit = 1;
+    if (limit > 1024) limit = 1024;
+    Stmt q(db_,
+           "SELECT a.name, a.path, COALESCE(SUM(d.rx),0), COALESCE(SUM(d.tx),0),"
+           " COALESCE(SUM(d.denied),0), COALESCE(MAX(d.day),0),"
+           " COALESCE((SELECT d2.top_port FROM app_day d2 WHERE d2.app_id=d.app_id"
+           " ORDER BY d2.day DESC LIMIT 1),0)"
+           " FROM app_day d JOIN app a ON a.id=d.app_id"
+           " GROUP BY d.app_id ORDER BY SUM(d.rx+d.tx) DESC LIMIT ?1");
+    q.BindI64(1, limit);
+    while (q.Step()) {
+        HistoryAppTotal t;
+        t.name = q.ColText(0);
+        t.path = q.ColText(1);
+        t.rx = static_cast<std::uint64_t>(q.ColI64(2));
+        t.tx = static_cast<std::uint64_t>(q.ColI64(3));
+        t.denied = static_cast<std::uint64_t>(q.ColI64(4));
+        t.lastDay = q.ColI64(5);
+        const std::int64_t port = q.ColI64(6);
+        t.topPort = (port > 0 && port <= 65535) ? static_cast<std::uint16_t>(port) : 0;
+        out->push_back(std::move(t));
+    }
+    return true;
+}
+
+bool HistoryDb::QueryTargetTotals(int limit, std::vector<HistoryTargetTotal>* out) const {
+    if (!out) return false;
+    out->clear();
+    if (!db_ || !schemaOk_) return false;
+    if (limit < 1) limit = 1;
+    if (limit > 1024) limit = 1024;
+    Stmt q(db_,
+           "SELECT t.ip, t.host, COALESCE(SUM(d.rx),0), COALESCE(SUM(d.tx),0),"
+           " COALESCE(SUM(d.denied),0), COALESCE(MAX(d.day),0),"
+           " COALESCE((SELECT d2.top_port FROM target_day d2 WHERE d2.target_id=d.target_id"
+           " ORDER BY d2.day DESC LIMIT 1),0)"
+           " FROM target_day d JOIN target t ON t.id=d.target_id"
+           " GROUP BY d.target_id ORDER BY SUM(d.rx+d.tx) DESC LIMIT ?1");
+    q.BindI64(1, limit);
+    while (q.Step()) {
+        HistoryTargetTotal t;
+        t.ip = q.ColText(0);
+        t.host = q.ColText(1);
+        t.rx = static_cast<std::uint64_t>(q.ColI64(2));
+        t.tx = static_cast<std::uint64_t>(q.ColI64(3));
+        t.denied = static_cast<std::uint64_t>(q.ColI64(4));
+        t.lastDay = q.ColI64(5);
+        const std::int64_t port = q.ColI64(6);
+        t.topPort = (port > 0 && port <= 65535) ? static_cast<std::uint16_t>(port) : 0;
+        out->push_back(std::move(t));
+    }
     return true;
 }
 

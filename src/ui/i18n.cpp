@@ -120,6 +120,8 @@ const std::unordered_map<std::string, const char*>& Dict() {
         { " 个程序 · 活动连接 ", " apps · active conns " },
         { " · 目标 ", " · targets " },
         { " · 点击行查看详情", " · click a row for details" },
+        { " · 含历史累计 · 点击行查看详情", " · incl. history · click a row for details" },
+        { "历史累计", "Historical total" },
         { "程序", "Program" },
         { "需要管理员权限或已安装后台服务，流量统计才可用", "Administrator rights or the background service are required for traffic stats" },
         { "← 返回", "← Back" },

@@ -355,6 +355,7 @@ int main(int argc, char** argv) {
         case SDL_EVENT_MOUSE_BUTTON_UP:
             if (e.button.button == SDL_BUTTON_LEFT) {
                 app.OnMouseUp(e.button.x / scale, e.button.y / scale);
+                lastInputMs = SDL_GetTicks();
                 dirty = true;
             }
             break;

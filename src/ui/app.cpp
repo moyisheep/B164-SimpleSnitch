@@ -1483,14 +1483,7 @@ void App::RenderSidebar(Painter& p, float w, float h) {
     for (int i = 0; i < 7; ++i) {
         const float y = 90.0f + i * 44.0f;
         const float x = 12.0f, ww = ui::kSidebarW - 24.0f, hh = 38.0f;
-        const bool active = (page_ == i);
-        const bool hit = Hover(x, y, ww, hh);
-        if (active) {
-            p.FillRoundRect(x, y, ww, hh, 9.0f, kSurface2);
-            p.FillRoundRect(x, y + 10.0f, 3.0f, 18.0f, 1.5f, kAccent);
-        } else if (hit) {
-            p.FillRoundRect(x, y, ww, hh, 9.0f, kCard);
-        }
+        // 先处理点击再取 active：点击当帧就切页并立即高亮，不等下一次重绘。
         if (Clickable(ui::kIdNav + i, x, y, ww, hh)) {
             if (page_ != i) {
                 page_ = i;
@@ -1500,6 +1493,15 @@ void App::RenderSidebar(Painter& p, float w, float h) {
                 modeOpen_ = false;
                 pageEnterTick_ = now_;
             }
+        }
+        const bool hit = Hover(x, y, ww, hh);
+        // 鼠标按下当帧即高亮目标项，松开时完成切页，避免"点了没反应"的迟滞感。
+        const bool active = (page_ == i) || (in_.mouseDown && hit && pressId_ == ui::kIdNav + i);
+        if (active) {
+            p.FillRoundRect(x, y, ww, hh, 9.0f, kSurface2);
+            p.FillRoundRect(x, y + 10.0f, 3.0f, 18.0f, 1.5f, kAccent);
+        } else if (hit) {
+            p.FillRoundRect(x, y, ww, hh, 9.0f, kCard);
         }
         const Color fg = active ? kText : (hit ? kText : kDim);
         DrawIcon(p, i, x + 24.0f, y + hh * 0.5f, active ? kAccent : fg);

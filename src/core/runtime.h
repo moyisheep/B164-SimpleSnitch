@@ -77,6 +77,10 @@ private:
     void PushDenyRules();
     void MaybeSave(std::uint64_t now);
     void InjectDemo(std::uint64_t now);
+    // 载入历史库中的跨重启应用/目标累计，用于应用页、目标页与详情页。
+    void LoadHistoryTotals();
+    const HistoryAppTotal* FindHistApp(const std::string& ident) const;
+    const HistoryTargetTotal* FindHistTarget(const std::string& ip) const;
 
     Config cfg_;
     Paths paths_;
@@ -92,6 +96,8 @@ private:
     std::unique_ptr<ITrafficSource> trafficSrc_;
     TrafficStore traffic_;
     HistoryDb history_;
+    std::vector<HistoryAppTotal> histApps_;
+    std::vector<HistoryTargetTotal> histTargets_;
     std::vector<ConnRow> conns_;
     std::vector<TrafficDelta> deltaScratch_;
 

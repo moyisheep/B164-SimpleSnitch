@@ -1,5 +1,6 @@
 #include "runtime.h"
 
+#include <algorithm>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
@@ -48,6 +49,12 @@ void CopyStr(char* dst, std::size_t cap, const std::string& s) {
 std::string BaseName(const std::string& path) {
     const std::size_t pos = path.find_last_of("\\/");
     return (pos == std::string::npos) ? path : path.substr(pos + 1);
+}
+
+std::string LowerKey(std::string s) {
+    for (char& c : s)
+        if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
+    return s;
 }
 
 std::string FmtIp(Ipv4 ip) {
@@ -178,8 +185,10 @@ bool Runtime::Init(const std::string& cliHome, bool demo) {
         std::string herr;
         if (!history_.Open((std::filesystem::path(paths_.root) / "history.db").string(), &herr))
             SSN_LOGW("history db open failed: %s", herr.c_str());
-        else
+        else {
             SSN_LOGI("history db ready file=%s", history_.File().c_str());
+            LoadHistoryTotals();
+        }
     }
     if (!demo_) {
         trafficSrc_ = MakeTrafficSource();
@@ -460,6 +469,32 @@ void Runtime::InjectDemo(std::uint64_t now) {
     }
 }
 
+void Runtime::LoadHistoryTotals() {
+    histApps_.clear();
+    histTargets_.clear();
+    if (!history_.Ready()) return;
+    history_.QueryAppTotals(512, &histApps_);
+    history_.QueryTargetTotals(512, &histTargets_);
+    SSN_LOGI("history totals loaded apps=%zu targets=%zu", histApps_.size(), histTargets_.size());
+}
+
+const HistoryAppTotal* Runtime::FindHistApp(const std::string& ident) const {
+    const std::string key = LowerKey(ident);
+    if (key.empty()) return nullptr;
+    for (const HistoryAppTotal& h : histApps_) {
+        if (LowerKey(h.path) == key || LowerKey(h.name) == key) return &h;
+    }
+    return nullptr;
+}
+
+const HistoryTargetTotal* Runtime::FindHistTarget(const std::string& ip) const {
+    if (ip.empty()) return nullptr;
+    for (const HistoryTargetTotal& h : histTargets_) {
+        if (h.ip == ip) return &h;
+    }
+    return nullptr;
+}
+
 void Runtime::FillSnapshot(UiSnapshot* s, std::uint64_t now) {
     if (!s) return;
     std::memset(s, 0, sizeof(*s));
@@ -526,6 +561,40 @@ void Runtime::FillSnapshot(UiSnapshot* s, std::uint64_t now) {
 
     std::vector<TrafficAppRow> apps;
     traffic_.CollectApps(&apps);
+    if (!histApps_.empty()) {
+        // 合并跨重启的历史累计：本次会话出现过的应用在会话值上叠加历史值，
+        // 未出现的应用以历史值单独成行（速率/趋势为 0，仅展示累计流量）。
+        std::unordered_map<std::string, std::size_t> idx;
+        idx.reserve(apps.size() * 2 + 8);
+        for (std::size_t i = 0; i < apps.size(); ++i) {
+            idx[LowerKey(apps[i].path.empty() ? apps[i].name : apps[i].path)] = i;
+        }
+        for (const HistoryAppTotal& h : histApps_) {
+            const std::string key = LowerKey(h.path.empty() ? h.name : h.path);
+            auto it = idx.find(key);
+            if (it != idx.end()) {
+                TrafficAppRow& r = apps[it->second];
+                r.rx += h.rx;
+                r.tx += h.tx;
+                r.denied += h.denied;
+                if (r.topPort == 0) r.topPort = h.topPort;
+                if (r.name.empty()) r.name = h.name;
+                if (r.path.empty()) r.path = h.path;
+            } else {
+                TrafficAppRow r;
+                r.name = h.name;
+                r.path = h.path;
+                r.rx = h.rx;
+                r.tx = h.tx;
+                r.denied = h.denied;
+                r.topPort = h.topPort;
+                apps.push_back(std::move(r));
+            }
+        }
+        std::sort(apps.begin(), apps.end(), [](const TrafficAppRow& a, const TrafficAppRow& b) {
+            return (a.rx + a.tx) > (b.rx + b.tx);
+        });
+    }
     const std::size_t na = apps.size() < SNAP_APPS ? apps.size() : SNAP_APPS;
     s->appCount = static_cast<std::uint32_t>(na);
     for (std::size_t i = 0; i < na; ++i) {
@@ -555,6 +624,34 @@ void Runtime::FillSnapshot(UiSnapshot* s, std::uint64_t now) {
 
     std::vector<TrafficIpRow> ips;
     traffic_.CollectIps(&ips);
+    if (!histTargets_.empty()) {
+        std::unordered_map<std::string, std::size_t> idx;
+        idx.reserve(ips.size() * 2 + 8);
+        for (std::size_t i = 0; i < ips.size(); ++i) idx[ips[i].ip] = i;
+        for (const HistoryTargetTotal& h : histTargets_) {
+            auto it = idx.find(h.ip);
+            if (it != idx.end()) {
+                TrafficIpRow& r = ips[it->second];
+                r.rx += h.rx;
+                r.tx += h.tx;
+                r.denied += h.denied;
+                if (r.topPort == 0) r.topPort = h.topPort;
+                if (r.host.empty()) r.host = h.host;
+            } else {
+                TrafficIpRow r;
+                r.ip = h.ip;
+                r.host = h.host;
+                r.rx = h.rx;
+                r.tx = h.tx;
+                r.denied = h.denied;
+                r.topPort = h.topPort;
+                ips.push_back(std::move(r));
+            }
+        }
+        std::sort(ips.begin(), ips.end(), [](const TrafficIpRow& a, const TrafficIpRow& b) {
+            return (a.rx + a.tx) > (b.rx + b.tx);
+        });
+    }
     const std::size_t ni = ips.size() < SNAP_IPS ? ips.size() : SNAP_IPS;
     s->ipCount = static_cast<std::uint32_t>(ni);
     for (std::size_t i = 0; i < ni; ++i) {
@@ -733,6 +830,8 @@ bool Runtime::RestoreFrom(const std::string& file, std::string* msg) {
     dnsTick_ = 0;
     std::string herr;
     history_.Open(dbFile, &herr);
+    LoadHistoryTotals();
+    ResetStats();  // 历史累计已包含本次已落盘数据，清空会话避免重复计数
     if (msg) *msg = "已从备份恢复";
     SSN_LOGI("restore ok file=%s history=%d", file.c_str(), history_.Ready() ? 1 : 0);
     return true;
@@ -777,6 +876,8 @@ bool Runtime::ChangeDataDir(const std::string& newRoot, std::string* msg) {
         return false;
     }
     lastDnsCount_ = static_cast<std::size_t>(-1);
+    LoadHistoryTotals();
+    ResetStats();  // 历史累计已包含本次已落盘数据，清空会话避免重复计数
     if (msg) *msg = "数据目录已更改为 " + newPath.string();
     SSN_LOGI("data dir changed %s -> %s", oldRootStr.c_str(), newPath.string().c_str());
     return true;
@@ -785,10 +886,27 @@ bool Runtime::ChangeDataDir(const std::string& newRoot, std::string* msg) {
 std::string Runtime::AppDetailJson(const std::string& ident) {
     nlohmann::json j;
     TrafficAppDetail d;
-    if (!traffic_.AppDetail(ident, &d) || !d.found) {
+    const bool inSession = traffic_.AppDetail(ident, &d) && d.found;
+    const HistoryAppTotal* h = FindHistApp(ident);
+    if (!inSession && h == nullptr) {
         j["ok"] = false;
         j["kind"] = "app_detail";
         return j.dump();
+    }
+    if (!inSession) {
+        // 本次会话未出现、仅存在于历史库的应用。
+        d.found = true;
+        d.name = h->name.empty() ? BaseName(h->path) : h->name;
+        d.path = h->path;
+        d.rx = h->rx;
+        d.tx = h->tx;
+        d.denied = h->denied;
+    } else if (h != nullptr) {
+        d.rx += h->rx;
+        d.tx += h->tx;
+        d.denied += h->denied;
+        if (d.name.empty()) d.name = h->name;
+        if (d.path.empty()) d.path = h->path;
     }
     j["ok"] = true;
     j["kind"] = "app_detail";
@@ -839,6 +957,7 @@ std::string Runtime::AppDetailJson(const std::string& ident) {
     // 近 14 天历史（来自 SQLite）
     std::vector<HistoryDayPoint> hist;
     if (!d.path.empty()) history_.QueryAppDays(d.path, 14, &hist);
+    if (hist.empty() && !d.name.empty()) history_.QueryAppDays(d.name, 14, &hist);
     nlohmann::json hj = nlohmann::json::array();
     for (const HistoryDayPoint& p : hist) {
         nlohmann::json x;
@@ -854,10 +973,26 @@ std::string Runtime::AppDetailJson(const std::string& ident) {
 std::string Runtime::IpDetailJson(const std::string& ip) {
     nlohmann::json j;
     TrafficIpDetail d;
-    if (!traffic_.IpDetail(ip, &d) || !d.found) {
+    const bool inSession = traffic_.IpDetail(ip, &d) && d.found;
+    const HistoryTargetTotal* h = FindHistTarget(ip);
+    if (!inSession && h == nullptr) {
         j["ok"] = false;
         j["kind"] = "ip_detail";
         return j.dump();
+    }
+    if (!inSession) {
+        // 本次会话未出现、仅存在于历史库的目标 IP。
+        d.found = true;
+        d.ip = ip;
+        d.host = h->host;
+        d.rx = h->rx;
+        d.tx = h->tx;
+        d.denied = h->denied;
+    } else if (h != nullptr) {
+        d.rx += h->rx;
+        d.tx += h->tx;
+        d.denied += h->denied;
+        if (d.host.empty()) d.host = h->host;
     }
     j["ok"] = true;
     j["kind"] = "ip_detail";

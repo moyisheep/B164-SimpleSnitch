@@ -553,7 +553,7 @@ void App::RenderApps(Painter& p, float x, float y, float w, float h) {
     }
     p.DrawTextRight(Font::Small,
                     std::to_string(shown) + TR(" 个程序 · 活动连接 ") + FmtNum(liveSum) + TR(" · 目标 ") +
-                        FmtNum(model_.ips.size()) + TR(" · 点击行查看详情"),
+                        FmtNum(model_.ips.size()) + TR(" · 含历史累计 · 点击行查看详情"),
                     x + w, y + 10.0f, kFaint);
 
     const float ty = y + fieldH + 12.0f;
@@ -666,7 +666,7 @@ void App::RenderApps(Painter& p, float x, float y, float w, float h) {
             AppIcon(p, colX[0], ry + 9.0f, a.name);
             p.DrawText(Font::Medium, p.Fit(Font::Medium, a.name, nameW - 46.0f), colX[0] + 38.0f, ry + 4.0f,
                        kText);
-            std::string sub = "PID " + std::to_string(a.pid);
+            std::string sub = a.pid != 0 ? ("PID " + std::to_string(a.pid)) : TR("历史累计");
             if (!a.path.empty()) sub += " · " + a.path;
             p.DrawText(Font::Small, p.Fit(Font::Small, sub, nameW - 46.0f), colX[0] + 38.0f, ry + 25.0f,
                        kFaint);
@@ -762,7 +762,7 @@ void App::RenderAppDetail(Painter& p, float x, float y, float w, float h) {
     AppIcon(p, x + pad, cy + 22.0f, d.name.empty() ? detailKey_ : d.name, 46.0f);
     p.DrawText(Font::Title, p.Fit(Font::Title, d.name.empty() ? detailKey_ : d.name, w - 300.0f),
                x + pad + 60.0f, cy + 16.0f, kText);
-    std::string sub = "PID " + std::to_string(d.pid);
+    std::string sub = d.pid != 0 ? ("PID " + std::to_string(d.pid)) : std::string(TR("历史累计"));
     if (!d.path.empty()) sub += " · " + d.path;
     p.DrawText(Font::Small, p.Fit(Font::Small, sub, w - 300.0f), x + pad + 60.0f, cy + 48.0f, kFaint);
     p.DrawTextRight(Font::Medium, std::string("↓ ") + FmtRate(d.rxRate), x + w - pad, cy + 20.0f, kAccent);
@@ -953,7 +953,7 @@ void App::RenderTargets(Painter& p, float x, float y, float w, float h) {
     std::string summary = std::to_string(shown) + TR(" 个目标");
     if (model_.resolveHostnames) summary += std::string(TR(" · 已解析域名 ")) + std::to_string(resolved);
     else summary += TR(" · 域名解析已关闭");
-    summary += TR(" · 点击行查看详情");
+    summary += TR(" · 含历史累计 · 点击行查看详情");
     p.DrawTextRight(Font::Small, summary, x + w, y + 10.0f, kFaint);
 
     const float ty = y + fieldH + 12.0f;
