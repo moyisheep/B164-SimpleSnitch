@@ -152,13 +152,15 @@ void QuerySignature(const std::string& pathUtf8, std::string* out) {
         return;
     }
     if (store) {
-        // CertEnumCertificatesInStore 返回的证书归 store 所有，不能单独释放。
         PCCERT_CONTEXT c = CertEnumCertificatesInStore(store, nullptr);
         if (c) {
             wchar_t name[256];
             name[0] = L'\0';
             if (CertGetNameStringW(c, CERT_NAME_SIMPLE_DISPLAY_TYPE, 0, nullptr, name, 256) > 1)
                 *out = WToU8(name);
+            // CertEnumCertificatesInStore 返回的上下文引用计数已递增，必须显式释放，
+            // 否则每次签名查询都会泄漏一个证书上下文。
+            CertFreeCertificateContext(c);
         }
         CertCloseStore(store, 0);
     }

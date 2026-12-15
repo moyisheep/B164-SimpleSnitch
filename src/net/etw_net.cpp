@@ -34,6 +34,9 @@ constexpr wchar_t kSessionName[] = L"SimpleSnitchNetTrace";
 std::uint32_t Swap32(std::uint32_t v) {
     return ((v & 0xFFu) << 24) | ((v & 0xFF00u) << 8) | ((v >> 8) & 0xFF00u) | ((v >> 24) & 0xFFu);
 }
+std::uint16_t Swap16(std::uint16_t v) {
+    return static_cast<std::uint16_t>((v >> 8) | (v << 8));
+}
 
 std::vector<char> MakeProps() {
     const std::size_t nameBytes = (wcslen(kSessionName) + 1) * sizeof(wchar_t);
@@ -59,6 +62,8 @@ public:
     bool Start() override {
         if (running_.load(std::memory_order_acquire)) return true;
         err_.clear();
+        stopping_.store(false, std::memory_order_release);
+        traceFailed_.store(false, std::memory_order_release);
         // 清掉上次异常退出可能残留的同名会话。
         {
             std::vector<char> buf = MakeProps();
@@ -117,11 +122,18 @@ public:
             return false;
         }
         running_.store(true, std::memory_order_release);
-        th_ = std::thread([this]() { ProcessTrace(&trace_, 1, nullptr, nullptr); });
+        th_ = std::thread([this]() {
+            const ULONG rc = ProcessTrace(&trace_, 1, nullptr, nullptr);
+            // 正常 Stop 会让 ProcessTrace 返回取消类错误；只有非预期退出才记为故障。
+            if (rc != ERROR_SUCCESS && !stopping_.load(std::memory_order_acquire))
+                traceFailed_.store(true, std::memory_order_release);
+            running_.store(false, std::memory_order_release);
+        });
         return true;
     }
 
     void Stop() override {
+        stopping_.store(true, std::memory_order_release);
         const bool was = running_.exchange(false, std::memory_order_acq_rel);
         if (!was && session_ == 0) return;
         if (session_ != 0) {
@@ -139,7 +151,11 @@ public:
     }
 
     bool Running() const override { return running_.load(std::memory_order_acquire); }
-    const char* Error() const override { return err_.c_str(); }
+    const char* Error() const override {
+        if (traceFailed_.load(std::memory_order_acquire))
+            return "ProcessTrace 异常退出（ETW 实时采集已停止）";
+        return err_.c_str();
+    }
 
     std::size_t Drain(std::vector<TrafficDelta>* out) override {
         if (!out) return 0;
@@ -194,7 +210,8 @@ private:
             std::memcpy(&sport, p + 18, 2);
             d.raddr = IpAddr::FromV4(Swap32(send ? daddr : saddr));
         }
-        d.rport = send ? dport : sport;
+        // ETW 负载里的端口与地址同为网络字节序，需转主机序（与系统连接表一致）。
+        d.rport = Swap16(send ? dport : sport);
         d.bytes = size;
         ring_.TryPush(d);
     }
@@ -204,6 +221,8 @@ private:
     TRACEHANDLE trace_ = 0;
     std::thread th_;
     std::atomic<bool> running_{ false };
+    std::atomic<bool> stopping_{ false };
+    std::atomic<bool> traceFailed_{ false };
     std::string err_;
 };
 

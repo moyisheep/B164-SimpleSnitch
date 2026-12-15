@@ -326,6 +326,12 @@ bool Store::SaveConfig(const Config& c, const Paths& paths, std::string* err) {
 bool Store::LoadConfig(Config* c, const Paths& paths, std::string* err) {
     std::string text, rd;
     if (!ReadText(paths.configFile, &text, &rd)) {
+        // 主配置缺失（首次安装、被误删、写入中断）同样回退到 .bak 副本。
+        std::string bakText, brd;
+        if (ReadText(paths.configFile + ".bak", &bakText, &brd) && ConfigFromJson(bakText, c, &brd)) {
+            if (err) *err = "config.json 缺失，已从 config.json.bak 恢复";
+            return true;
+        }
         if (err && rd != "not found") *err = rd;
         return false;
     }
@@ -357,12 +363,13 @@ bool Store::AtomicWrite(const std::string& file, const std::string& text, std::s
     }
     fs::rename(tmp, target, ec);
     if (ec) {
-        // Windows 上目标已存在时 rename 会失败，删掉重试一次。
-        std::error_code d;
-        fs::remove(target, d);
+        // Windows 上目标已存在时 std::filesystem::rename 会失败。不要先删目标再重试：
+        // 一旦第二次 rename 也失败就会把唯一一份主配置弄丢。改为覆盖式复制，
+        // 失败时原文件仍保留。
         std::error_code ec2;
-        fs::rename(tmp, target, ec2);
-        if (ec2) { if (err) *err = "rename failed: " + file; return false; }
+        fs::copy_file(tmp, target, fs::copy_options::overwrite_existing, ec2);
+        if (ec2) { if (err) *err = "rename/copy failed: " + file; return false; }
+        fs::remove(tmp, ec);
     }
     return true;
 }

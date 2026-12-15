@@ -83,7 +83,11 @@ ImportStat Transfer::ParseImportJson(const std::string& text, RuleSet* set, bool
         root["kind"].get<std::string>() != kTransferKind) {
         st.Fail("文件类型不是 rules"); return st;
     }
-    const int fmt = root.contains("format") ? root["format"].get<int>() : 0;
+    int fmt = 0;
+    if (root.contains("format")) {
+        if (!root["format"].is_number_integer()) { st.Fail("格式版本无效"); return st; }
+        fmt = root["format"].get<int>();
+    }
     if (fmt < 1 || fmt > kTransferFormat) {
         st.Fail("格式版本不支持: " + std::to_string(fmt)); return st;
     }
@@ -104,6 +108,7 @@ ImportStat Transfer::ParseImportJson(const std::string& text, RuleSet* set, bool
         st.Fail("规则条数超上限 " + std::to_string(SSN_MAX_IMPORT_RULES)); return st;
     }
     if (payload.contains("format")) {
+        if (!payload["format"].is_number_integer()) { st.Fail("内层格式版本无效"); return st; }
         const int inner = payload["format"].get<int>();
         if (inner < 1 || inner > 1) { st.Fail("内层格式版本不支持"); return st; }
     }
@@ -118,8 +123,10 @@ ImportStat Transfer::ParseImportJson(const std::string& text, RuleSet* set, bool
     }
 
     std::set<std::string> existing;
+    std::size_t oldCount = 0;
     if (!replace) {
         const std::vector<Rule>& cur = set->Rules();
+        oldCount = cur.size();
         for (std::size_t i = 0; i < cur.size(); ++i) existing.insert(DupKey(cur[i]));
     } else {
         set->ClearRules();  // 组没有清空接口：旧组保留，见头文件注释
@@ -134,16 +141,17 @@ ImportStat Transfer::ParseImportJson(const std::string& text, RuleSet* set, bool
         // RulesFromJson 是追加语义：新条目都在旧长度之后，按 DupKey 回删。
         const std::size_t total = set->Rules().size();
         std::vector<std::uint64_t> drop;
-        for (std::size_t i = 0; i < total; ++i) {
+        // RulesFromJson 是追加语义：只检查新增区间，否则旧规则也会命中 existing 而被全删。
+        for (std::size_t i = oldCount; i < total; ++i) {
             const std::string k = DupKey(set->Rules()[i]);
             if (existing.count(k)) drop.push_back(set->Rules()[i].id);
-            else existing.insert(k);
+            else existing.insert(k);  // 导入文件内部自身的重复也只保留第一条
         }
         for (std::size_t i = 0; i < drop.size(); ++i) {
             if (set->RemoveRule(drop[i])) ++st.skippedDup;
         }
     }
-    st.added = rep.rulesLoaded - st.skippedDup;
+    st.added = rep.rulesLoaded > st.skippedDup ? rep.rulesLoaded - st.skippedDup : 0;
     SSN_LOGI("import added=%zu dup=%zu groups=%zu replace=%d", st.added, st.skippedDup,
              st.groupsAdded, replace ? 1 : 0);
     return st;

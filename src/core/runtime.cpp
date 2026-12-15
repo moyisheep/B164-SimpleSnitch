@@ -76,6 +76,43 @@ std::string BaseName(const std::string& path) {
     return (pos == std::string::npos) ? path : path.substr(pos + 1);
 }
 
+// 备份/恢复路径校验：服务端以 SYSTEM 运行而客户端只需 IU，路径由客户端提供，
+// 若不限制就能借 SYSTEM 权限覆盖系统文件/服务二进制实现提权（备份过程还会额外写
+// <path>.snap.tmp / <path>.dbsnap.tmp，SnapshotDb 甚至会先 remove 目标）。
+bool SafeBackupPath(const std::string& file, std::string* err) {
+    namespace fs = std::filesystem;
+    auto lower = [](std::string s) {
+        for (char& c : s)
+            if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
+        return s;
+    };
+    const fs::path p(file);
+    auto reject = [&](const char* why) -> bool {
+        if (err) *err = std::string("备份路径不安全：") + why;
+        return false;
+    };
+    if (!p.is_absolute()) return reject("需要绝对路径");
+    for (const auto& part : p)
+        if (part == "..") return reject("不允许包含 ..");
+    std::error_code ec;
+    const fs::path canon = fs::weakly_canonical(p, ec);
+    const std::string low = lower((ec ? p : canon).string());
+    static const char* const kBadDirs[] = {
+        "\\windows\\", "\\program files", "\\programdata\\", "\\system volume information",
+        "\\$recycle.bin", "\\recovery\\", "\\perflogs\\", "\\boot\\"
+    };
+    for (const char* d : kBadDirs)
+        if (low.find(d) != std::string::npos) return reject("不允许写入系统或程序目录");
+    const std::string ext = lower(p.extension().string());
+    static const char* const kBadExt[] = { ".exe", ".dll", ".sys", ".ocx", ".drv", ".msi",
+                                           ".bat", ".cmd", ".ps1", ".vbs", ".scr", ".tmp",
+                                           ".json", ".db", ".log", ".ini", ".lnk" };
+    for (const char* e : kBadExt)
+        if (ext == e) return reject("不允许覆盖可执行、配置或临时文件");
+    if (fs::is_directory(p, ec)) return reject("目标是目录");
+    return true;
+}
+
 std::string LowerKey(std::string s) {
     for (char& c : s)
         if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
@@ -1831,6 +1868,7 @@ bool Runtime::BackupTo(const std::string& file, std::string* msg) {
         if (msg) *msg = "备份路径为空";
         return false;
     }
+    if (!SafeBackupPath(file, msg)) return false;
     std::string snap;
     std::string err;
     const std::string snapFile = file + ".snap.tmp";
@@ -1853,6 +1891,7 @@ bool Runtime::RestoreFrom(const std::string& file, std::string* msg) {
         if (msg) *msg = "恢复路径为空";
         return false;
     }
+    if (!SafeBackupPath(file, msg)) return false;
     const std::string dbFile = (std::filesystem::path(paths_.root) / "history.db").string();
     history_.Close();
     std::string err;

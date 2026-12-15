@@ -187,6 +187,12 @@ public:
     void Loop(Runtime* rt, HANDLE stopEvent) {
         std::uint64_t lastSnap = 0;
         while (WaitForSingleObject(stopEvent, 0) != WAIT_OBJECT_0) {
+            // 客户端抢在 ConnectNamedPipe 之前连上时 ERROR_PIPE_CONNECTED 不会触发 evConnect_，
+            // 必须在此补做权限校验与 ArmRead，否则该连接绕过 ClientAllowed 且永远读不到命令。
+            if (immediateConnect_) {
+                immediateConnect_ = false;
+                OnConnected(rt);
+            }
             const std::uint64_t now = NowMs();
             rt->Tick(now);
             HANDLE waits[4] = { evConnect_, evRead_, evWrite_, stopEvent };
@@ -236,6 +242,19 @@ private:
             CloseHandle(pipe_);
             pipe_ = INVALID_HANDLE_VALUE;
         }
+        // 新句柄必须配套全新的重叠结构与事件：残留的 evRead_/evWrite_ 信号或旧 OVERLAPPED
+        // 会令 Loop 拿新句柄去取旧结果，反复触发重建。旧客户端待发数据也不应发给新连接。
+        ResetEvent(evConnect_);
+        ResetEvent(evRead_);
+        ResetEvent(evWrite_);
+        std::memset(&ovConnect_, 0, sizeof(ovConnect_));
+        std::memset(&ovRead_, 0, sizeof(ovRead_));
+        std::memset(&ovWrite_, 0, sizeof(ovWrite_));
+        ovConnect_.hEvent = evConnect_;
+        ovRead_.hEvent = evRead_;
+        ovWrite_.hEvent = evWrite_;
+        pendingReplies_.clear();
+        pendingRules_.clear();
         pipe_ = CreateNamedPipeW(kPipeName, PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED,
                                  PIPE_TYPE_MESSAGE | PIPE_READMODE_MESSAGE | PIPE_WAIT,
                                  PIPE_UNLIMITED_INSTANCES, kPipeOutBuf, kPipeInBuf, 0,
@@ -244,14 +263,13 @@ private:
             SSN_LOGE("CreateNamedPipe failed rc=%lu", static_cast<unsigned long>(GetLastError()));
             return;
         }
-        ResetEvent(evConnect_);
-        std::memset(&ovConnect_, 0, sizeof(ovConnect_));
-        ovConnect_.hEvent = evConnect_;
         const BOOL ok = ConnectNamedPipe(pipe_, &ovConnect_);
         connecting_ = true;
         if (ok || GetLastError() == ERROR_PIPE_CONNECTED) {
             connecting_ = false;
-            connected_ = true;
+            // 不在此直接置 connected_：交给 OnConnected 做 ClientAllowed 校验与 ArmRead。
+            // 构造函数无 Runtime 指针，由 Loop 首轮补做。
+            immediateConnect_ = true;
         }
     }
 
@@ -505,6 +523,7 @@ private:
     bool connecting_ = false;
     bool reading_ = false;
     bool writing_ = false;
+    bool immediateConnect_ = false;  // ERROR_PIPE_CONNECTED：Loop 首轮补做 OnConnected
     std::vector<unsigned char> rxBuf_;
     std::vector<unsigned char> txBuf_;
     PSECURITY_DESCRIPTOR sd_ = nullptr;
@@ -705,8 +724,15 @@ bool InstallService(std::string* err) {
     }
     std::error_code ec;
     std::filesystem::create_directories(std::filesystem::path(binDir), ec);
-    if (!HardenDirAcl(binDir))
-        SSN_LOGW("harden %s ACL failed rc=%lu", baseHome.c_str(), static_cast<unsigned long>(GetLastError()));
+    if (!HardenDirAcl(binDir)) {
+        // 目录可写时 SYSTEM 服务二进制可被普通用户替换提权：ACL 收紧失败必须中止安装。
+        const DWORD ae = GetLastError();
+        SSN_LOGE("harden %s ACL failed rc=%lu", baseHome.c_str(), static_cast<unsigned long>(ae));
+        if (err) *err = "收紧服务目录权限失败 rc=" + std::to_string(ae);
+        if (svc) CloseServiceHandle(svc);
+        CloseServiceHandle(scm);
+        return false;
+    }
     const bool samePath = (_wcsicmp(exe, dstExe.c_str()) == 0);
     if (!samePath && !CopyFileW(exe, dstExe.c_str(), FALSE)) {
         const DWORD ce = GetLastError();
@@ -847,6 +873,8 @@ int ServiceClient::Poll(UiSnapshot* snap, std::string* rules, std::string* reply
 
 bool ServiceClient::Send(const std::string& json) {
     if (!Connected()) return false;
+    // 服务端输入缓冲为 kPipeInBuf，超长消息会读不完整并触发反复重建管道。
+    if (json.size() > kPipeInBuf - sizeof(PipeHdr)) return false;
     std::vector<unsigned char> msg(sizeof(PipeHdr) + json.size());
     PipeHdr h;
     h.kind = kPipeCmd;

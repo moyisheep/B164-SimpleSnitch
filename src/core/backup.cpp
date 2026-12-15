@@ -3,6 +3,7 @@
 #include <sqlite3.h>
 
 #include <algorithm>
+#include <array>
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
@@ -22,16 +23,16 @@ constexpr std::uint64_t kMaxArchiveBytes = 512ull * 1024ull * 1024ull;
 constexpr std::uint64_t kMaxEntryBytes = 512ull * 1024ull * 1024ull;
 
 std::uint32_t Crc32(const unsigned char* data, std::size_t len, std::uint32_t crc = 0xFFFFFFFFu) {
-    static std::uint32_t table[256];
-    static bool init = false;
-    if (!init) {
+    // 局部静态初始化由运行时保证线程安全，避免原先 init 标志的无锁竞态。
+    static const std::array<std::uint32_t, 256> table = [] {
+        std::array<std::uint32_t, 256> t{};
         for (std::uint32_t i = 0; i < 256; ++i) {
             std::uint32_t c = i;
             for (int k = 0; k < 8; ++k) c = (c & 1u) ? (0xEDB88320u ^ (c >> 1)) : (c >> 1);
-            table[i] = c;
+            t[i] = c;
         }
-        init = true;
-    }
+        return t;
+    }();
     for (std::size_t i = 0; i < len; ++i) crc = table[(crc ^ data[i]) & 0xFFu] ^ (crc >> 8);
     return crc;
 }
@@ -81,13 +82,14 @@ bool WriteFileAtomic(const fs::path& p, const std::vector<unsigned char>& data, 
     }
     fs::rename(tmp, p, ec);
     if (ec) {
-        fs::remove(p, ec);
-        ec.clear();
-        fs::rename(tmp, p, ec);
-        if (ec) {
+        // 不先删除已有目标：重试失败会丢掉唯一一份数据。改为覆盖式复制。
+        std::error_code ec2;
+        fs::copy_file(tmp, p, fs::copy_options::overwrite_existing, ec2);
+        if (ec2) {
             if (err) *err = "替换失败 " + p.string();
             return false;
         }
+        fs::remove(tmp, ec);
     }
     return true;
 }
@@ -201,7 +203,9 @@ bool Backup::Create(const Paths& paths, const std::string& outFile,
                 if (ec) break;
                 if (!de.is_regular_file(ec)) continue;
                 const std::string fn = de.path().filename().string();
-                if (fn.size() > 5 && fn.compare(fn.size() - 5, 5, ".json") == 0)
+                // 归档内相对路径上限 200 字符；过长名称会产生自身无法恢复的备份包。
+                if (fn.size() > 5 && fn.compare(fn.size() - 5, 5, ".json") == 0 &&
+                    fn.size() + 9 <= 200)
                     names.push_back(fn);
             }
             std::sort(names.begin(), names.end());
@@ -349,6 +353,8 @@ bool Backup::Restore(const Paths& paths, const std::string& inFile, std::string*
         fs::remove(root / "history.db-wal", e2);
         fs::remove(root / "history.db-shm", e2);
     }
+    bool replaceOk = true;
+    std::string replaceErr;
     for (const Item& it : items) {
         const fs::path src = tmpDir / fs::path(it.rel);
         const fs::path dst = root / fs::path(it.rel);
@@ -356,10 +362,19 @@ bool Backup::Restore(const Paths& paths, const std::string& inFile, std::string*
         fs::remove(dst, ec);
         fs::rename(src, dst, ec);
         if (ec) {
-            fs::copy_file(src, dst, fs::copy_options::overwrite_existing, ec);
+            std::error_code e3;
+            fs::copy_file(src, dst, fs::copy_options::overwrite_existing, e3);
+            if (e3) {
+                replaceOk = false;
+                replaceErr = "替换失败：" + dst.string();
+            }
         }
     }
     fs::remove_all(tmpDir, ec);
+    if (!replaceOk) {
+        if (err) *err = replaceErr;
+        return false;
+    }
     return true;
 }
 

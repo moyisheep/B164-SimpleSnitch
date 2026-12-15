@@ -1,5 +1,6 @@
 // 规则匹配与模式默认动作测试：规则优先于模式、未命中按模式默认、优先级、禁用规则、
 // 域名规则缺主机名降级、只观察降级、MakeFromFlow 收窄，以及导出/备份文件 ACL 收敛。
+#include <algorithm>
 #include <cstdio>
 #include <filesystem>
 #include <fstream>
@@ -14,6 +15,7 @@
 
 #include "engine.h"
 #include "rules.h"
+#include "transfer.h"
 #include "win_acl.h"
 
 using namespace ssn;
@@ -528,6 +530,40 @@ int main() {
             rules.push_back(MakeProcRule(FilterAction::Deny, "C:\\Apps\\app0.exe", 443, "conflict"));
             Check(!DetectRuleConflicts(rules).empty(),
                   "J14b: 启用规则 <= 阈值时仍正常检测出冲突");
+        }
+
+        // K 系列：规则导入合并语义与畸形输入防护
+        {
+            RuleSet cur;
+            cur.AddRule(MakeProcRule(FilterAction::Allow, "C:\\Apps\\a.exe", 443, "a"));
+            cur.AddRule(MakeProcRule(FilterAction::Allow, "C:\\Apps\\b.exe", 80, "b"));
+            RuleSet src;
+            src.AddRule(MakeProcRule(FilterAction::Allow, "C:\\Apps\\a.exe", 443, "a"));  // 与现有重复
+            src.AddRule(MakeProcRule(FilterAction::Deny, "C:\\Apps\\c.exe", 8080, "c"));
+            const std::string text = Transfer::BuildExportJson(src);
+            const ImportStat st = Transfer::ParseImportJson(text, &cur, false);
+            Check(st.ok, "K1: 合并导入成功");
+            Check(cur.Rules().size() == 3, "K1: 合并导入保留 2 条旧规则并新增 1 条");
+            Check(st.added == 1 && st.skippedDup == 1,
+                  "K1: added/skippedDup 计数正确且无无符号下溢");
+            std::vector<std::string> names;
+            for (const Rule& r : cur.Rules()) names.push_back(r.name);
+            Check(std::find(names.begin(), names.end(), "a") != names.end() &&
+                      std::find(names.begin(), names.end(), "b") != names.end() &&
+                      std::find(names.begin(), names.end(), "c") != names.end(),
+                  "K1: a/b/c 三条规则都在（旧规则未被误删）");
+        }
+        {
+            RuleSet cur;
+            cur.AddRule(MakeProcRule(FilterAction::Allow, "C:\\Apps\\a.exe", 443, "a"));
+            RuleSet src;
+            src.AddRule(MakeProcRule(FilterAction::Deny, "C:\\Apps\\c.exe", 8080, "c"));
+            std::string bad = Transfer::BuildExportJson(src);
+            const std::size_t pos = bad.find("\"format\": 2");
+            if (pos != std::string::npos) bad.replace(pos, 11, "\"format\": \"oops\"");
+            const ImportStat st = Transfer::ParseImportJson(bad, &cur, false);
+            Check(!st.ok && cur.Rules().size() == 1,
+                  "K2: format 非数字时优雅失败、不抛异常且不改动规则集");
         }
     }
 

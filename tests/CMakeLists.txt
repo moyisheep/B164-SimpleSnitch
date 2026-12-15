@@ -21,7 +21,7 @@ function(ss_add_test name)
   target_include_directories(${name} PRIVATE ${SS_TEST_INCLUDES})
   target_compile_options(${name} PRIVATE /utf-8 /D_CRT_SECURE_NO_WARNINGS
     "/FI${SS_ROOT}/src/platform/win_prelude.h")
-  target_link_libraries(${name} PRIVATE SQLite::SQLite3 advapi32 user32)
+  target_link_libraries(${name} PRIVATE SQLite::SQLite3 nlohmann_json::nlohmann_json advapi32 user32)
   add_test(NAME ${name} COMMAND ${name})
 endfunction()
 
@@ -43,6 +43,8 @@ ss_add_test(test_rules
   "${CMAKE_CURRENT_SOURCE_DIR}/test_rules.cpp"
   "${SS_ROOT}/src/core/rules.cpp"
   "${SS_ROOT}/src/core/engine.cpp"
+  "${SS_ROOT}/src/core/transfer.cpp"
+  "${SS_ROOT}/src/core/store.cpp"
   ${SS_TEST_CORE})
 
 ss_add_test(test_procinfo
