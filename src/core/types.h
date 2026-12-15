@@ -216,14 +216,14 @@ inline bool IsTaggedAppName(const std::string& name) {
     return true;
 }
 inline std::string AppIdentityKey(const std::string& name, const std::string& path) {
+    // svchost 服务拆分行只由带标签名区分（标签本身已全局唯一，且只有 svchost 会打标签）。
+    // 统一返回小写，便于各处 LowerCopy/LowerKey 幂等比较，也让 v3 旧库能直接对齐：
+    // 旧版把 lower(name) 当作 key 写进 path 列，迁移后 ident 仍是 lower(name)。
     if (IsTaggedAppName(name)) {
-        std::string lowPath = path;
-        for (char& c : lowPath)
-            if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
         std::string lowName = name;
         for (char& c : lowName)
             if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
-        return (lowPath.empty() ? std::string() : lowPath + "|") + lowName;
+        return lowName;
     }
     return path.empty() ? name : path;
 }

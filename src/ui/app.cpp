@@ -2880,13 +2880,19 @@ void App::RenderContextMenu(Painter& p, float w, float h) {
     bool hasFilter = !appFilterInc_.empty() || !appFilterExc_.empty() || !ipFilterInc_.empty() ||
                      !ipFilterExc_.empty() || !portFilterInc_.empty() || !portFilterExc_.empty();
     if (hasFilter) items.push_back({ 5, "清除筛选", false });
+    items.push_back({ -1, "", false });
+    items.push_back({ 6, "复制", false });
+    if (ctxTarget_.kind == 1 && !ctxTarget_.path.empty())
+        items.push_back({ 7, "在资源管理器中显示", false });
 
     const float rowH = 32.0f;
-    const float mw = 190.0f;
-    const float mh = 12.0f;
-    int rows = 0;
-    for (const Item& it : items)
-        if (it.action != -1) ++rows;
+    const float mw = 210.0f;
+    int rows = 0, seps = 0;
+    for (const Item& it : items) {
+        if (it.action == -1) ++seps;
+        else ++rows;
+    }
+    const float mh = 8.0f * static_cast<float>(seps) + 4.0f;
     const float totalH = static_cast<float>(rows) * rowH + mh;
     float mx = ctxX_;
     float my = ctxY_;
@@ -2958,6 +2964,23 @@ void App::RenderContextMenu(Painter& p, float w, float h) {
                 portFilterInc_.clear();
                 portFilterExc_.clear();
                 break;
+            case 6: {
+                const std::string text = t.label.empty() ? t.key : t.label;
+                if (SDL_SetClipboardText(text.c_str())) Toast(TR("已复制到剪贴板"));
+                else Toast(TR("复制失败：无法写入剪贴板"));
+                break;
+            }
+            case 7: {
+                // explorer /select,"<path>" 打开文件所在目录并选中该 exe。
+                const std::wstring wp = ToWide(t.path);
+                if (wp.empty()) break;
+                const std::wstring args = L"/select,\"" + wp + L"\"";
+                const HINSTANCE r = ShellExecuteW(nullptr, L"open", L"explorer.exe", args.c_str(),
+                                                  nullptr, SW_SHOWNORMAL);
+                if (reinterpret_cast<INT_PTR>(r) <= 32)
+                    Toast(TR("无法打开资源管理器"));
+                break;
+            }
             default: break;
             }
             return;

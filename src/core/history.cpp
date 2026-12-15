@@ -89,8 +89,23 @@ const char* kSchemaSql =
     " count INTEGER NOT NULL DEFAULT 1, last_ts INTEGER NOT NULL DEFAULT 0,"
     " PRIMARY KEY(minute, app_id, target_id, port, proto));"
     "CREATE INDEX IF NOT EXISTS idx_conn_app ON conn_log(app_id, last_ts);"
-    "CREATE INDEX IF NOT EXISTS idx_conn_target ON conn_log(target_id, last_ts);"
-    "PRAGMA user_version=4;";
+    "CREATE INDEX IF NOT EXISTS idx_conn_target ON conn_log(target_id, last_ts);";
+
+// v3 旧库曾把 lower(服务标签名) 当作 key 写进 app.path；迁移时尽力还原为系统目录下的真实
+// svchost.exe 路径，供导出 CSV、详情页路径与限速键使用。失败则保留原值（不影响 ident 正确性）。
+std::string SystemSvchostPathUtf8() {
+    wchar_t buf[MAX_PATH] = {};
+    const UINT n = GetSystemDirectoryW(buf, MAX_PATH);
+    if (n == 0 || n > MAX_PATH) return std::string();
+    const std::wstring w = std::wstring(buf, n) + L"\\svchost.exe";
+    const int sz = WideCharToMultiByte(CP_UTF8, 0, w.c_str(), static_cast<int>(w.size()), nullptr, 0,
+                                       nullptr, nullptr);
+    if (sz <= 0) return std::string();
+    std::string out(static_cast<std::size_t>(sz), '\0');
+    WideCharToMultiByte(CP_UTF8, 0, w.c_str(), static_cast<int>(w.size()), out.data(), sz, nullptr,
+                        nullptr);
+    return out;
+}
 
 std::string LowerCopy(std::string s) {
     for (char& c : s)
@@ -277,7 +292,9 @@ bool HistoryDb::Open(const std::string& file, std::string* err) {
     Exec("PRAGMA wal_autocheckpoint=512;");
     schemaOk_ = CreateSchema();
     if (!schemaOk_) {
-        if (err) *err = err_;
+        if (err) *err = err_.empty() ? "历史数据库结构初始化失败" : err_;
+        // 结构未就绪时关闭连接：否则 Ready() 仍为 true，诊断与查询会误报「已就绪」却全为 0。
+        Close();
         return false;
     }
     started_ = false;
@@ -309,7 +326,8 @@ bool HistoryDb::Open(const std::string& file, std::string* err) {
 bool HistoryDb::CreateSchema() {
     if (!Exec(kSchemaSql)) return false;
     // v3 旧库的 app 表为 path UNIQUE、没有 ident 列：原地迁移为新结构（保留 id 以维持
-    // app_day 等关联），旧行身份键 = lower(path)。新结构 path 保留真实路径，ident 唯一。
+    // app_day 等关联）。旧版曾把 svchost 服务标签名写进 path，逐行重建 ident 并还原真实路径，
+    // 使升级后新写入能与旧行复用同一 id，不产生历史分裂。
     bool hasIdent = false;
     {
         Stmt q(db_, "PRAGMA table_info(app)");
@@ -320,21 +338,49 @@ bool HistoryDb::CreateSchema() {
             }
         }
     }
-    if (hasIdent) return true;
-    if (!Exec("BEGIN IMMEDIATE;")) return false;
-    bool ok = Exec("ALTER TABLE app RENAME TO app_old_v3;");
-    if (ok)
-        ok = Exec("CREATE TABLE app(id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL DEFAULT '',"
-                  " path TEXT NOT NULL DEFAULT '', ident TEXT NOT NULL DEFAULT '', UNIQUE(ident));");
-    if (ok)
-        ok = Exec("INSERT INTO app(id,name,path,ident) SELECT id,name,path,lower(path) FROM app_old_v3;");
-    if (ok) ok = Exec("DROP TABLE app_old_v3;");
-    if (ok) ok = Exec("COMMIT;");
-    if (!ok) {
-        Exec("ROLLBACK;");
-        return false;
+    if (!hasIdent) {
+        if (!Exec("BEGIN IMMEDIATE;")) return false;
+        bool ok = Exec("ALTER TABLE app RENAME TO app_old_v3;");
+        if (ok)
+            ok = Exec("CREATE TABLE app(id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL DEFAULT '',"
+                      " path TEXT NOT NULL DEFAULT '', ident TEXT NOT NULL DEFAULT '', UNIQUE(ident));");
+        if (ok) {
+            sqlite3_stmt* ins = nullptr;
+            ok = sqlite3_prepare_v2(db_, "INSERT INTO app(id,name,path,ident) VALUES(?1,?2,?3,?4)",
+                                    -1, &ins, nullptr) == SQLITE_OK;
+            if (ok) {
+                Stmt q(db_, "SELECT id,name,path FROM app_old_v3");
+                if (!q.Ok()) ok = false;
+                while (ok && q.Step()) {
+                    const std::int64_t id = q.ColI64(0);
+                    const std::string name = q.ColText(1);
+                    std::string path = q.ColText(2);
+                    if (IsTaggedAppName(name) && path == LowerCopy(name)) {
+                        const std::string real = SystemSvchostPathUtf8();
+                        if (!real.empty()) path = real;
+                    }
+                    const std::string ident = LowerCopy(AppIdentityKey(name, path));
+                    sqlite3_reset(ins);
+                    sqlite3_clear_bindings(ins);
+                    sqlite3_bind_int64(ins, 1, id);
+                    sqlite3_bind_text(ins, 2, name.c_str(), static_cast<int>(name.size()), SQLITE_TRANSIENT);
+                    sqlite3_bind_text(ins, 3, path.c_str(), static_cast<int>(path.size()), SQLITE_TRANSIENT);
+                    sqlite3_bind_text(ins, 4, ident.c_str(), static_cast<int>(ident.size()), SQLITE_TRANSIENT);
+                    ok = sqlite3_step(ins) == SQLITE_DONE;
+                }
+            }
+            if (ins) sqlite3_finalize(ins);
+        }
+        if (ok) ok = Exec("DROP TABLE app_old_v3;");
+        if (ok) ok = Exec("COMMIT;");
+        if (!ok) {
+            err_ = sqlite3_errmsg(db_);
+            Exec("ROLLBACK;");
+            return false;
+        }
     }
-    return true;
+    // user_version 只在结构确实就绪后提升：迁移失败不会把仍是 v3 表的库标成 v4。
+    return Exec("PRAGMA user_version=4;");
 }
 
 void HistoryDb::Close() {
@@ -351,7 +397,8 @@ void HistoryDb::Close() {
 }
 
 std::int64_t HistoryDb::AppId(const std::string& path, const std::string& name) {
-    // 身份键：普通应用=完整路径；svchost 服务拆分=路径+带标签名（唯一约束在 ident）。
+    // 身份键：普通应用=完整路径；svchost 服务拆分=小写标签名（唯一约束在 ident，
+    // 与 v3 旧库把该值写入 path 列的语义一致，保证升级后复用同一行）。
     // path 列始终保留真实 exe 路径，供导出/限速/进程详情使用。
     const std::string ident = LowerCopy(AppIdentityKey(name, path));
     auto it = appIds_.find(ident);
@@ -433,8 +480,11 @@ std::int64_t HistoryDb::FindAppId(const std::string& ident) const {
     if (!db_ || !schemaOk_ || ident.empty()) return 0;
     const std::string low = LowerCopy(ident);
     // ident 精确优先（避免 svchost 真实路径命中带标签行），其次名称，再次历史路径。
+    // 按 path 命中多个 svchost 服务行时，普通应用行（ident==path）优先，再按 id 确定性选取，
+    // 避免 LIMIT 1 任意命中某个服务导致详情页串数据。
     Stmt q(db_, "SELECT id FROM app WHERE lower(ident)=?1 OR lower(name)=?1 OR lower(path)=?1"
-                " ORDER BY CASE WHEN lower(ident)=?1 THEN 0 WHEN lower(name)=?1 THEN 1 ELSE 2 END LIMIT 1");
+                " ORDER BY CASE WHEN lower(ident)=?1 THEN 0 WHEN lower(name)=?1 THEN 1 ELSE 2 END,"
+                " CASE WHEN lower(ident)=lower(path) THEN 0 ELSE 1 END, id LIMIT 1");
     q.BindText(1, low);
     return q.Step() ? q.ColI64(0) : 0;
 }
@@ -1223,7 +1273,8 @@ bool HistoryDb::QueryAppDays(const std::string& ident, int days,
     std::int64_t id = 0;
     {
         Stmt q(db_, "SELECT id FROM app WHERE lower(ident)=?1 OR lower(name)=?1 OR lower(path)=?1"
-                    " ORDER BY CASE WHEN lower(ident)=?1 THEN 0 WHEN lower(name)=?1 THEN 1 ELSE 2 END LIMIT 1");
+                    " ORDER BY CASE WHEN lower(ident)=?1 THEN 0 WHEN lower(name)=?1 THEN 1 ELSE 2 END,"
+                    " CASE WHEN lower(ident)=lower(path) THEN 0 ELSE 1 END, id LIMIT 1");
         q.BindText(1, low);
         if (q.Step()) id = q.ColI64(0);
     }

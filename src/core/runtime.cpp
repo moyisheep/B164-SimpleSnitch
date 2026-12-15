@@ -2193,7 +2193,8 @@ std::string Runtime::AppDetailJson(const std::string& ident, Period period) {
     // 优先用 UI 传入的身份键：svchost 拆分行共用 exe 路径，若直接按 path 查会
     // 命中同路径下的任意服务，导致历史曲线串到别的服务上。
     if (!ident.empty()) history_.QueryAppDays(ident, 14, &hist);
-    if (hist.empty() && !d.path.empty() && d.path != ident)
+    // 服务拆分行共用 exe 路径，按 path 兜底会串入其他服务的曲线；只对普通应用启用。
+    if (hist.empty() && !d.path.empty() && d.path != ident && !IsTaggedAppName(d.name))
         history_.QueryAppDays(d.path, 14, &hist);
     if (hist.empty() && !d.name.empty() && d.name != ident)
         history_.QueryAppDays(d.name, 14, &hist);

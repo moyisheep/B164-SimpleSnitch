@@ -1234,8 +1234,7 @@ void App::RenderApps(Painter& p, float x, float y, float w, float h) {
             }
             if (Clickable(5000 + i, x + 6.0f, ry, w - 20.0f, rowH - 2.0f)) {
                 p.PopClip();
-                const bool tagged = a.name.find(" (") != std::string::npos;
-                OpenAppDetail(tagged ? a.name : (a.path.empty() ? a.name : a.path));
+                OpenAppDetail(AppIdentityKey(a.name, a.path));
                 return;
             }
         }
@@ -2103,7 +2102,7 @@ void App::RenderIpDetail(Painter& p, float x, float y, float w, float h) {
             else p.DrawTextRight(Font::Body, "-", denyR, ty2, kFaint);
             if (Clickable(5400 + static_cast<int>(i), x + 6.0f, ry, w - 12.0f, rowH - 2.0f)) {
                 p.PopClip();
-                OpenAppDetail(a.path.empty() ? a.name : a.path);
+                OpenAppDetail(AppIdentityKey(a.name, a.path));
                 return;
             }
         }
@@ -2274,7 +2273,7 @@ void App::RenderIpDetail(Painter& p, float x, float y, float w, float h) {
             p.DrawText(Font::Small, r.proto == 17 ? "UDP" : "TCP", appX + appW + colPort + 8.0f, ty2 + 3.0f, kDim);
             p.DrawTextRight(Font::Small, std::to_string(r.count), x + w - pad, ty2 + 3.0f, kFaint);
             if (Clickable(6900 + static_cast<int>(i), x + 6.0f, ry, w - 12.0f, 30.0f)) {
-                const std::string ident = r.path.empty() ? r.name : r.path;
+                const std::string ident = AppIdentityKey(r.name, r.path);
                 if (!ident.empty()) {
                     p.PopClip();
                     OpenAppDetail(ident);
@@ -2630,7 +2629,7 @@ void App::RenderPortDetail(Painter& p, float x, float y, float w, float h) {
             p.DrawTextRight(Font::Body, FmtBytes(a.bytes), valR, ry + 1.0f, kText);
             if (Clickable(6200 + static_cast<int>(k), x + 6.0f, ry - 2.0f, w - 20.0f, 32.0f)) {
                 p.PopClip();
-                OpenAppDetail(a.path.empty() ? a.name : a.path);
+                OpenAppDetail(AppIdentityKey(a.name, a.path));
                 return;
             }
             ry += 34.0f;

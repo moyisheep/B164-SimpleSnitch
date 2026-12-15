@@ -721,6 +721,10 @@ const std::unordered_map<std::string, const char*>& Dict() {
           " ports · click a row for details · right-click to set a rate limit" },
         { " · 点击表头排序", " · click headers to sort" },
         { "共 ", "Total " },
+        { "复制", "Copy" },
+        { "在资源管理器中显示", "Show in Explorer" },
+        { "已复制到剪贴板", "Copied to clipboard" },
+        { "无法打开资源管理器", "Cannot open Explorer" },
     };
     return d;
 }

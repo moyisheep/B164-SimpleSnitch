@@ -312,8 +312,8 @@ int main() {
         Check(AppIdentityKey("foo (1)", "C:\\App\\foo.exe") == "C:\\App\\foo.exe",
               "E1: 普通应用名带 (1) 不被误判为服务标签");
         Check(AppIdentityKey("svchost.exe (Dnscache)", "C:\\Windows\\System32\\svchost.exe") ==
-                  "c:\\windows\\system32\\svchost.exe|svchost.exe (dnscache)",
-              "E1: svchost 拆分行身份键 = 小写路径|小写标签名");
+                  "svchost.exe (dnscache)",
+              "E1: svchost 拆分行身份键 = 小写标签名（与 v3 旧库 key 对齐）");
     }
     {
         const std::string svcDb = dir + "/svc.db";
@@ -330,17 +330,15 @@ int main() {
         Check(hasIdent, "E2: 新库 app 表含 ident 列");
         Check(Scalar(raw, "SELECT COUNT(*) FROM app WHERE ident='' OR path LIKE 'svchost.exe (%'", 0) == 0,
               "E2: svchost 行 path 为真实 exe 路径且 ident 非空");
-        Check(Scalar(raw, "SELECT COUNT(*) FROM app WHERE ident LIKE '%|svchost.exe (%'", 0) == 2,
-              "E2: 两个服务 ident 各自独立且带真实路径前缀");
+        Check(Scalar(raw, "SELECT COUNT(*) FROM app WHERE ident LIKE 'svchost.exe (%'", 0) == 2,
+              "E2: 两个服务 ident 各自独立且等于小写标签名");
         sqlite3_close(raw);
 
         HistoryDb hs2;
         Check(hs2.Open(svcDb, &err), "E2: 重开 svchost 库成功");
         HistoryAppTotal tDns, tDhcp;
-        const bool okDns = hs2.QueryAppTotal(
-            "c:\\windows\\system32\\svchost.exe|svchost.exe (dnscache)", Period::All, &tDns);
-        const bool okDhcp = hs2.QueryAppTotal(
-            "c:\\windows\\system32\\svchost.exe|svchost.exe (dhcp)", Period::All, &tDhcp);
+        const bool okDns = hs2.QueryAppTotal("svchost.exe (dnscache)", Period::All, &tDns);
+        const bool okDhcp = hs2.QueryAppTotal("svchost.exe (dhcp)", Period::All, &tDhcp);
         Check(okDns && okDhcp && tDns.rx == 500 && tDhcp.rx == 700,
               "E2: 按完整 ident 精确区分两个服务，未串到同 exe 路径的其他行");
         std::vector<HistoryDayPoint> hpDns, hpDhcp;
@@ -406,6 +404,74 @@ int main() {
         raw = OpenRaw(migDb);
         Check(Scalar(raw, "SELECT COUNT(*) FROM app", 0) == 1 && Scalar(raw, "PRAGMA user_version", 0) == 4,
               "E3: 重复打开未产生重复 app 行");
+        sqlite3_close(raw);
+    }
+    {
+        // E4: 55220a7 版本把 lower(服务标签名) 写进 app.path，迁移必须让旧行 ident
+        // 与新 AppIdentityKey 对齐，否则升级后同服务会分裂成新旧两行、历史只显示升级前数据。
+        const std::string migSvc = dir + "/mig_svc_v3.db";
+        const std::int64_t tw = LocalSec(2026, 12, 15, 12, 0, 0);
+        const std::int64_t dayKey = HistoryDb::LocalDayKey(tw);
+        {
+            sqlite3* raw = nullptr;
+            sqlite3_open(migSvc.c_str(), &raw);
+            std::string sql =
+                "CREATE TABLE app(id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL DEFAULT '',"
+                " path TEXT NOT NULL UNIQUE);"
+                "INSERT INTO app(id,name,path) VALUES(11,'svchost.exe (Dnscache)','svchost.exe (dnscache)');"
+                "INSERT INTO app(id,name,path) VALUES(12,'svchost.exe (Dhcp)','svchost.exe (dhcp)');"
+                "CREATE TABLE app_day(day INTEGER NOT NULL, app_id INTEGER NOT NULL,"
+                " rx INTEGER NOT NULL DEFAULT 0, tx INTEGER NOT NULL DEFAULT 0,"
+                " denied INTEGER NOT NULL DEFAULT 0, top_port INTEGER NOT NULL DEFAULT 0,"
+                " PRIMARY KEY(day,app_id));"
+                "INSERT INTO app_day(day,app_id,rx) VALUES(";
+            sql += std::to_string(dayKey) + ",11,900),(" + std::to_string(dayKey) + ",12,300);"
+                   "PRAGMA user_version=3;";
+            char* em = nullptr;
+            Check(sqlite3_exec(raw, sql.c_str(), nullptr, nullptr, &em) == SQLITE_OK,
+                  "E4: 构造含 svchost 服务行的 v3 旧库");
+            if (em) sqlite3_free(em);
+            sqlite3_close(raw);
+        }
+        HistoryDb hm;
+        Check(hm.Open(migSvc, &err), "E4: 含服务行的 v3 旧库迁移成功");
+        TrafficStore st;
+        st.SetProcLookup([](std::uint32_t pid, std::string* path) -> bool {
+            if (pid != 200) return false;
+            *path = "C:\\Windows\\System32\\svchost.exe";
+            return true;
+        });
+        st.SetServiceLookup([](std::uint32_t pid) -> std::string {
+            return pid == 200 ? "Dnscache" : std::string();
+        });
+        hm.Sample(1000, st, tw);
+        TrafficDelta d;
+        d.pid = 200;
+        d.proto = 6;
+        d.dir = 1;
+        d.rport = 443;
+        d.raddr = IpAddr::FromV4(0x08080808u);
+        d.bytes = 600;
+        st.Record(d, 1500);
+        hm.Sample(2000, st, tw + 1);
+        hm.Flush();
+        hm.Close();
+        sqlite3* raw = OpenRaw(migSvc);
+        Check(Scalar(raw, "SELECT COUNT(*) FROM app", 0) == 2,
+              "E4: 升级后写入同服务未产生重复 app 行");
+        Check(Scalar(raw, "SELECT COUNT(*) FROM app WHERE ident='svchost.exe (dnscache)'"
+                          " AND path NOT LIKE 'svchost.exe (%'", 0) == 1,
+              "E4: 旧服务行 ident 与新键一致、path 还原为真实 exe 路径");
+        const std::string qDns = "SELECT COALESCE(SUM(rx),0) FROM app_day WHERE app_id=11 AND day=" +
+                                 std::to_string(dayKey);
+        const std::string qDhcp = "SELECT COALESCE(SUM(rx),0) FROM app_day WHERE app_id=12 AND day=" +
+                                  std::to_string(dayKey);
+        Check(Scalar(raw, qDns.c_str(), 0) > 900,
+              "E4: 升级后新流量继续落到旧 id 的 app_day 行（历史未分裂）");
+        Check(Scalar(raw, qDhcp.c_str(), 0) == 300, "E4: 同 exe 路径的另一服务历史未被误改");
+        Check(Scalar(raw, "PRAGMA user_version", 0) == 4, "E4: user_version 升到 4");
+        Check(Scalar(raw, "SELECT COUNT(*) FROM sqlite_master WHERE name='app_old_v3'", 0) == 0,
+              "E4: 迁移临时表已清理");
         sqlite3_close(raw);
     }
 
