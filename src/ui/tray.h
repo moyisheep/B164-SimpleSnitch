@@ -22,6 +22,8 @@ public:
     void SetSilent(bool on) { silent_ = on; }
     void SetPaused(bool on) { paused_ = on; }
     void SetTip(const std::string& tipUtf8);
+    // 气泡通知（NIM_MODIFY + NIF_INFO）。节流由调用方负责，此处只做长度截断与 Win32 调用。
+    void Notify(const std::string& titleUtf8, const std::string& textUtf8, bool warning);
 
 private:
     static LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM w, LPARAM l);

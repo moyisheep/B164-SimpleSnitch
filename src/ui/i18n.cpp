@@ -725,6 +725,16 @@ const std::unordered_map<std::string, const char*>& Dict() {
         { "在资源管理器中显示", "Show in Explorer" },
         { "已复制到剪贴板", "Copied to clipboard" },
         { "无法打开资源管理器", "Cannot open Explorer" },
+        // 托盘气泡告警（三类，标题 + 正文）
+        { "后端/采集异常", "Backend / capture issue" },
+        { "拦截后端或流量采集状态异常，请在诊断页查看详情。",
+          "Filtering backend or traffic capture is unhealthy; see Diagnostics for details." },
+        { "大量连接被拒绝", "Many connections blocked" },
+        { "10 秒内拒绝连接超过 20 次，请检查规则与应用行为。",
+          "More than 20 connections blocked within 10 s; check your rules and app activity." },
+        { "流量突增", "Traffic surge" },
+        { "上下行合计速率持续超过 10 MB/s，请留意异常传输。",
+          "Combined up/down rate stayed above 10 MB/s; watch for unusual transfers." },
     };
     return d;
 }

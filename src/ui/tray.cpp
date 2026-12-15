@@ -116,6 +116,29 @@ void TrayIcon::SetTip(const std::string& tipUtf8) {
     Shell_NotifyIconW(NIM_MODIFY, &nid);
 }
 
+void TrayIcon::Notify(const std::string& titleUtf8, const std::string& textUtf8, bool warning) {
+    if (wnd_ == nullptr || uid_ == 0) return;
+    NOTIFYICONDATAW nid;
+    std::memset(&nid, 0, sizeof(nid));
+    nid.cbSize = sizeof(nid);
+    nid.hWnd = wnd_;
+    nid.uID = uid_;
+    nid.uFlags = NIF_INFO;
+    // 先转 UTF-16 再截断，避免按字节截断切坏多字节字符；wcsncpy_s 会自动补 '\0'。
+    const std::wstring title = W(titleUtf8);
+    const std::wstring text = W(textUtf8);
+    wcsncpy_s(nid.szInfoTitle, 64, title.c_str(), _TRUNCATE);
+    wcsncpy_s(nid.szInfo, 256, text.c_str(), _TRUNCATE);
+    nid.dwInfoFlags = warning ? NIIF_WARNING : NIIF_INFO;
+// uTimeout 与 uVersion 共用联合；winnt.h 在 NONAMELESSUNION / 禁用 MS 扩展时给它起名 u。
+#if defined(NONAMELESSUNION) || (defined(_MSC_VER) && !defined(_MSC_EXTENSIONS))
+    nid.u.uTimeout = 5000;
+#else
+    nid.uTimeout = 5000;
+#endif
+    if (!Shell_NotifyIconW(NIM_MODIFY, &nid)) SSN_LOGW("tray balloon notify failed");
+}
+
 TrayIcon::Action TrayIcon::Take() {
     const Action a = pending_;
     pending_ = None;

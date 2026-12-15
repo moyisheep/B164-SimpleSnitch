@@ -323,6 +323,8 @@ private:
     void SendCmd(const std::string& json);
     void SetSilent(bool on);
     void HandleTray();
+    // 托盘气泡告警判定（内部 500ms 节流，同一时刻最多发一条）。
+    void CheckNotifications();
     void Toast(const std::string& msg);
     void LaunchElevated(const wchar_t* args);
     std::string* FocusedText();
@@ -501,6 +503,19 @@ private:
     int histExportReq_ = 0;
     std::uint64_t trayTipTick_ = 0;
     std::string lastTrayTip_;  // 托盘提示文本没变就不重复 Shell_NotifyIcon
+
+    // 托盘气泡告警状态：全部基于 now_（毫秒），三类各自独立 5 分钟节流。
+    std::uint64_t notifyStart_ = 0;        // 启动时刻（前 10 秒不告警）
+    std::uint64_t notifyTick_ = 0;          // 判定节流点
+    std::uint64_t lastBackendNotify_ = 0;
+    std::uint64_t lastDeniedNotify_ = 0;
+    std::uint64_t lastBurstNotify_ = 0;
+    bool notifyBaseline_ = false;          // 首帧基线已建立
+    bool backendBadPrev_ = false;           // 后端/采集异常：只在 正常→异常 边沿提示
+    std::uint64_t deniedBase_ = 0;          // 上次看到的 model_.denied 快照值
+    std::uint64_t deniedWindow_ = 0;        // 10 秒窗口内累计拒绝增量
+    std::uint64_t deniedWindowStart_ = 0;
+    std::uint64_t burstSince_ = 0;          // 速率超阈值起始时刻（0 = 未超）
 
     // 首次使用引导（onboarded 持久化到 ui.json；demo 模式不自动弹出）
     bool onboarded_ = false;

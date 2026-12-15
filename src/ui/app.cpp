@@ -25,6 +25,16 @@ namespace {
 
 constexpr int kPromptWindowMs = 20000;
 
+// 托盘气泡告警阈值：判定节流、启动预热、各类独立最小间隔与触发条件。
+constexpr std::uint64_t kNotifyCheckMs = 500;
+constexpr std::uint64_t kNotifyWarmupMs = 10000;
+constexpr std::uint64_t kNotifyGapMs = 300000;  // 5 分钟
+constexpr std::uint64_t kDeniedWindowMs = 10000;
+constexpr std::uint64_t kDeniedLimit = 20;
+constexpr std::uint64_t kDeniedMaxDelta = 1000;  // 单个判定周期内不可能的跳变视为数据源切换
+constexpr std::uint64_t kBurstRate = 10ull * 1024 * 1024;
+constexpr std::uint64_t kBurstHoldMs = 3000;
+
 std::wstring ToWide(const std::string& s) {
     if (s.empty()) return std::wstring();
     const int n = MultiByteToWideChar(CP_UTF8, 0, s.c_str(), static_cast<int>(s.size()), nullptr, 0);
@@ -328,6 +338,8 @@ void App::Tick() {
                            fadingConns_.end());
     }
     HandleTray();
+    // 托盘气泡告警：model_ 本帧已更新，内部按 500ms 节流判定，同一时刻最多弹一条。
+    CheckNotifications();
     // 托盘提示动态显示实时上下行速率（约 1.5 秒刷新一次；文本未变化不发 Shell_NotifyIcon）。
     if (trayOk_ && now_ - trayTipTick_ >= 1500ull) {
         trayTipTick_ = now_;
@@ -349,6 +361,85 @@ void App::Tick() {
     if (now_ - autoTick_ >= 2000ull) {
         autoTick_ = now_;
         autoOn_ = AutostartEnabled();
+    }
+}
+
+void App::CheckNotifications() {
+    // 轻量判定：每帧只做时间戳比较，到 500ms 节流点才读快照、累计窗口。
+    if (notifyStart_ == 0) notifyStart_ = now_;
+    if (notifyTick_ != 0 && now_ - notifyTick_ < kNotifyCheckMs) return;
+    notifyTick_ = now_;
+
+    // 累计值基线：首帧只取值；计数回绕/服务重连后变小也只重置基线，不计增量；
+    // 单个周期内异常巨大的跳变视为切换数据源，忽略以免误报。
+    std::uint64_t deniedDelta = 0;
+    if (!notifyBaseline_) {
+        notifyBaseline_ = true;
+        deniedBase_ = model_.denied;
+    } else if (model_.denied >= deniedBase_) {
+        deniedDelta = model_.denied - deniedBase_;
+        deniedBase_ = model_.denied;
+        if (deniedDelta > kDeniedMaxDelta) deniedDelta = 0;
+    } else {
+        deniedBase_ = model_.denied;
+    }
+
+    // backendState == 0 为就绪；只在「正常 → 异常」边沿提示，持续异常不重复弹。
+    const bool backendBad = model_.backendState != 0 || !model_.backendError.empty() ||
+                             !model_.trafficError.empty();
+    const bool backendEdge = backendBad && !backendBadPrev_;
+    backendBadPrev_ = backendBad;
+
+    const bool enabled = trayOk_ && now_ - notifyStart_ >= kNotifyWarmupMs && !demo_ &&
+                         !model_.demo && !model_.paused && !silent_;
+    if (!enabled) {
+        // 抑制期间照常维护状态，恢复防护后不会把停用期的累计值/持续时间算进来。
+        deniedWindow_ = 0;
+        deniedWindowStart_ = now_;
+        burstSince_ = 0;
+        return;
+    }
+
+    // 10 秒固定窗口累计拒绝增量：窗口过期即清零重开，避免每帧做复杂滑动统计。
+    if (deniedWindowStart_ == 0 || now_ - deniedWindowStart_ >= kDeniedWindowMs) {
+        deniedWindowStart_ = now_;
+        deniedWindow_ = 0;
+    }
+    deniedWindow_ += deniedDelta;
+
+    // 流量突增：上下行合计速率需连续超阈值至少 3 秒。
+    const std::uint64_t rate = model_.rxRate + model_.txRate;
+    if (rate > kBurstRate) {
+        if (burstSince_ == 0) burstSince_ = now_;
+    } else {
+        burstSince_ = 0;
+    }
+    const bool burstReady = burstSince_ != 0 && now_ - burstSince_ >= kBurstHoldMs;
+
+    // 按优先级最多发一条；每类各自 5 分钟最小间隔，绝不连续刷屏。
+    if (backendEdge && (lastBackendNotify_ == 0 || now_ - lastBackendNotify_ >= kNotifyGapMs)) {
+        lastBackendNotify_ = now_;
+        std::string text = TR("拦截后端或流量采集状态异常，请在诊断页查看详情。") + " " +
+                           BackendHint(model_.backendState);
+        if (!model_.backendError.empty()) text += " · " + model_.backendError;
+        if (!model_.trafficError.empty()) text += " · " + model_.trafficError;
+        tray_.Notify(TR("后端/采集异常"), text, true);
+        return;
+    }
+    if (deniedWindow_ > kDeniedLimit &&
+        (lastDeniedNotify_ == 0 || now_ - lastDeniedNotify_ >= kNotifyGapMs)) {
+        lastDeniedNotify_ = now_;
+        deniedWindow_ = 0;
+        deniedWindowStart_ = now_;
+        tray_.Notify(TR("大量连接被拒绝"),
+                     TR("10 秒内拒绝连接超过 20 次，请检查规则与应用行为。"), true);
+        return;
+    }
+    if (burstReady && (lastBurstNotify_ == 0 || now_ - lastBurstNotify_ >= kNotifyGapMs)) {
+        lastBurstNotify_ = now_;
+        burstSince_ = 0;  // 重新计时，同一波持续高峰只提示一次
+        tray_.Notify(TR("流量突增"), TR("上下行合计速率持续超过 10 MB/s，请留意异常传输。"),
+                     false);
     }
 }
 
