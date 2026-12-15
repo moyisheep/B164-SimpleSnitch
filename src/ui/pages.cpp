@@ -140,6 +140,56 @@ int CmpVal(T a, T b) {
     return (a < b) ? -1 : (a > b ? 1 : 0);
 }
 
+// 大小写不敏感的子串匹配（不分配字符串）。
+bool TermContains(const std::string& hay, const std::string& needle) {
+    if (needle.empty()) return true;
+    auto low = [](char c) -> char { return (c >= 'A' && c <= 'Z') ? static_cast<char>(c - 'A' + 'a') : c; };
+    const std::size_t n = needle.size();
+    if (n > hay.size()) return false;
+    for (std::size_t i = 0; i + n <= hay.size(); ++i) {
+        std::size_t k = 0;
+        while (k < n && low(hay[i + k]) == low(needle[k])) ++k;
+        if (k == n) return true;
+    }
+    return false;
+}
+
+// 空格 / 逗号 / 分号 / 中文逗号分隔的多关键词（“仅显示”按任一命中，“排除”按任一命中即排除）。
+std::vector<std::string> SplitTerms(const std::string& s) {
+    std::vector<std::string> out;
+    std::string cur;
+    for (std::size_t i = 0; i < s.size();) {
+        const unsigned char ch = static_cast<unsigned char>(s[i]);
+        const bool fullComma = (i + 2 < s.size() && ch == 0xEF &&
+                                static_cast<unsigned char>(s[i + 1]) == 0xBC &&
+                                static_cast<unsigned char>(s[i + 2]) == 0x8C);
+        if (ch == ',' || ch == ' ' || ch == ';' || ch == '\t' || fullComma) {
+            if (!cur.empty()) {
+                out.push_back(cur);
+                cur.clear();
+            }
+            i += fullComma ? 3 : 1;
+            continue;
+        }
+        cur.push_back(s[i]);
+        ++i;
+    }
+    if (!cur.empty()) out.push_back(cur);
+    return out;
+}
+
+bool TermsMatch(const std::string& a, const std::string& b, const std::string& inc, const std::string& exc) {
+    for (const std::string& t : SplitTerms(exc)) {
+        if (TermContains(a, t) || TermContains(b, t)) return false;
+    }
+    const std::vector<std::string> incs = SplitTerms(inc);
+    if (incs.empty()) return true;
+    for (const std::string& t : incs) {
+        if (TermContains(a, t) || TermContains(b, t)) return true;
+    }
+    return false;
+}
+
 // 规则能否在默认黑名单模式下直接落成 WFP BLOCK filter（判定与 Runtime::PushDenyRules 保持一致）。
 bool RuleDirectFilter(const Rule& r) {
     if (r.filter != FilterAction::Deny) return false;
@@ -786,10 +836,7 @@ void App::RenderApps(Painter& p, float x, float y, float w, float h) {
         const bool base = Contains(a.name, searchApps_) || Contains(a.path, searchApps_) ||
                           Contains(PortsLabel(a.topPort, a.topPort2), searchApps_);
         if (!base) return false;
-        if (!appFilterInc_.empty() && !Contains(a.name, appFilterInc_) && !Contains(a.path, appFilterInc_))
-            return false;
-        if (!appFilterExc_.empty() && (Contains(a.name, appFilterExc_) || Contains(a.path, appFilterExc_)))
-            return false;
+        if (filterOn && !TermsMatch(a.name, a.path, appFilterInc_, appFilterExc_)) return false;
         return true;
     };
     std::size_t shown = 0;
@@ -1416,10 +1463,7 @@ void App::RenderTargets(Painter& p, float x, float y, float w, float h) {
         const bool base = Contains(a.host, searchIps_) || Contains(a.ip, searchIps_) ||
                           Contains(PortsLabel(a.topPort, a.topPort2), searchIps_);
         if (!base) return false;
-        if (!ipFilterInc_.empty() && !Contains(a.host, ipFilterInc_) && !Contains(a.ip, ipFilterInc_))
-            return false;
-        if (!ipFilterExc_.empty() && (Contains(a.host, ipFilterExc_) || Contains(a.ip, ipFilterExc_)))
-            return false;
+        if (filterOn && !TermsMatch(a.host, a.ip, ipFilterInc_, ipFilterExc_)) return false;
         return true;
     };
     std::size_t shown = 0;
@@ -1982,10 +2026,7 @@ void App::RenderPorts(Painter& p, float x, float y, float w, float h) {
         const std::string pnum = std::to_string(r.port);
         const bool base = Contains(pnum, searchPorts_) || Contains(svcName, searchPorts_);
         if (!base) return false;
-        if (!portFilterInc_.empty() && !Contains(pnum, portFilterInc_) && !Contains(svcName, portFilterInc_))
-            return false;
-        if (!portFilterExc_.empty() && (Contains(pnum, portFilterExc_) || Contains(svcName, portFilterExc_)))
-            return false;
+        if (filterOn && !TermsMatch(pnum, svcName, portFilterInc_, portFilterExc_)) return false;
         return true;
     };
     std::vector<const PortRow*> rows;

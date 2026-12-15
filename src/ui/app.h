@@ -254,6 +254,17 @@ private:
     void RenderPromptModal(Painter& p, float w, float h);
     void RenderLimitModal(Painter& p, float w, float h);
     void RenderToast(Painter& p, float w, float h);
+    // 命令面板（Ctrl+K）：搜索应用/目标/端口/规则并直达详情或执行动作
+    struct PaletteItem {
+        std::string title, sub;
+        int kind = 0;  // 0 命令 1 应用 2 目标 3 端口 4 规则
+        std::string key;
+    };
+    void OpenPalette();
+    void ClosePalette();
+    std::vector<PaletteItem> PaletteItems() const;
+    void RunPaletteItem(const PaletteItem& it);
+    void RenderPalette(Painter& p, float w, float h);
     void DrawIcon(Painter& p, int which, float cx, float cy, Color c);
 
     // ---- 小部件 ----
@@ -373,6 +384,10 @@ private:
     int ipDetPortCol_ = 2;
     bool ipDetPortDesc_ = true;
 
+    // 命令面板（Ctrl+K）
+    bool paletteOpen_ = false;
+    std::string paletteQuery_;
+    int paletteSel_ = 0;
     // 限速弹窗（kind: 0 应用 1 目标 IP 2 远端端口）
     bool limitOpen_ = false;
     int limitKind_ = 0;

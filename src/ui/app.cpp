@@ -103,6 +103,7 @@ bool App::Init(const std::string& cliHome, bool demo, bool minimized) {
 }
 
 void App::Shutdown() {
+    if (!cliHome_.empty()) SaveUiPrefs();  // 退出前保存筛选与排序等界面状态
     if (trayOk_) {
         tray_.Destroy();
         trayOk_ = false;
@@ -117,9 +118,20 @@ void App::Shutdown() {
 void App::HandleTray() {
     if (!trayOk_) return;
     const TrayIcon::Action a = tray_.Take();
-    if (a == TrayIcon::Show) restoreReq_ = true;
-    else if (a == TrayIcon::Quit) quit_ = true;
-    else if (a == TrayIcon::ToggleSilent) ToggleSilent();
+    if (a == TrayIcon::Show) {
+        restoreReq_ = true;
+    } else if (a == TrayIcon::Quit) {
+        quit_ = true;
+    } else if (a == TrayIcon::ToggleSilent) {
+        ToggleSilent();
+    } else if (a == TrayIcon::TogglePause) {
+        TogglePause();
+    } else if (a == TrayIcon::Emergency) {
+        Emergency();
+    } else if (a == TrayIcon::OpenStats) {
+        restoreReq_ = true;
+        SwitchPage(1);
+    }
 }
 
 void App::OnWindowClose() {
@@ -284,10 +296,15 @@ void App::Tick() {
     // 托盘提示动态显示实时上下行速率（约 1.5 秒刷新一次；文本未变化不发 Shell_NotifyIcon）。
     if (trayOk_ && now_ - trayTipTick_ >= 1500ull) {
         trayTipTick_ = now_;
+        tray_.SetPaused(model_.paused);
         std::string tip = "SimpleSnitch";
         if (model_.rxRate != 0 || model_.txRate != 0) {
             tip += "  ↓" + FmtRate(model_.rxRate) + " ↑" + FmtRate(model_.txRate);
         }
+        if (model_.todayRx != 0 || model_.todayTx != 0) {
+            tip += "  今日 ↓" + FmtBytes(model_.todayRx) + " ↑" + FmtBytes(model_.todayTx);
+        }
+        if (model_.paused) tip += TR("（已暂停）");
         if (silent_) tip += TR("（静默）");
         if (tip != lastTrayTip_) {
             lastTrayTip_ = tip;
@@ -649,6 +666,26 @@ void App::LoadUiPrefs() {
             const int sv = j.value("scale", 0);
             scalePref_ = (sv == 0 || (sv >= 80 && sv <= 250)) ? sv : 0;
             csvDir_ = j.value("csvDir", std::string());
+            // 筛选条件与表格排序偏好（多关键词用空格/逗号分隔）
+            appFilterInc_ = j.value("appFilterInc", std::string());
+            appFilterExc_ = j.value("appFilterExc", std::string());
+            ipFilterInc_ = j.value("ipFilterInc", std::string());
+            ipFilterExc_ = j.value("ipFilterExc", std::string());
+            portFilterInc_ = j.value("portFilterInc", std::string());
+            portFilterExc_ = j.value("portFilterExc", std::string());
+            recentFilter_ = j.value("recentFilter", std::string());
+            searchApps_ = j.value("searchApps", std::string());
+            searchIps_ = j.value("searchIps", std::string());
+            searchPorts_ = j.value("searchPorts", std::string());
+            searchConns_ = j.value("searchConns", std::string());
+            appsSortCol_ = std::clamp(j.value("appsSortCol", appsSortCol_), 0, 10);
+            appsSortDesc_ = j.value("appsSortDesc", appsSortDesc_);
+            ipsSortCol_ = std::clamp(j.value("ipsSortCol", ipsSortCol_), 0, 9);
+            ipsSortDesc_ = j.value("ipsSortDesc", ipsSortDesc_);
+            connsSortCol_ = std::clamp(j.value("connsSortCol", connsSortCol_), 0, 6);
+            connsSortDesc_ = j.value("connsSortDesc", connsSortDesc_);
+            portsSortCol_ = std::clamp(j.value("portsSortCol", portsSortCol_), 0, 5);
+            portsSortDesc_ = j.value("portsSortDesc", portsSortDesc_);
         } catch (...) {
         }
     }
@@ -663,6 +700,25 @@ void App::SaveUiPrefs() {
     j["period"] = period_;
     j["scale"] = scalePref_;
     j["csvDir"] = csvDir_;
+    j["appFilterInc"] = appFilterInc_;
+    j["appFilterExc"] = appFilterExc_;
+    j["ipFilterInc"] = ipFilterInc_;
+    j["ipFilterExc"] = ipFilterExc_;
+    j["portFilterInc"] = portFilterInc_;
+    j["portFilterExc"] = portFilterExc_;
+    j["recentFilter"] = recentFilter_;
+    j["searchApps"] = searchApps_;
+    j["searchIps"] = searchIps_;
+    j["searchPorts"] = searchPorts_;
+    j["searchConns"] = searchConns_;
+    j["appsSortCol"] = appsSortCol_;
+    j["appsSortDesc"] = appsSortDesc_;
+    j["ipsSortCol"] = ipsSortCol_;
+    j["ipsSortDesc"] = ipsSortDesc_;
+    j["connsSortCol"] = connsSortCol_;
+    j["connsSortDesc"] = connsSortDesc_;
+    j["portsSortCol"] = portsSortCol_;
+    j["portsSortDesc"] = portsSortDesc_;
     std::string err;
     Store::AtomicWrite((std::filesystem::path(defaultRoot_) / "ui.json").string(), j.dump(2), &err);
 }
@@ -1549,6 +1605,7 @@ void App::LaunchElevated(const wchar_t* args) {
 
 std::string* App::FocusedText() {
     switch (focusId_) {
+    case ui::kIdPalette: return &paletteQuery_;
     case ui::kIdSearchApps: return &searchApps_;
     case ui::kIdSearchIps: return &searchIps_;
     case ui::kIdSearchConns: return &searchConns_;
@@ -1599,10 +1656,40 @@ void App::OnText(const char* utf8) {
     }
     s->append(utf8);
     if (s->size() > 240) s->resize(240);
+    if (focusId_ == ui::kIdPalette) paletteSel_ = 0;  // 输入变化后回到第一条结果
 }
 
 void App::OnKey(int sdlKey, bool ctrl, bool shift) {
-    (void)ctrl;
+    // 命令面板：Ctrl+K 开关；打开时拦截方向键/回车/Esc，其余按键交给文本框
+    if (ctrl && sdlKey == SDLK_K) {
+        if (paletteOpen_) ClosePalette();
+        else OpenPalette();
+        return;
+    }
+    if (paletteOpen_) {
+        const std::vector<PaletteItem> items = PaletteItems();
+        const int n = static_cast<int>(items.size());
+        if (sdlKey == SDLK_ESCAPE) {
+            ClosePalette();
+            return;
+        }
+        if (sdlKey == SDLK_UP) {
+            if (n > 0) paletteSel_ = (paletteSel_ + n - 1) % n;
+            return;
+        }
+        if (sdlKey == SDLK_DOWN) {
+            if (n > 0) paletteSel_ = (paletteSel_ + 1) % n;
+            return;
+        }
+        if (sdlKey == SDLK_RETURN) {
+            if (paletteSel_ >= 0 && paletteSel_ < n) {
+                const PaletteItem it = items[static_cast<std::size_t>(paletteSel_)];
+                ClosePalette();
+                RunPaletteItem(it);
+            }
+            return;
+        }
+    }
     if (focusId_ == 0) {
         if (sdlKey == SDLK_ESCAPE) {
             if (ctxOpen_) {
@@ -2268,6 +2355,7 @@ void App::Render(Painter* p, float w, float h) {
     RenderLimitModal(*p, w, h);
     RenderContextMenu(*p, w, h);
     RenderPromptModal(*p, w, h);
+    RenderPalette(*p, w, h);
     RenderToast(*p, w, h);
     if (in_.released) pressId_ = 0;
     in_.pressed = false;
@@ -2455,6 +2543,181 @@ void App::RenderLimitModal(Painter& p, float w, float h) {
         focusId_ = 0;
         return;
     }
+}
+
+void App::OpenPalette() {
+    paletteOpen_ = true;
+    paletteQuery_.clear();
+    paletteSel_ = 0;
+    focusId_ = ui::kIdPalette;
+    modeOpen_ = false;
+    ctxOpen_ = false;
+    limitOpen_ = false;
+}
+
+void App::ClosePalette() {
+    paletteOpen_ = false;
+    if (focusId_ == ui::kIdPalette) focusId_ = 0;
+}
+
+std::vector<App::PaletteItem> App::PaletteItems() const {
+    std::vector<PaletteItem> out;
+    const std::string& q = paletteQuery_;
+    auto cmd = [&](const std::string& title, const std::string& sub, const std::string& key) {
+        if (!q.empty() && !Contains(title, q) && !Contains(sub, q) && !Contains(key, q)) return;
+        out.push_back(PaletteItem{ title, sub, 0, key });
+    };
+    cmd(TR("暂停 / 继续防护"), model_.paused ? TR("当前：已暂停") : TR("当前：防护中"), "pause");
+    cmd(TR("静默模式（不弹窗）"), silent_ ? TR("当前：已开启") : TR("当前：已关闭"), "silent");
+    cmd(TR("应急放行 30 秒"), TR("临时放行全部流量"), "emergency");
+    cmd(TR("切换主题"), theme_ == 0 ? TR("当前：深色") : TR("当前：浅色"), "theme");
+    cmd(TR("切换语言"), lang_ == 0 ? std::string("当前：简体中文") : std::string("Current: English"), "lang");
+    cmd(TR("切换统计周期"), TR("今日 → 本周 → 本月 → 本年 → 全部"), "period");
+    cmd(TR("开关域名解析"), model_.resolveHostnames ? TR("当前：已开启") : TR("当前：已关闭"), "resolve");
+    cmd(TR("打开统计页"), "Stats", "page:1");
+    cmd(TR("打开应用页"), "Apps", "page:2");
+    cmd(TR("打开目标页"), "Targets", "page:3");
+    cmd(TR("打开端口页"), "Ports", "page:4");
+    cmd(TR("打开连接页"), "Connections", "page:5");
+    cmd(TR("打开规则页"), "Rules", "page:6");
+    cmd(TR("打开设置页"), "Settings", "page:7");
+    if (q.empty()) return out;
+    // 数据对象匹配（每类最多 6 条，避免面板过长）
+    int n = 0;
+    for (const AppRow& a : model_.apps) {
+        if (n >= 6) break;
+        if (!Contains(a.name, q) && !Contains(a.path, q)) continue;
+        PaletteItem it;
+        it.kind = 1;
+        it.title = a.name.empty() ? a.path : a.name;
+        it.sub = a.path;
+        it.key = a.path.empty() ? a.name : a.path;
+        out.push_back(std::move(it));
+        ++n;
+    }
+    n = 0;
+    for (const IpRow& r : model_.ips) {
+        if (n >= 6) break;
+        if (!Contains(r.host, q) && !Contains(r.ip, q)) continue;
+        PaletteItem it;
+        it.kind = 2;
+        it.title = r.host.empty() ? r.ip : r.host;
+        it.sub = r.ip;
+        it.key = r.ip;
+        out.push_back(std::move(it));
+        ++n;
+    }
+    n = 0;
+    for (const PortRow& r : model_.ports) {
+        if (n >= 6) break;
+        const char* svc = PortService(r.port);
+        const std::string num = std::to_string(r.port);
+        if (!Contains(num, q) && !(svc && Contains(svc, q))) continue;
+        PaletteItem it;
+        it.kind = 3;
+        it.title = num + (svc ? std::string(" · ") + svc : std::string());
+        it.sub = TR("端口");
+        it.key = num;
+        out.push_back(std::move(it));
+        ++n;
+    }
+    n = 0;
+    for (const Rule& r : uiRules_.Rules()) {
+        if (n >= 6) break;
+        if (!Contains(r.name, q) && !Contains(r.spec.procPattern, q) && !Contains(r.spec.netValue, q)) continue;
+        PaletteItem it;
+        it.kind = 4;
+        it.title = r.name.empty() ? TR("(未命名)") : r.name;
+        it.sub = TR("规则");
+        it.key = std::to_string(r.id);
+        out.push_back(std::move(it));
+        ++n;
+    }
+    return out;
+}
+
+void App::RunPaletteItem(const PaletteItem& it) {
+    if (it.kind == 1) {
+        OpenAppDetail(it.key);
+        return;
+    }
+    if (it.kind == 2) {
+        OpenIpDetail(it.key);
+        return;
+    }
+    if (it.kind == 3) {
+        SwitchPage(4);
+        searchPorts_ = it.key;
+        return;
+    }
+    if (it.kind == 4) {
+        SwitchPage(6);
+        return;
+    }
+    const std::string& c = it.key;
+    if (c == "pause") TogglePause();
+    else if (c == "silent") ToggleSilent();
+    else if (c == "emergency") Emergency();
+    else if (c == "theme") DoSetTheme(theme_ == 0 ? 1 : 0);
+    else if (c == "lang") DoSetLang(lang_ == 0 ? 1 : 0);
+    else if (c == "period") DoSetPeriod((period_ + 1) % 5);
+    else if (c == "resolve") DoSetResolve(!model_.resolveHostnames);
+    else if (c.rfind("page:", 0) == 0) SwitchPage(std::atoi(c.c_str() + 5));
+}
+
+void App::RenderPalette(Painter& p, float w, float h) {
+    if (!paletteOpen_) return;
+    p.FillRect(0, 0, w, h, kOverlay);
+    const float pw = 640.0f;
+    const float ph = 430.0f;
+    const float px = (w - pw) * 0.5f;
+    const float py = 84.0f;
+    if (in_.pressed && !Hover(px, py, pw, ph)) {
+        ClosePalette();
+        return;
+    }
+    p.FillRoundRect(px, py + 6.0f, pw, ph, 16.0f, kShadow);
+    p.FillRoundRect(px, py, pw, ph, 16.0f, kCard);
+    p.StrokeRoundRect(px, py, pw, ph, 16.0f, 1.0f, kBorderHi);
+    TextField(p, ui::kIdPalette, px + 16.0f, py + 14.0f, pw - 32.0f, 40.0f, &paletteQuery_,
+              TR("搜索应用、目标、端口、规则或命令…"), true);
+    const std::vector<PaletteItem> items = PaletteItems();
+    const int n = static_cast<int>(items.size());
+    if (paletteSel_ >= n) paletteSel_ = n > 0 ? n - 1 : 0;
+    const float listY = py + 66.0f;
+    const float rowH = 40.0f;
+    const int maxRows = 8;
+    if (n == 0) {
+        p.DrawTextCenter(Font::Body, TR("没有匹配的结果"), px + pw * 0.5f, listY + 40.0f, kFaint);
+    }
+    p.PushClip(px + 8.0f, listY, pw - 16.0f, maxRows * rowH);
+    static const char* const kTag[5] = { "命令", "应用", "目标", "端口", "规则" };
+    const Color tagCol[5] = { kAccent, kText, kText, kText, kText };
+    for (int i = 0; i < n && i < maxRows; ++i) {
+        const PaletteItem& it = items[static_cast<std::size_t>(i)];
+        const float ry = listY + static_cast<float>(i) * rowH;
+        const bool sel = (i == paletteSel_);
+        const bool hit = Hover(px + 12.0f, ry, pw - 24.0f, rowH - 4.0f);
+        if (sel || hit) p.FillRoundRect(px + 12.0f, ry, pw - 24.0f, rowH - 4.0f, 9.0f, sel ? kSurface2 : kCardHover);
+        if (Clickable(ui::kIdPalette + 1 + i, px + 12.0f, ry, pw - 24.0f, rowH - 4.0f)) {
+            const PaletteItem chosen = it;
+            ClosePalette();
+            RunPaletteItem(chosen);
+            return;
+        }
+        const float tagW = 44.0f;
+        p.FillRoundRect(px + 20.0f, ry + 8.0f, tagW, 20.0f, 10.0f, WithA(tagCol[it.kind % 5], 34));
+        p.DrawTextCenter(Font::Small, TR(kTag[it.kind % 5]), px + 20.0f + tagW * 0.5f,
+                         ry + 8.0f + (20.0f - p.TextHeight(Font::Small)) * 0.5f, tagCol[it.kind % 5]);
+        p.DrawText(Font::Body, p.Fit(Font::Body, it.title, pw - 300.0f), px + 74.0f,
+                   ry + (rowH - 4.0f - p.TextHeight(Font::Body)) * 0.5f, kText);
+        if (!it.sub.empty()) {
+            p.DrawTextRight(Font::Small, p.Fit(Font::Small, it.sub, 220.0f), px + pw - 24.0f,
+                            ry + (rowH - 4.0f - p.TextHeight(Font::Small)) * 0.5f - 1.0f, kFaint);
+        }
+    }
+    p.PopClip();
+    p.DrawText(Font::Small, TR("↑↓ 选择 · Enter 执行 · Esc 关闭"), px + 18.0f, py + ph - 24.0f, kFaint);
 }
 
 void App::RenderPromptModal(Painter& p, float w, float h) {

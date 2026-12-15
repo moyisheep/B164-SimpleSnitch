@@ -16,6 +16,9 @@ constexpr UINT kTrayMsg = WM_APP + 0x5351;
 constexpr UINT kIdShow = 101;
 constexpr UINT kIdSilent = 102;
 constexpr UINT kIdQuit = 103;
+constexpr UINT kIdPause = 104;
+constexpr UINT kIdEmergency = 105;
+constexpr UINT kIdStats = 106;
 constexpr UINT kUid = 1;
 
 std::wstring W(const std::string& s) {
@@ -139,10 +142,17 @@ void TrayIcon::ShowMenu() {
     HMENU menu = CreatePopupMenu();
     if (!menu) return;
     const std::wstring show = W(TR("显示主界面"));
+    const std::wstring stats = W(TR("打开统计"));
     const std::wstring silent = W(TR("静默（不弹窗）"));
+    const std::wstring pause = W(paused_ ? TR("继续防护") : TR("暂停防护"));
+    const std::wstring emergency = W(TR("应急放行 30 秒"));
     const std::wstring quit = W(TR("退出"));
     AppendMenuW(menu, MF_STRING, kIdShow, show.c_str());
+    AppendMenuW(menu, MF_STRING, kIdStats, stats.c_str());
+    AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(menu, MF_STRING | (silent_ ? MF_CHECKED : 0), kIdSilent, silent.c_str());
+    AppendMenuW(menu, MF_STRING | (paused_ ? MF_CHECKED : 0), kIdPause, pause.c_str());
+    AppendMenuW(menu, MF_STRING, kIdEmergency, emergency.c_str());
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(menu, MF_STRING, kIdQuit, quit.c_str());
     POINT pt;
@@ -151,7 +161,10 @@ void TrayIcon::ShowMenu() {
         TrackPopupMenu(menu, TPM_RIGHTBUTTON | TPM_RETURNCMD, pt.x, pt.y, 0, wnd_, nullptr));
     DestroyMenu(menu);
     if (cmd == static_cast<int>(kIdShow)) pending_ = Show;
+    else if (cmd == static_cast<int>(kIdStats)) pending_ = OpenStats;
     else if (cmd == static_cast<int>(kIdSilent)) pending_ = ToggleSilent;
+    else if (cmd == static_cast<int>(kIdPause)) pending_ = TogglePause;
+    else if (cmd == static_cast<int>(kIdEmergency)) pending_ = Emergency;
     else if (cmd == static_cast<int>(kIdQuit)) pending_ = Quit;
 }
 
