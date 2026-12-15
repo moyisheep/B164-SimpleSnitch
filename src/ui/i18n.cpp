@@ -682,6 +682,7 @@ const std::unordered_map<std::string, const char*>& Dict() {
         { " 个，已启用 ", " total, enabled " },
         { " 组", "" },
         { "未发现规则冲突或重复", "No rule conflicts or duplicates" },
+        { "启用规则过多，已跳过冲突扫描", "Too many enabled rules; conflict scan skipped" },
         { "发现 ", "Found " },
         { " 处规则冲突/重复，建议前往规则页检查", " rule conflict(s)/duplicate(s); check the Rules page" },
         { "限速规则：应用 ", "Rate limits: app " },
@@ -698,7 +699,6 @@ const std::unordered_map<std::string, const char*>& Dict() {
         { "行数：分钟 ", "Rows: minute " },
         { " · 小时 ", " · hour " },
         { " · 应用 ", " · app " },
-        { " · 目标 ", " · target " },
         { " · 端口 ", " · port " },
         { "自动压缩：", "Auto-compress: " },
         { "已开启", "on" },
@@ -712,6 +712,15 @@ const std::unordered_map<std::string, const char*>& Dict() {
         { " 处规则冲突/重复：同范围不同动作按规则优先级（更具体者优先）执行", " rule conflict(s)/duplicate(s): overlapping rules with different actions use rule priority (more specific wins)" },
         { "…另有 ", "…plus " },
         { " 处，见下方标有 ! 的行", " more; see rows marked with !" },
+        // 英文词条巡检补齐（此前缺失、英文模式下回退中文）
+        { "上行 ", "Upload " },
+        { " · 当前连接 ", " · active connections " },
+        { "时间", "Time" },
+        { "次数", "Count" },
+        { " 个端口 · 点击行查看详情 · 右键设置限速",
+          " ports · click a row for details · right-click to set a rate limit" },
+        { " · 点击表头排序", " · click headers to sort" },
+        { "共 ", "Total " },
     };
     return d;
 }

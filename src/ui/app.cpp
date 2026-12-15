@@ -1830,7 +1830,8 @@ void App::RequestDiagnostics() {
                 diagLoaded_ = true;
                 diag_ = DiagData();
                 diag_.ok = false;
-                diag_.msg = TR("后台服务未连接，无法获取诊断信息");
+                diagRaw_.clear();  // 连接断开后不允许再复制上一份过期诊断 JSON
+                diag_.msg = "后台服务未连接，无法获取诊断信息";
             }
             return;
         }
@@ -1912,6 +1913,7 @@ void App::ApplyDiagnosticsJson(const std::string& raw) {
                 d.rulesDeny = rj.value("deny", 0ull);
                 d.rulesAsk = rj.value("ask", 0ull);
                 d.rulesConflicts = rj.value("conflicts", 0ull);
+                d.rulesConflictScanSkipped = rj.value("conflictScanSkipped", false);
                 d.groups = rj.value("groups", 0ull);
                 d.groupsEnabled = rj.value("groupsEnabled", 0ull);
             }
@@ -1961,13 +1963,16 @@ void App::ApplyDiagnosticsJson(const std::string& raw) {
     } catch (...) {
         d = DiagData();
         d.ok = false;
-        d.msg = TR("诊断信息解析失败");
+        // 统一存中文原文，由绘制处 TR 一次；避免切换语言后残留旧语言文本。
+        d.msg = "诊断信息解析失败";
     }
     diag_ = std::move(d);
 }
 
 void App::DoAnswer(std::uint64_t token, int action, int kind, std::uint64_t ttl, bool narrow) {
-    if (demo_ && token == 0) demoPrompt_ = false;
+    // token 0 只用于演示询问；无论是否处于 demo 模式，答复后都应关闭，否则
+    // --demo-prompt 单独使用时会永久遮住首次使用引导。
+    if (token == 0) demoPrompt_ = false;
     if (remote_) {
         nlohmann::json j;
         j["cmd"] = "answer";
@@ -2111,6 +2116,8 @@ void App::OnKey(int sdlKey, bool ctrl, bool shift) {
         }
         return;
     }
+    // 引导会话仍在但被询问弹窗暂缓：屏蔽 Ctrl+K / 切页等按键，避免命令面板盖住询问。
+    if (onboardOpen_) return;
     // 命令面板：Ctrl+K 开关；打开时拦截方向键/回车/Esc，其余按键交给文本框
     if (ctrl && sdlKey == SDLK_K) {
         if (paletteOpen_) ClosePalette();

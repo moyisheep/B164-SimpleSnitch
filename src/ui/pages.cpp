@@ -2967,11 +2967,15 @@ void App::RenderRules(Painter& p, float x, float y, float w, float h) {
                p.Fit(Font::Small, TR("绿点：拒绝规则已直接下发拦截（进程路径 / 精确 IP / 单端口）；未命中规则的流量按上方默认动作处理，命中规则的按规则执行。"), w),
                x, y + 37.0f, kFaint);
     // 冲突/重复检测：每次绘制按当前规则即时计算，编辑后下一帧自动刷新。
-    // 规则过多（> kRuleConflictScanLimit）时跳过，避免 O(n²) 扫描拖慢界面。
-    const bool conflictScanSkipped =
-        uiRules_.Rules().size() > kRuleConflictScanLimit;
+    // 与服务端诊断口径一致：只扫描自身启用且所属组启用的规则，按启用数限流，
+    // 避免「总规则数超限但实际启用很少」时误跳过，或禁用组规则被误报冲突。
+    std::vector<Rule> activeRules;
+    activeRules.reserve(uiRules_.Rules().size());
+    for (const Rule& r : uiRules_.Rules())
+        if (r.enabled && uiRules_.GroupIsEnabled(r.groupId)) activeRules.push_back(r);
+    const bool conflictScanSkipped = activeRules.size() > kRuleConflictScanLimit;
     const std::vector<RuleConflict> conflicts =
-        conflictScanSkipped ? std::vector<RuleConflict>() : DetectRuleConflicts(uiRules_.Rules());
+        conflictScanSkipped ? std::vector<RuleConflict>() : DetectRuleConflicts(activeRules);
     std::unordered_map<std::uint64_t, std::string> ruleNames;
     std::unordered_set<std::uint64_t> conflictIds;
     if (!conflicts.empty()) {
@@ -3011,6 +3015,17 @@ void App::RenderRules(Painter& p, float x, float y, float w, float h) {
             p.DrawText(Font::Small, p.Fit(Font::Small, ln, w - 58.0f), x + 32.0f,
                        ty + 29.0f + shown * 18.0f, kDim);
         }
+        ty += bh + 8.0f;
+    }
+    if (conflictScanSkipped) {
+        // 与诊断页口径一致：超过阈值时明确告知已跳过，而不是显示「无冲突」的假象。
+        const float bh = 34.0f;
+        p.FillRoundRect(x, ty, w, bh, 10.0f, WithA(kWarn, 22));
+        p.StrokeRoundRect(x, ty, w, bh, 10.0f, 1.0f, WithA(kWarn, 90));
+        p.FillCircle(x + 16.0f, ty + 17.0f, 3.2f, kWarn);
+        const std::string head = TR("启用规则过多，已跳过冲突扫描") + "（> " +
+                                 std::to_string(kRuleConflictScanLimit) + "）";
+        p.DrawText(Font::Small, p.Fit(Font::Small, head, w - 40.0f), x + 28.0f, ty + 9.0f, kWarn);
         ty += bh + 8.0f;
     }
     const float th = h - (ty - y);
@@ -3650,7 +3665,10 @@ void App::RenderDiagnostics(Painter& p, float x, float y, float wOut, float h) {
     const float hPaths = 138.0f;
     float total = hTool + gap + hChecks;
     if (hasInfo) {
-        total += (hBackend + gap) + (hTraffic + gap) + (hRules + gap) + (hHistory + gap) + hPaths;
+        // 7 个卡片后各有一次 cy += ... + gap，滚动上限需把全部 gap 计入，
+        // 否则最后一张卡片底部约 2*gap（28px）永远滚不到。
+        total += (hBackend + gap) + (hTraffic + gap) + (hRules + gap) + (hHistory + gap) +
+                 (hPaths + 2.0f * gap);
     }
 
     if (Hover(x, y, wOut, h)) diagScroll_ -= in_.wheel * 52.0f;
@@ -3810,7 +3828,9 @@ void App::RenderDiagnostics(Painter& p, float x, float y, float wOut, float h) {
              TR("规则组：共 ") + FmtNum(diag_.groups) + TR(" 个，已启用 ") + FmtNum(diag_.groupsEnabled) +
                  TR(" 组"),
              kDim);
-        if (diag_.rulesConflicts == 0) {
+        if (diag_.rulesConflictScanSkipped) {
+            line(cy + 84.0f, TR("启用规则过多，已跳过冲突扫描"), kWarn);
+        } else if (diag_.rulesConflicts == 0) {
             line(cy + 84.0f, TR("未发现规则冲突或重复"), kAllow);
         } else {
             line(cy + 84.0f,

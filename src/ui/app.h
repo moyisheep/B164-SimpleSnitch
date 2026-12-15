@@ -54,9 +54,12 @@ public:
     bool HandCursor() const { return hand_; }
     int ScalePref() const { return scalePref_; }
     bool TakeScaleChanged() { const bool r = scaleChanged_; scaleChanged_ = false; return r; }
-    bool OnboardingOpen() const { return OnboardingActive(); }  // 主循环快捷键（F8/F9/F10）据此屏蔽
-    // 有待处理询问弹窗时暂缓引导显示与输入拦截，避免询问被引导盖住而超时。
-    bool OnboardingActive() const { return onboardOpen_ && model_.prompts.empty(); }
+    // 主循环快捷键（F8/F9/F10、Ctrl+K）据此屏蔽：引导会话未结束期间一律走 App::OnKey。
+    bool OnboardingOpen() const { return onboardOpen_; }
+    // 有待处理询问弹窗或演示询问时暂缓引导显示与输入拦截，避免询问被引导盖住而超时。
+    bool OnboardingActive() const {
+        return onboardOpen_ && model_.prompts.empty() && !demoPrompt_;
+    }
 
 private:
     struct AppRow {
@@ -245,6 +248,7 @@ private:
         // 规则与限速
         std::uint64_t rulesTotal = 0, rulesEnabled = 0, rulesAllow = 0, rulesDeny = 0, rulesAsk = 0,
                       rulesConflicts = 0, groups = 0, groupsEnabled = 0;
+        bool rulesConflictScanSkipped = false;
         std::uint64_t limitApp = 0, limitIp = 0, limitPort = 0, limitHits = 0;
         // 历史数据库
         bool histReady = false, histAutoCompress = false;
