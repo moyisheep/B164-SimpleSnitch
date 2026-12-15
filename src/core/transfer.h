@@ -42,16 +42,6 @@ public:
     static std::string BuildExportJson(const RuleSet& set);
     static ImportStat ParseImportJson(const std::string& text, RuleSet* set, bool replace);
 
-    // Profile = <root>/profiles/<name>.json 的一份导出快照；名字限 [A-Za-z0-9._-] ≤64。
-    static bool ValidProfileName(const std::string& name);
-    static bool SaveProfile(const RuleSet& set, const Paths& paths, const std::string& name,
-                            std::string* err);
-    static bool ListProfiles(const Paths& paths, std::vector<std::string>* names, std::string* err);
-    static ImportStat LoadProfile(RuleSet* set, const Paths& paths, const std::string& name);
-    static bool DeleteProfile(const Paths& paths, const std::string& name, std::string* err);
-
-    static std::string ProfileFile(const Paths& paths, const std::string& name);
-
 private:
     static std::uint64_t Fnv1a(const std::string& s);
 };

@@ -571,13 +571,14 @@ HistorySummary HistoryDb::Summary() const {
     const std::int64_t today = LocalDayKey(static_cast<std::int64_t>(std::time(nullptr)));
     {
         Stmt q(db_, "SELECT COUNT(*), COALESCE(MIN(ts),0), COALESCE(MAX(ts),0),"
-                    " COALESCE(SUM(rx),0), COALESCE(SUM(tx),0) FROM day");
+                    " COALESCE(SUM(rx),0), COALESCE(SUM(tx),0), COALESCE(SUM(denied),0) FROM day");
         if (q.Step()) {
             s.days = static_cast<std::uint32_t>(q.ColI64(0));
             s.oldestDay = q.ColI64(1);
             s.newestDay = q.ColI64(2);
             s.totalRx = static_cast<std::uint64_t>(q.ColI64(3));
             s.totalTx = static_cast<std::uint64_t>(q.ColI64(4));
+            s.totalDenied = static_cast<std::uint64_t>(q.ColI64(5));
         }
     }
     auto sumDays = [&](std::int64_t fromDay, std::uint64_t* rx, std::uint64_t* tx) {
@@ -589,25 +590,28 @@ HistorySummary HistoryDb::Summary() const {
         }
     };
     {
-        Stmt q(db_, "SELECT rx,tx FROM day WHERE ts=?1");
+        Stmt q(db_, "SELECT rx,tx,denied FROM day WHERE ts=?1");
         q.BindI64(1, today);
         if (q.Step()) {
             s.todayRx = static_cast<std::uint64_t>(q.ColI64(0));
             s.todayTx = static_cast<std::uint64_t>(q.ColI64(1));
+            s.todayDenied = static_cast<std::uint64_t>(q.ColI64(2));
         }
     }
     sumDays(today - 6, &s.weekRx, &s.weekTx);
     sumDays(today - 29, &s.monthRx, &s.monthTx);
     // 当前分钟尚未落盘的增量也计入今日/近 7 天/近 30 天，界面无需等满一分钟才显示。
-    if (started_ && curDay_ == today && (minDelta_.rx || minDelta_.tx)) {
+    if (started_ && curDay_ == today && (minDelta_.rx || minDelta_.tx || minDelta_.denied)) {
         s.todayRx += minDelta_.rx;
         s.todayTx += minDelta_.tx;
+        s.todayDenied += minDelta_.denied;
         s.weekRx += minDelta_.rx;
         s.weekTx += minDelta_.tx;
         s.monthRx += minDelta_.rx;
         s.monthTx += minDelta_.tx;
         s.totalRx += minDelta_.rx;
         s.totalTx += minDelta_.tx;
+        s.totalDenied += minDelta_.denied;
         if (s.newestDay < today) s.days += 1;
     }
     auto cnt = [&](const char* table) -> std::uint64_t {

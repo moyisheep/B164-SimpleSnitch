@@ -178,13 +178,11 @@ std::string Store::ConfigJson(const Config& c) {
     j["format"] = 1; j["mode"] = ToString(c.mode);
     j["defaultFilter"] = ToString(c.defaultFilter);
     j["observeOnly"] = c.observeOnly; j["autoStartBackend"] = c.autoStartBackend;
-    j["toastEnabled"] = c.toastEnabled; j["privacyEnabled"] = c.privacyEnabled;
-    j["denyLogToFile"] = c.denyLogToFile; j["backendName"] = c.backendName;
     j["dnsSnoopEnabled"] = c.dnsSnoopEnabled; j["sniEnabled"] = c.sniEnabled;
     j["resolveHostnames"] = c.resolveHostnames;
     j["askTimeoutMs"] = c.askTimeoutMs; j["cacheTtlSec"] = c.cacheTtlSec;
-    j["pendingCap"] = c.pendingCap; j["cacheBits"] = c.cacheBits;
-    j["minLogLevel"] = c.minLogLevel; j["ignorePaths"] = c.ignorePaths;
+    j["pendingCap"] = c.pendingCap;
+    j["minLogLevel"] = c.minLogLevel;
     return j.dump(2);
 }
 
@@ -202,22 +200,12 @@ bool Store::ConfigFromJson(const std::string& text, Config* c, std::string* err)
     c->defaultFilter = ParseEnum(JStr(j, "defaultFilter"), c->defaultFilter, 3);
     c->observeOnly = JGet<bool>(j, "observeOnly", c->observeOnly);
     c->autoStartBackend = JGet<bool>(j, "autoStartBackend", c->autoStartBackend);
-    c->toastEnabled = JGet<bool>(j, "toastEnabled", c->toastEnabled);
-    c->privacyEnabled = JGet<bool>(j, "privacyEnabled", c->privacyEnabled);
-    c->denyLogToFile = JGet<bool>(j, "denyLogToFile", c->denyLogToFile);
     c->dnsSnoopEnabled = JGet<bool>(j, "dnsSnoopEnabled", c->dnsSnoopEnabled); c->sniEnabled = JGet<bool>(j, "sniEnabled", c->sniEnabled);
     c->resolveHostnames = JGet<bool>(j, "resolveHostnames", c->resolveHostnames);
     c->askTimeoutMs = JGet<std::uint64_t>(j, "askTimeoutMs", c->askTimeoutMs);
     c->cacheTtlSec = JGet<std::uint64_t>(j, "cacheTtlSec", c->cacheTtlSec);
     c->pendingCap = JGet<std::size_t>(j, "pendingCap", c->pendingCap);
-    c->cacheBits = JGet<int>(j, "cacheBits", c->cacheBits);
     c->minLogLevel = JGet<int>(j, "minLogLevel", c->minLogLevel);
-    c->backendName = JStr(j, "backendName");
-    if (j.contains("ignorePaths") && j.at("ignorePaths").is_array()) {
-        c->ignorePaths.clear();
-        for (const json& s : j.at("ignorePaths"))
-            if (s.is_string()) c->ignorePaths.push_back(s.get<std::string>());
-    }
     c->Clamp();
     return true;
 }
@@ -283,17 +271,6 @@ bool Store::ReadText(const std::string& file, std::string* out, std::string* err
     if (rd != static_cast<std::size_t>(sz)) {
         out->clear(); if (err) *err = "short read"; return false;
     }
-    return true;
-}
-
-bool Store::AppendDenyLog(const Paths& paths, const std::string& line, std::string* err) {
-    std::FILE* f = std::fopen(paths.denyLogFile.c_str(), "ab");
-    if (!f) { if (err) *err = "fopen deny log failed"; return false; }
-    const std::size_t n = line.size();
-    const std::size_t w = n ? std::fwrite(line.data(), 1, n, f) : 0;
-    std::fputc('\n', f);
-    std::fclose(f);
-    if (w != n) { if (err) *err = "short append"; return false; }
     return true;
 }
 

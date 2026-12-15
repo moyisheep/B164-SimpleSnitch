@@ -194,15 +194,6 @@ bool RuleSet::RemoveRule(std::uint64_t id) {
     return true;
 }
 
-bool RuleSet::UpdateRule(const Rule& r) {
-    const int i = IndexOf(r.id);
-    if (i < 0) return false;
-    Rule copy = r;
-    copy.stats = rules_[i].stats;
-    rules_[i] = copy;
-    return true;
-}
-
 bool RuleSet::MoveRule(std::uint64_t id, int delta) {
     const int i = IndexOf(id);
     if (i < 0) return false;
@@ -235,23 +226,6 @@ std::uint32_t RuleSet::AddGroup(const Group& g) {
     else if (copy.id >= nextGroupId_) nextGroupId_ = copy.id + 1;
     groups_.push_back(copy);
     return copy.id;
-}
-
-bool RuleSet::RemoveGroup(std::uint32_t id) {
-    if (id == kGroupBuiltin) return false;
-    for (std::size_t i = 0; i < groups_.size(); ++i) {
-        if (groups_[i].id == id) {
-            groups_.erase(groups_.begin() + i);
-            return true;
-        }
-    }
-    return false;
-}
-
-bool RuleSet::SetGroupEnabled(std::uint32_t id, bool on) {
-    for (std::size_t i = 0; i < groups_.size(); ++i)
-        if (groups_[i].id == id) { groups_[i].enabled = on; return true; }
-    return false;
 }
 
 bool RuleSet::GroupIsEnabled(std::uint32_t id) const {
@@ -318,22 +292,11 @@ RuleTable::RuleTable() : cur_(std::make_shared<const CompiledRules>()) {}
 void RuleTable::Publish(std::shared_ptr<const CompiledRules> next) {
     std::lock_guard<std::mutex> lk(mu_);
     cur_ = next ? next : std::make_shared<const CompiledRules>();
-    ++version_;
 }
 
 std::shared_ptr<const CompiledRules> RuleTable::Read() const {
     std::lock_guard<std::mutex> lk(mu_);
     return cur_;
-}
-
-std::uint64_t RuleTable::Version() const {
-    std::lock_guard<std::mutex> lk(mu_);
-    return version_;
-}
-
-std::size_t RuleTable::RuleCount() const {
-    std::lock_guard<std::mutex> lk(mu_);
-    return cur_ ? cur_->Size() : 0;
 }
 
 }  // namespace ssn

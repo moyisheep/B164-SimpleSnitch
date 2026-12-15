@@ -50,6 +50,7 @@ bool DnsIndex::LoadApi() {
     dnsapi_ = m;
     fnGet_ = reinterpret_cast<void*>(::GetProcAddress(m, "DnsGetCacheDataTable"));
     fnFree_ = reinterpret_cast<void*>(::GetProcAddress(m, "DnsFree"));
+    fnQuery_ = reinterpret_cast<void*>(::GetProcAddress(m, "DnsQuery_W"));
     if (!fnGet_ || !fnFree_) {
         err_ = "dnsapi 缺少 DnsGetCacheDataTable/DnsFree";
         return false;
@@ -61,6 +62,50 @@ bool DnsIndex::LoadApi() {
     return apiOk_;
 }
 
+#ifdef _WIN32
+std::string DnsIndex::ResolveReverseLocked(const IpAddr& ip) const {
+    using QueryFn = DNS_STATUS(WINAPI*)(PCWSTR, WORD, DWORD, PVOID, PDNS_RECORDW*, PVOID*);
+    using FreeFn = void(WINAPI*)(void*, DNS_FREE_TYPE);
+    if (!fnQuery_ || !fnFree_) return std::string();
+    std::string rev;
+    char buf[16];
+    if (ip.v6) {
+        static const char* const kHex = "0123456789abcdef";
+        rev.reserve(72);
+        for (int i = 15; i >= 0; --i) {
+            rev += kHex[(ip.b[i] >> 4) & 0x0F];
+            rev += '.';
+            rev += kHex[ip.b[i] & 0x0F];
+            rev += '.';
+        }
+        rev += "ip6.arpa";
+    } else {
+        for (int i = 3; i >= 0; --i) {
+            std::snprintf(buf, sizeof(buf), "%u.", static_cast<unsigned>(ip.b[i]));
+            rev += buf;
+        }
+        rev += "in-addr.arpa";
+    }
+    std::wstring w;
+    w.reserve(rev.size());
+    for (char c : rev) w.push_back(static_cast<wchar_t>(static_cast<unsigned char>(c)));
+    PDNS_RECORDW res = nullptr;
+    // 0x10 = DNS_QUERY_NO_WIRE_QUERY：只读本机缓存，绝不联网。
+    const DNS_STATUS st = reinterpret_cast<QueryFn>(fnQuery_)(w.c_str(), DNS_TYPE_PTR, 0x10, nullptr, &res, nullptr);
+    std::string host;
+    if (st == 0 && res != nullptr) {
+        for (PDNS_RECORDW r = res; r != nullptr; r = r->pNext) {
+            if (r->wType != DNS_TYPE_PTR || r->Data.PTR.pNameHost == nullptr) continue;
+            host = LowerAscii(WideToUtf8(r->Data.PTR.pNameHost));
+            while (!host.empty() && host.back() == '.') host.pop_back();
+            if (!host.empty()) break;
+        }
+    }
+    if (res) reinterpret_cast<FreeFn>(fnFree_)(res, DnsFreeRecordList);
+    return host;
+}
+#endif
+
 void DnsIndex::Poll(std::uint64_t nowMs) {
     if (!LoadApi()) return;
 #ifdef _WIN32
@@ -68,14 +113,18 @@ void DnsIndex::Poll(std::uint64_t nowMs) {
     using FreeFn = void(WINAPI*)(void*, DNS_FREE_TYPE);
     PDNS_RECORDW list = nullptr;
     const DNS_STATUS st = reinterpret_cast<GetFn>(fnGet_)(&list);
-    if (st != 0) {
+    // 实测部分 Windows 版本在列表有效时仍返回非 0（例如 rc=1），不能因为 st!=0 就丢弃数据。
+    if (list == nullptr) {
         char buf[64];
         std::snprintf(buf, sizeof(buf), "DnsGetCacheDataTable rc=%ld", static_cast<long>(st));
         std::lock_guard<std::mutex> lk(mu_);
+        lastNowMs_ = nowMs;
         err_ = buf;
         return;
     }
     std::lock_guard<std::mutex> lk(mu_);
+    lastNowMs_ = nowMs;
+    err_.clear();
     for (PDNS_RECORDW r = list; r != nullptr; r = r->pNext) {
         if (r->pName == nullptr) continue;
         if (r->wType != DNS_TYPE_A && r->wType != DNS_TYPE_AAAA) continue;
@@ -112,6 +161,10 @@ void DnsIndex::Poll(std::uint64_t nowMs) {
             ++it;
         }
     }
+    for (auto it = revMiss_.begin(); it != revMiss_.end();) {
+        if (it->second <= nowMs) it = revMiss_.erase(it);
+        else ++it;
+    }
     if (list) reinterpret_cast<FreeFn>(fnFree_)(list, DnsFreeRecordList);
 #endif
 }
@@ -119,8 +172,28 @@ void DnsIndex::Poll(std::uint64_t nowMs) {
 std::string DnsIndex::Lookup(const IpAddr& ip) const {
     std::lock_guard<std::mutex> lk(mu_);
     auto it = map_.find(ip);
-    if (it == map_.end()) return std::string();
-    return it->second.host;
+    if (it != map_.end()) return it->second.host;
+#ifdef _WIN32
+    // 正向缓存未命中时，尝试只读缓存的反向 PTR 记录（例如系统做过反查时可直接命中）。
+    if (!fnQuery_ || lastNowMs_ == 0) return std::string();
+    auto mi = revMiss_.find(ip);
+    if (mi != revMiss_.end() && lastNowMs_ < mi->second) return std::string();
+    if (lastNowMs_ < lastRevTick_ || lastNowMs_ - lastRevTick_ < 250ull) return std::string();
+    lastRevTick_ = lastNowMs_;
+    std::string host = ResolveReverseLocked(ip);
+    if (host.empty()) {
+        if (revMiss_.size() < 4096) revMiss_[ip] = lastNowMs_ + 30000ull;
+        return std::string();
+    }
+    if (map_.size() < kMaxEntries) {
+        Ent& e = map_[ip];
+        e.host = host;
+        e.expireMs = lastNowMs_ + 300000ull;
+    }
+    return host;
+#else
+    return std::string();
+#endif
 }
 
 std::size_t DnsIndex::Count() const {

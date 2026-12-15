@@ -230,6 +230,23 @@ private:
                 replyJson(rt->IpDetailJson(j.value("ip", std::string())));
             } else if (cmd == "history") {
                 replyJson(rt->HistorySummaryJson());
+            } else if (cmd == "set_data_dir") {
+                std::string dir = j.value("dir", std::string());
+                const std::string base = g_svcHomeOverride.empty() ? ServiceHome() : g_svcHomeOverride;
+                if (dir.empty()) dir = base;
+                std::string msg;
+                const bool ok = rt->ChangeDataDir(dir, &msg);
+                if (ok) {
+                    const std::string norm = rt->PathsRef().root;
+                    WriteDataDirPointer(base, norm == base ? std::string() : norm);
+                }
+                nlohmann::json r;
+                r["req"] = req;
+                r["kind"] = "datadir";
+                r["ok"] = ok;
+                r["msg"] = msg;
+                r["dir"] = rt->PathsRef().root;
+                pendingReplies_.push_back(r.dump());
             }
         } catch (...) {
             SSN_LOGW("bad pipe command");
@@ -289,10 +306,14 @@ private:
 };
 
 void HostMain(HANDLE stopEvent) {
-    const std::string home = g_svcHomeOverride.empty() ? ServiceHome() : g_svcHomeOverride;
+    const std::string baseHome = g_svcHomeOverride.empty() ? ServiceHome() : g_svcHomeOverride;
+    CreateDirectoryA(baseHome.c_str(), nullptr);
+    Log::Get().SetFile((baseHome + "\\service.log").c_str());
+    // 数据目录指针文件允许用户把数据迁移到其它磁盘/目录，服务重启后仍生效。
+    const std::string ptr = ReadDataDirPointer(baseHome);
+    const std::string home = ptr.empty() ? baseHome : ptr;
     CreateDirectoryA(home.c_str(), nullptr);
-    Log::Get().SetFile((home + "\\service.log").c_str());
-    SSN_LOGI("service host starting home=%s", home.c_str());
+    SSN_LOGI("service host starting home=%s base=%s", home.c_str(), baseHome.c_str());
     Runtime rt;
     if (!rt.Init(home, false)) {
         SSN_LOGE("service runtime init failed");
@@ -370,16 +391,6 @@ int RunServiceHost(bool consoleMode, const std::string& homeOverride) {
     return 0;
 }
 
-bool ServiceInstalled() {
-    SC_HANDLE scm = OpenSCManagerW(nullptr, nullptr, SC_MANAGER_CONNECT);
-    if (!scm) return false;
-    SC_HANDLE svc = OpenServiceW(scm, kSvcName, SERVICE_QUERY_STATUS);
-    const bool ok = (svc != nullptr);
-    if (svc) CloseServiceHandle(svc);
-    CloseServiceHandle(scm);
-    return ok;
-}
-
 bool InstallService(std::string* err) {
     wchar_t exe[MAX_PATH] = { 0 };
     if (GetModuleFileNameW(nullptr, exe, MAX_PATH) == 0) {
@@ -413,29 +424,6 @@ bool InstallService(std::string* err) {
     CloseServiceHandle(scm);
     if (!started && se != ERROR_SERVICE_ALREADY_RUNNING) {
         if (err) *err = "StartService 失败 rc=" + std::to_string(se);
-        return false;
-    }
-    return true;
-}
-
-bool StartInstalledService(std::string* err) {
-    SC_HANDLE scm = OpenSCManagerW(nullptr, nullptr, SC_MANAGER_CONNECT);
-    if (!scm) {
-        if (err) *err = "OpenSCManager 失败";
-        return false;
-    }
-    SC_HANDLE svc = OpenServiceW(scm, kSvcName, SERVICE_START);
-    if (!svc) {
-        if (err) *err = "服务未安装";
-        CloseServiceHandle(scm);
-        return false;
-    }
-    const BOOL ok = StartServiceW(svc, 0, nullptr);
-    const DWORD e = GetLastError();
-    CloseServiceHandle(svc);
-    CloseServiceHandle(scm);
-    if (!ok && e != ERROR_SERVICE_ALREADY_RUNNING) {
-        if (err) *err = "StartService 失败 rc=" + std::to_string(e);
         return false;
     }
     return true;

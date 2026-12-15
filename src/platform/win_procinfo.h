@@ -35,7 +35,6 @@ public:
     void Put(std::uint64_t key, std::uint32_t pid, std::uint64_t ttlMs);
     void Clear();
     std::uint64_t Hits() const { return hits_; }
-    std::uint64_t Lookups() const { return lookups_; }
 
 private:
     struct Ent {

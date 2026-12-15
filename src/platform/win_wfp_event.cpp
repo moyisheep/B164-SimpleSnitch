@@ -321,16 +321,4 @@ void WfpBackend::SyncDenies(const std::vector<std::string>& paths) {
     SSN_LOGI("wfp denies applied total=%zu added=%d", denies_.size(), added);
 }
 
-void WfpBackend::SetStrict(bool on) {
-    strict_ = on;
-    std::lock_guard<std::mutex> lk(mu_);
-    if (engine_ == nullptr) return;
-    if (on) {
-        InstallDefaultBlockLocked();
-    } else {
-        RemoveDefaultBlockLocked();
-    }
-    SSN_LOGW("wfp strict=%d defaultBlock=%d", on ? 1 : 0, blockOn_ ? 1 : 0);
-}
-
 }  // namespace ssn

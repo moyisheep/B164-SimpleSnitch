@@ -26,15 +26,21 @@ private:
         std::uint64_t expireMs = 0;
     };
     bool LoadApi();
+    // 仅查询本机缓存（DNS_QUERY_NO_WIRE_QUERY）的反向 PTR 解析，作为正向缓存未命中时的兜底。
+    std::string ResolveReverseLocked(const IpAddr& ip) const;
 
     mutable std::mutex mu_;
-    std::unordered_map<IpAddr, Ent, IpAddrHash> map_;
+    mutable std::unordered_map<IpAddr, Ent, IpAddrHash> map_;
     void* dnsapi_ = nullptr;
     void* fnGet_ = nullptr;
     void* fnFree_ = nullptr;
+    void* fnQuery_ = nullptr;
     bool apiTried_ = false;
     bool apiOk_ = false;
     std::string err_;
+    mutable std::uint64_t lastNowMs_ = 0;
+    mutable std::uint64_t lastRevTick_ = 0;
+    mutable std::unordered_map<IpAddr, std::uint64_t, IpAddrHash> revMiss_;
 };
 
 }  // namespace ssn

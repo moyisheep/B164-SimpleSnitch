@@ -15,7 +15,6 @@ public:
                        const std::string& dbSnapshotFile, std::string* err);
     // 校验并解包覆盖到数据目录；调用前应确保历史库已关闭（Runtime::RestoreFrom 会处理）。
     static bool Restore(const Paths& paths, const std::string& inFile, std::string* err);
-    static const char* Extension() { return ".ssnbak"; }
 };
 
 }  // namespace ssn

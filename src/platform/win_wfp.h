@@ -91,13 +91,10 @@ public:
     // 黑名单制：默认放行（不挂兜底块），只把 Deny 规则的程序落成 BLOCK filter。
     void SyncDenies(const std::vector<std::string>& paths) override;
     // 严格模式（Ask/Deny 全拦）才挂无条件兜底块；默认关，否则默认拒绝会直接断网。
-    void SetStrict(bool on);
-    bool Strict() const { return strict_; }
     // 挂上 DNS 嗅探表后在 push FlowEvent 之前填 flow.host（时序约束同 WinBackend）。
     void SetDns(DnsSnoop* dns) { dns_.store(dns, std::memory_order_release); }
     void SetObserveOnly(bool on) { observeOnly_.store(on ? 1 : 0, std::memory_order_relaxed); }
     bool IsAvailable() const { return available_.load(std::memory_order_relaxed); }
-    std::uint64_t BlockedNow() const { return blockedApps_.load(std::memory_order_relaxed); }
 
     // BFE 回调线程入口：只做 map 查找 + 挂 filter + 入环，绝不阻塞、不做决策。
     // 参数实为 const FWPM_NET_EVENT1*，抹成 void* 使本头不依赖 SDK。

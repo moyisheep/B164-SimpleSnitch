@@ -198,11 +198,6 @@ bool WinBackend::ReleaseLocked(std::uint64_t flowKey, FilterAction action) {
     return true;
 }
 
-void WinBackend::ResolveFlow(std::uint64_t flowKey, FilterAction action) {
-    std::lock_guard<std::mutex> lk(heldMu_);
-    if (!ReleaseLocked(flowKey, action)) ++lateResolve_;
-}
-
 void WinBackend::BindToken(std::uint64_t token, std::uint64_t flowKey) {
     if (token == 0 || flowKey == 0) return;
     std::lock_guard<std::mutex> lk(heldMu_);

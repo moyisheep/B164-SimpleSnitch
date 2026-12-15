@@ -15,11 +15,16 @@
 #include <shellapi.h>
 #endif
 
+#include <atomic>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
+#include <cwchar>
 #include <string>
+#include <vector>
 
 #include "app.h"
+#include "app_icon.h"
 #include "backup.h"
 #include "config.h"
 #include "gfx.h"
@@ -61,6 +66,30 @@ void ShowBox(const std::string& text, bool err) {
 #else
     std::fprintf(stderr, "%s\n", text.c_str());
 #endif
+}
+
+constexpr wchar_t kSingleCls[] = L"SimpleSnitchSingleWnd";
+constexpr UINT kMsgActivate = WM_APP + 0x5352;
+std::atomic<bool> g_activateReq{ false };
+
+LRESULT CALLBACK SingleWndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
+    if (m == kMsgActivate) {
+        g_activateReq.store(true);
+        return 0;
+    }
+    return DefWindowProcW(h, m, w, l);
+}
+
+// 每个数据目录一个互斥量：同一份数据只允许一个界面实例（不同 --home 的演示实例可并行）。
+std::wstring SingleMutexName(const std::string& root) {
+    std::uint64_t h = 1469598103934665603ull;
+    for (unsigned char c : root) {
+        h ^= c;
+        h *= 1099511628211ull;
+    }
+    wchar_t buf[80];
+    std::swprintf(buf, 80, L"Local\\SimpleSnitch_UI_%016llX", static_cast<unsigned long long>(h));
+    return std::wstring(buf);
 }
 
 void DarkTitleBar(SDL_Window* win) {
@@ -140,7 +169,10 @@ int main(int argc, char** argv) {
 
     // 命令行备份/恢复：不启动界面，直接操作数据目录（恢复前请先停止后台服务）。
     if (!backupFile.empty() || !restoreFile.empty()) {
-        const ssn::Paths paths = ssn::BuildPaths(home);
+        std::string dataHome = home;
+        const std::string ptr = ssn::ReadDataDirPointer(dataHome);
+        if (!ptr.empty()) dataHome = ptr;
+        const ssn::Paths paths = ssn::BuildPaths(dataHome);
         std::string err;
         ssn::EnsureRootDirs(paths, &err);
         if (!backupFile.empty()) {
@@ -157,6 +189,42 @@ int main(int argc, char** argv) {
         }
         ShowBox("恢复失败：" + err, true);
         return 1;
+    }
+
+    // 单实例：按实际数据目录区分，重复启动时激活已有窗口后直接退出。
+    std::string effectiveHome = home;
+    {
+        const std::string ptr = ssn::ReadDataDirPointer(effectiveHome);
+        if (!ptr.empty()) effectiveHome = ptr;
+    }
+    const std::wstring mutexName = SingleMutexName(effectiveHome);
+    HANDLE singleMutex = CreateMutexW(nullptr, TRUE, mutexName.c_str());
+    if (singleMutex != nullptr && GetLastError() == ERROR_ALREADY_EXISTS) {
+        HWND prev = nullptr;
+        for (int i = 0; i < 40 && prev == nullptr; ++i) {
+            prev = FindWindowW(kSingleCls, mutexName.c_str());
+            if (prev == nullptr) Sleep(50);
+        }
+        if (prev != nullptr) {
+            DWORD pid = 0;
+            GetWindowThreadProcessId(prev, &pid);
+            if (pid != 0) AllowSetForegroundWindow(pid);
+            PostMessageW(prev, kMsgActivate, 0, 0);
+        }
+        CloseHandle(singleMutex);
+        return 0;
+    }
+    HWND singleWnd = nullptr;
+    {
+        WNDCLASSEXW wc;
+        std::memset(&wc, 0, sizeof(wc));
+        wc.cbSize = sizeof(wc);
+        wc.lpfnWndProc = SingleWndProc;
+        wc.hInstance = GetModuleHandleW(nullptr);
+        wc.lpszClassName = kSingleCls;
+        RegisterClassExW(&wc);
+        singleWnd = CreateWindowExW(0, kSingleCls, mutexName.c_str(), WS_OVERLAPPED, 0, 0, 0, 0, nullptr,
+                                    nullptr, GetModuleHandleW(nullptr), nullptr);
     }
 
     ssn::App app;
@@ -198,6 +266,29 @@ int main(int argc, char** argv) {
         return 1;
     }
     SDL_SetWindowMinimumSize(win, static_cast<int>(960 * scale), static_cast<int>(620 * scale));
+    HICON bigIcon = nullptr, smallIcon = nullptr;
+    {
+        int bigSz = GetSystemMetrics(SM_CXICON);
+        if (bigSz < 32) bigSz = 32;
+        int smallSz = GetSystemMetrics(SM_CXSMICON);
+        if (smallSz < 16) smallSz = 16;
+        bigIcon = ssn::CreateAppIconHIcon(bigSz);
+        smallIcon = ssn::CreateAppIconHIcon(smallSz);
+        HWND hwnd = static_cast<HWND>(SDL_GetPointerProperty(SDL_GetWindowProperties(win),
+                                                             SDL_PROP_WINDOW_WIN32_HWND_POINTER, nullptr));
+        if (hwnd != nullptr) {
+            if (bigIcon) SendMessageW(hwnd, WM_SETICON, ICON_BIG, reinterpret_cast<LPARAM>(bigIcon));
+            if (smallIcon) SendMessageW(hwnd, WM_SETICON, ICON_SMALL, reinterpret_cast<LPARAM>(smallIcon));
+        }
+        std::vector<unsigned char> rgba;
+        if (ssn::BuildAppIconRgba(64, &rgba)) {
+            SDL_Surface* surf = SDL_CreateSurfaceFrom(64, 64, SDL_PIXELFORMAT_RGBA32, rgba.data(), 64 * 4);
+            if (surf != nullptr) {
+                SDL_SetWindowIcon(win, surf);
+                SDL_DestroySurface(surf);
+            }
+        }
+    }
     SDL_Renderer* ren = SDL_CreateRenderer(win, nullptr);
     if (!ren) {
         SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_ERROR, "SimpleSnitch", SDL_GetError(), nullptr);
@@ -321,6 +412,13 @@ int main(int argc, char** argv) {
             lastInputMs = SDL_GetTicks();
             dirty = true;
         }
+        if (g_activateReq.exchange(false)) {
+            SDL_ShowWindow(win);
+            if ((SDL_GetWindowFlags(win) & SDL_WINDOW_MINIMIZED) != 0) SDL_RestoreWindow(win);
+            SDL_RaiseWindow(win);
+            lastInputMs = SDL_GetTicks();
+            dirty = true;
+        }
         if (app.TakeRestoreRequest()) {
             SDL_ShowWindow(win);
             if ((SDL_GetWindowFlags(win) & SDL_WINDOW_MINIMIZED) != 0) SDL_RestoreWindow(win);
@@ -361,6 +459,10 @@ int main(int argc, char** argv) {
     if (curHand) SDL_DestroyCursor(curHand);
     SDL_DestroyRenderer(ren);
     SDL_DestroyWindow(win);
+    if (bigIcon) DestroyIcon(bigIcon);
+    if (smallIcon) DestroyIcon(smallIcon);
+    if (singleWnd) DestroyWindow(singleWnd);
+    if (singleMutex) CloseHandle(singleMutex);
     SDL_Quit();
     return 0;
 }

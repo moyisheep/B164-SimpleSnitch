@@ -58,9 +58,7 @@ public:
     void Add(const Rule& rule, int score, bool groupEnabled, bool netNeedsHost);
     void SortByScore();
 
-    std::size_t Size() const { return items_.size(); }
     bool Empty() const { return items_.empty(); }
-    const std::vector<CompiledRule>& Items() const { return items_; }
 
     FlowVerdict Match(const Flow& f, const ProcRef& p, const MatchCtx& ctx) const;
 
@@ -74,7 +72,6 @@ public:
 
     std::uint64_t AddRule(const Rule& r);
     bool RemoveRule(std::uint64_t id);
-    bool UpdateRule(const Rule& r);
     bool MoveRule(std::uint64_t id, int delta);
     bool Find(std::uint64_t id, Rule* out) const;
     int IndexOf(std::uint64_t id) const;
@@ -83,8 +80,6 @@ public:
     std::vector<Rule>& RulesMut() { return rules_; }
 
     std::uint32_t AddGroup(const Group& g);
-    bool RemoveGroup(std::uint32_t id);
-    bool SetGroupEnabled(std::uint32_t id, bool on);
     bool GroupIsEnabled(std::uint32_t id) const;
     const std::vector<Group>& Groups() const { return groups_; }
 
@@ -132,13 +127,10 @@ public:
 
     void Publish(std::shared_ptr<const CompiledRules> next);
     std::shared_ptr<const CompiledRules> Read() const;
-    std::uint64_t Version() const;
-    std::size_t RuleCount() const;
 
 private:
     mutable std::mutex mu_;
     std::shared_ptr<const CompiledRules> cur_;
-    std::uint64_t version_ = 0;
 };
 
 }  // namespace ssn

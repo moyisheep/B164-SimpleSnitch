@@ -35,6 +35,7 @@ enum : int {
     kIdIoPath = 303,
     kIdBackupPath = 304,
     kIdExportPath = 305,
+    kIdDataDir = 306,
     kIdAppHdr = 600,
     kIdIpHdr = 620,
     kIdPromptRange = 700,

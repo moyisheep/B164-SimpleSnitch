@@ -37,9 +37,6 @@ public:
     static bool SaveConfig(const Config& c, const Paths& paths, std::string* err);
     static bool LoadConfig(Config* c, const Paths& paths, std::string* err);
 
-    // 追加一行到 deny.log；失败静默返回 false，调用方不应因此中断。
-    static bool AppendDenyLog(const Paths& paths, const std::string& line, std::string* err);
-
     // 先写 <file>.tmp 再替换，避免崩溃留下半截 JSON。
     static bool AtomicWrite(const std::string& file, const std::string& text, std::string* err);
     static bool ReadText(const std::string& file, std::string* out, std::string* err);

@@ -53,8 +53,6 @@ class Painter {
 public:
     bool Init(SDL_Renderer* r, float dpi, std::string* err);
     void Shutdown();
-    void SetDpi(float dpi);
-    float Dpi() const { return dpi_; }
 
     void Clear(Color c);
     void FillRect(float x, float y, float w, float h, Color c);

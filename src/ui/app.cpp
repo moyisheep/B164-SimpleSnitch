@@ -42,9 +42,17 @@ bool App::Init(const std::string& cliHome, bool demo, bool minimized) {
     (void)minimized;
     cliHome_ = cliHome;
     demo_ = demo;
-    uiPaths_ = DefaultPaths(cliHome);
+    defaultRoot_ = ResolveConfigRoot(cliHome);
+    std::string effectiveRoot = ReadDataDirPointer(defaultRoot_);
+    if (effectiveRoot.empty()) effectiveRoot = defaultRoot_;
+    uiPaths_ = BuildPaths(effectiveRoot);
     std::string err;
-    EnsureRootDirs(uiPaths_, &err);
+    if (!EnsureRootDirs(uiPaths_, &err)) {
+        // 自定义数据目录不可用（磁盘移除/无权限）时回退默认目录，避免启动失败。
+        effectiveRoot = defaultRoot_;
+        uiPaths_ = BuildPaths(effectiveRoot);
+        EnsureRootDirs(uiPaths_, &err);
+    }
     now_ = NowMs();
     LoadUiPrefs();
     {
@@ -60,11 +68,12 @@ bool App::Init(const std::string& cliHome, bool demo, bool minimized) {
         const std::filesystem::path root(uiPaths_.root);
         backupPath_ = (root / (std::string("backup_") + stamp + ".ssnbak")).string();
         exportPath_ = (root / (std::string("stats_") + stamp + ".csv")).string();
+        dataDirInput_ = uiPaths_.root;
     }
 
     if (demo_) {
         runtime_.reset(new Runtime());
-        localInit_ = runtime_->Init(cliHome, true);
+        localInit_ = runtime_->Init(effectiveRoot, true);
     } else {
         if (client_.Connect(120)) {
             remote_ = true;
@@ -73,7 +82,7 @@ bool App::Init(const std::string& cliHome, bool demo, bool minimized) {
         } else {
             SSN_LOGI("background service not reachable, running local runtime");
             runtime_.reset(new Runtime());
-            localInit_ = runtime_->Init(cliHome, false);
+            localInit_ = runtime_->Init(effectiveRoot, false);
         }
     }
     if (localInit_ && runtime_) {
@@ -114,6 +123,13 @@ void App::OnWindowClose() {
 
 void App::Tick() {
     now_ = NowMs();
+    // 服务模式下服务的 DNS 缓存是 SYSTEM 的，可能缺少用户会话的解析记录；
+    // 界面进程额外轮询本机用户 DNS 缓存作为补充（同样只读缓存，不联网）。
+    if (remote_ && !demo_ && model_.resolveHostnames &&
+        (uiDnsTick_ == 0 || now_ - uiDnsTick_ >= 3000ull)) {
+        uiDnsTick_ = now_;
+        uiDns_.Poll(now_);
+    }
     if (remote_) {
         if (!client_.Connected()) {
             if (now_ - lastConnectTry_ >= 1500ull) {
@@ -155,6 +171,11 @@ void App::Tick() {
                                 lastRulesSync_ = 0;
                                 client_.Send("{\"cmd\":\"get_rules\"}");
                             }
+                        } else if (kind == "datadir" && req != 0 && req == dataDirReq_) {
+                            dataDirReq_ = 0;
+                            const bool ok = j.value("ok", false);
+                            const std::string dir = j.value("dir", dataDirInput_);
+                            OnDataDirChanged(dir, ok, msg);
                         }
                     } catch (...) {
                     }
@@ -201,11 +222,6 @@ void App::Tick() {
         autoTick_ = now_;
         autoOn_ = AutostartEnabled();
     }
-    if (now_ - profilesTick_ >= 2000ull) {
-        profilesTick_ = now_;
-        std::string e;
-        Transfer::ListProfiles(uiPaths_, &profiles_, &e);
-    }
 }
 
 void App::FromSnapshot(const UiSnapshot& s) {
@@ -249,6 +265,12 @@ void App::FromSnapshot(const UiSnapshot& s) {
     m.weekTx = s.weekTx;
     m.monthRx = s.monthRx;
     m.monthTx = s.monthTx;
+    m.histTotalRx = s.histTotalRx;
+    m.histTotalTx = s.histTotalTx;
+    m.histTotalDenied = s.histTotalDenied;
+    m.todayDenied = s.todayDenied;
+    m.dataDir = s.dataDir;
+    m.dnsError = s.dnsError;
     {
         const int dn = static_cast<int>(s.histDailyCount < 30 ? s.histDailyCount : 30);
         m.histDailyRx.assign(s.histDailyRx, s.histDailyRx + dn);
@@ -299,6 +321,20 @@ void App::FromSnapshot(const UiSnapshot& s) {
         r.lastTick = a.lastTick;
         if (!r.host.empty() && !r.ip.empty()) m.ipHost.emplace(r.ip, r.host);
         m.ips.push_back(std::move(r));
+    }
+    if (remote_ && !demo_ && m.resolveHostnames) {
+        const std::uint64_t localHosts = static_cast<std::uint64_t>(uiDns_.Count());
+        if (localHosts > m.dnsHosts) m.dnsHosts = localHosts;
+        for (IpRow& r : m.ips) {
+            if (!r.host.empty() || r.ip.empty()) continue;
+            IpAddr a;
+            if (!ParseIp(r.ip, &a)) continue;
+            const std::string h = uiDns_.Lookup(a);
+            if (!h.empty()) {
+                r.host = h;
+                m.ipHost.emplace(r.ip, h);
+            }
+        }
     }
     m.ports.reserve(s.portCount);
     for (std::uint32_t i = 0; i < s.portCount && i < SNAP_PORTS; ++i) {
@@ -499,7 +535,8 @@ void App::DoSetResolve(bool on) {
 
 void App::LoadUiPrefs() {
     std::string text, err;
-    const std::string file = (std::filesystem::path(uiPaths_.root) / "ui.json").string();
+    // 界面偏好固定保存在默认根目录的 ui.json，数据目录切换后依然能读到。
+    const std::string file = (std::filesystem::path(defaultRoot_) / "ui.json").string();
     if (Store::ReadText(file, &text, &err)) {
         try {
             const nlohmann::json j = nlohmann::json::parse(text);
@@ -518,7 +555,90 @@ void App::SaveUiPrefs() {
     j["theme"] = theme_;
     j["lang"] = lang_ == 1 ? "en" : "zh";
     std::string err;
-    Store::AtomicWrite((std::filesystem::path(uiPaths_.root) / "ui.json").string(), j.dump(2), &err);
+    Store::AtomicWrite((std::filesystem::path(defaultRoot_) / "ui.json").string(), j.dump(2), &err);
+}
+
+std::string App::TrimStr(const std::string& s) { return TrimPathText(s); }
+
+std::string App::CurrentDataDir() const {
+    if (remote_ && !model_.dataDir.empty()) return model_.dataDir;
+    return uiPaths_.root;
+}
+
+void App::DoSetDataDir() {
+    std::string dir = TrimStr(dataDirInput_);
+    if (dir.empty()) dir = defaultRoot_;
+    std::error_code ec;
+    std::filesystem::path np(dir);
+    if (!np.is_absolute()) {
+        dataDirMsg_ = TR("请输入绝对路径");
+        Toast(dataDirMsg_);
+        return;
+    }
+    dir = np.lexically_normal().string();
+    if (!dir.empty() && (dir.back() == '\\' || dir.back() == '/') && dir.size() > 3) dir.pop_back();
+    dataDirInput_ = dir;
+    const std::string cur = CurrentDataDir();
+    if (dir == cur) {
+        dataDirMsg_ = TR("数据位置未变化");
+        Toast(dataDirMsg_);
+        return;
+    }
+    if (remote_) {
+        if (!client_.Connected()) {
+            dataDirMsg_ = TR("后台服务未连接");
+            Toast(dataDirMsg_);
+            return;
+        }
+        nlohmann::json j;
+        j["cmd"] = "set_data_dir";
+        j["dir"] = dir;
+        j["req"] = ++reqSeq_;
+        dataDirReq_ = reqSeq_;
+        SendCmd(j.dump());
+        dataDirMsg_ = TR("正在迁移数据…");
+        Toast(dataDirMsg_);
+        return;
+    }
+    if (!runtime_) {
+        dataDirMsg_ = TR("当前没有可用的数据源");
+        Toast(dataDirMsg_);
+        return;
+    }
+    std::string msg;
+    const bool ok = runtime_->ChangeDataDir(dir, &msg);
+    OnDataDirChanged(ok ? runtime_->PathsRef().root : cur, ok, msg);
+}
+
+void App::OnDataDirChanged(const std::string& newRoot, bool ok, const std::string& msg) {
+    if (!ok) {
+        dataDirMsg_ = std::string(TR("更改数据位置失败：")) + msg;
+        Toast(dataDirMsg_);
+        return;
+    }
+    const std::string oldRoot = CurrentDataDir();
+    const bool isDefault = (newRoot == defaultRoot_);
+    WriteDataDirPointer(defaultRoot_, isDefault ? std::string() : newRoot);
+    uiPaths_ = BuildPaths(newRoot);
+    auto repath = [&](std::string& p) {
+        if (p.empty() || oldRoot.empty()) return;
+        if (p.rfind(oldRoot, 0) == 0) p = newRoot + p.substr(oldRoot.size());
+    };
+    repath(backupPath_);
+    repath(exportPath_);
+    repath(ioPath_);
+    dataDirInput_ = newRoot;
+    dataDirMsg_ = isDefault ? TR("已恢复默认数据位置：") + newRoot
+                            : TR("数据位置已更改为：") + newRoot;
+    Toast(dataDirMsg_);
+    rulesSynced_ = false;
+    lastRulesSync_ = 0;
+    if (remote_) {
+        if (client_.Connected()) client_.Send("{\"cmd\":\"get_rules\"}");
+    } else if (runtime_) {
+        ApplyRulesText(runtime_->RulesJson());
+    }
+    model_.dataDir = newRoot;
 }
 
 void App::DoSetTheme(int theme) {
@@ -633,6 +753,16 @@ void App::DoExport(bool json) {
         sum["activeConns"] = model_.activeConns;
         sum["peakRxRate"] = model_.peakRx;
         sum["peakTxRate"] = model_.peakTx;
+        sum["todayRx"] = model_.todayRx;
+        sum["todayTx"] = model_.todayTx;
+        sum["weekRx"] = model_.weekRx;
+        sum["weekTx"] = model_.weekTx;
+        sum["monthRx"] = model_.monthRx;
+        sum["monthTx"] = model_.monthTx;
+        sum["histTotalRx"] = model_.histTotalRx;
+        sum["histTotalTx"] = model_.histTotalTx;
+        sum["histTotalDenied"] = model_.histTotalDenied;
+        sum["todayDenied"] = model_.todayDenied;
         j["summary"] = sum;
         nlohmann::json apps = nlohmann::json::array();
         for (const AppRow& a : model_.apps) {
@@ -718,6 +848,15 @@ void App::DoExport(bool json) {
         row("summary", "allowedFlows", std::to_string(model_.allowed));
         row("summary", "deniedFlows", std::to_string(model_.denied));
         row("summary", "activeConns", std::to_string(model_.activeConns));
+        row("summary", "todayRx", std::to_string(model_.todayRx));
+        row("summary", "todayTx", std::to_string(model_.todayTx));
+        row("summary", "weekRx", std::to_string(model_.weekRx));
+        row("summary", "weekTx", std::to_string(model_.weekTx));
+        row("summary", "monthRx", std::to_string(model_.monthRx));
+        row("summary", "monthTx", std::to_string(model_.monthTx));
+        row("summary", "histTotalRx", std::to_string(model_.histTotalRx));
+        row("summary", "histTotalTx", std::to_string(model_.histTotalTx));
+        row("summary", "histTotalDenied", std::to_string(model_.histTotalDenied));
         out += "\r\n";
         out += "program,path,pid,rx,tx,rxRate,txRate,denied,connections,targets,topPort\r\n";
         for (const AppRow& a : model_.apps) {
@@ -1009,6 +1148,7 @@ std::string* App::FocusedText() {
     case ui::kIdIoPath: return &ioPath_;
     case ui::kIdBackupPath: return &backupPath_;
     case ui::kIdExportPath: return &exportPath_;
+    case ui::kIdDataDir: return &dataDirInput_;
     default: return nullptr;
     }
 }
@@ -1212,12 +1352,6 @@ void App::Card(Painter& p, float x, float y, float w, float h) {
     p.StrokeRoundRect(x, y, w, h, 14.0f, 1.0f, kBorder);
 }
 
-void App::Chip(Painter& p, float x, float y, const std::string& label, Color fg, Color bg) {
-    const float w = p.TextWidth(Font::Small, label) + 16.0f;
-    p.FillRoundRect(x, y, w, 20.0f, 10.0f, bg);
-    p.DrawText(Font::Small, label, x + 8.0f, y + 3.0f, fg);
-}
-
 void App::Toggle(Painter& p, int id, float x, float y, bool on, bool* changed) {
     const float w = 34.0f, h = 18.0f;
     const bool clicked = Clickable(id, x - 4.0f, y - 4.0f, w + 8.0f, h + 8.0f);
@@ -1251,7 +1385,7 @@ void App::TextField(Painter& p, int id, float x, float y, float w, float h, std:
     const float ty = y + (h - p.TextHeight(Font::Body)) * 0.5f;
     const float tx = x + 28.0f;
     if (text->empty()) {
-        p.DrawText(Font::Body, hint, tx, ty, kFaint);
+        p.DrawText(Font::Body, p.Fit(Font::Body, hint, w - 40.0f), tx, ty, kFaint);
     } else {
         const std::string shown = p.Fit(Font::Body, *text, w - 40.0f);
         const float tw = p.DrawText(Font::Body, shown, tx, ty, kText);
@@ -1265,19 +1399,21 @@ void App::StatCard(Painter& p, float x, float y, float w, float h, const std::st
                    const std::string& value, const std::string& sub, Color dot) {
     Card(p, x, y, w, h);
     p.FillCircle(x + 18.0f, y + 19.0f, 3.2f, dot);
-    p.DrawText(Font::Small, label, x + 28.0f, y + 11.0f, kDim);
-    p.DrawText(Font::Hero, value, x + 16.0f, y + 30.0f, kText);
-    p.DrawText(Font::Small, sub, x + 16.0f, y + h - 24.0f, kFaint);
+    p.DrawText(Font::Small, p.Fit(Font::Small, label, w - 44.0f), x + 28.0f, y + 11.0f, kDim);
+    p.DrawText(Font::Hero, p.Fit(Font::Hero, value, w - 32.0f), x + 16.0f, y + 30.0f, kText);
+    p.DrawText(Font::Small, p.Fit(Font::Small, sub, w - 32.0f), x + 16.0f, y + h - 24.0f, kFaint);
 }
 
 void App::Scrollbar(Painter& p, float x, float y, float h, float content, float view, float scroll) {
     if (content <= view || view <= 0.0f) return;
-    const float trackX = x - 8.0f;
-    p.FillRoundRect(trackX, y, 4.0f, h, 2.0f, WithA(kBorder, 160));
-    const float th = h * (view / content);
+    // x 为滚动条轨道左边缘：调用方把轨道放在卡片右侧预留的留白内，避免压住卡片边框与内容。
+    p.FillRoundRect(x, y, 4.0f, h, 2.0f, WithA(kBorder, 160));
+    float th = h * (view / content);
+    if (th < 18.0f) th = 18.0f;
+    if (th > h) th = h;
     const float maxScroll = content - view;
     const float ty = y + (h - th) * (maxScroll > 0.0f ? (scroll / maxScroll) : 0.0f);
-    p.FillRoundRect(trackX, ty, 4.0f, th < 18.0f ? 18.0f : th, 2.0f, kBorderHi);
+    p.FillRoundRect(x, ty, 4.0f, th, 2.0f, kBorderHi);
 }
 
 // ---------------- 图标 ----------------
@@ -1537,11 +1673,11 @@ void App::Render(Painter* p, float w, float h) {
     case 0: RenderOverview(*p, x0, contentY_, cw, ch); break;
     case 1: RenderStats(*p, x0, contentY_, cw, ch); break;
     case 2:
-        if (detailKind_ == 1) RenderAppDetail(*p, x0, contentY_, cw, ch);
+        if (detailKind_ == 1) RenderAppDetail(*p, x0, contentY_, cw - 16.0f, ch);
         else RenderApps(*p, x0, contentY_, cw, ch);
         break;
     case 3:
-        if (detailKind_ == 2) RenderIpDetail(*p, x0, contentY_, cw, ch);
+        if (detailKind_ == 2) RenderIpDetail(*p, x0, contentY_, cw - 16.0f, ch);
         else RenderTargets(*p, x0, contentY_, cw, ch);
         break;
     case 4: RenderConnections(*p, x0, contentY_, cw, ch); break;

@@ -4,6 +4,7 @@
 #include <cstdint>
 #include <cstdlib>
 #include <filesystem>
+#include <fstream>
 #include <string>
 #include <vector>
 
@@ -31,19 +32,13 @@ struct Config {
     FilterAction defaultFilter = FilterAction::Ask;
     bool observeOnly = false;
     bool autoStartBackend = true;
-    bool toastEnabled = true;
-    bool privacyEnabled = false;
-    bool denyLogToFile = false;
     bool dnsSnoopEnabled = false;  // 默认关：WFP 构建下嗅探要开 WinDivert 驱动，会被火绒拦
     bool sniEnabled = false;       // 额外嗅探出站 443 ClientHello 取 SNI
     bool resolveHostnames = true;  // 解析 IP→域名（轮询系统 DNS 缓存）；关闭后只显示 IP
     std::uint64_t askTimeoutMs = 20000;
     std::uint64_t cacheTtlSec = 300;
     std::size_t pendingCap = 128;
-    int cacheBits = 12;
     int minLogLevel = 1;  // 0=trace 1=info 2=warn 3=error
-    std::string backendName;  // 空=按能力位图自动选择
-    std::vector<std::string> ignorePaths;  // 前缀命中的进程不弹窗（系统服务用）
 
     // 越界值夹紧，避免配置文件被手改后把引擎调死。
     void Clamp() {
@@ -53,32 +48,12 @@ struct Config {
         if (cacheTtlSec > 86400ull) cacheTtlSec = 86400ull;
         if (pendingCap < 1u) pendingCap = 1u;
         if (pendingCap > 4096u) pendingCap = 4096u;
-        if (cacheBits < 8) cacheBits = 8;
-        if (cacheBits > 16) cacheBits = 16;
         if (minLogLevel < 0) minLogLevel = 0;
         if (minLogLevel > 3) minLogLevel = 3;
         const int m = static_cast<int>(mode);
         mode = (m >= 0 && m < 5) ? mode : AppMode::Alert;
         const int f = static_cast<int>(defaultFilter);
         defaultFilter = (f >= 0 && f < 3) ? defaultFilter : FilterAction::Ask;
-    }
-
-    bool ShouldIgnore(const std::string& path) const {
-        if (path.empty()) return false;
-        for (std::size_t i = 0; i < ignorePaths.size(); ++i) {
-            const std::string& pre = ignorePaths[i];
-            if (pre.empty()) continue;
-            if (path.size() < pre.size()) continue;
-            bool ok = true;
-            for (std::size_t k = 0; k < pre.size(); ++k) {
-                char a = path[k], b = pre[k];
-                if (a >= 'A' && a <= 'Z') a = static_cast<char>(a - 'A' + 'a');
-                if (b >= 'A' && b <= 'Z') b = static_cast<char>(b - 'A' + 'a');
-                if (a != b) { ok = false; break; }
-            }
-            if (ok) return true;
-        }
-        return false;
     }
 };
 
@@ -115,6 +90,89 @@ inline bool EnsureRootDirs(const Paths& p, std::string* err) {
     if (ec) {
         if (err) *err = "create_directories: " + ec.message();
         return false;
+    }
+    return true;
+}
+
+// 数据目录指针文件：放在默认目录下的 datadir.txt，记录用户自定义的数据根目录。
+// 为空/不存在时使用默认目录；界面与后台服务各自读取自己默认目录下的指针文件。
+constexpr const char* kDataDirPointerName = "datadir.txt";
+
+inline std::string TrimPathText(std::string s) {
+    // 去掉 UTF-8 BOM 与首尾空白/换行。
+    if (s.size() >= 3 && static_cast<unsigned char>(s[0]) == 0xEF &&
+        static_cast<unsigned char>(s[1]) == 0xBB && static_cast<unsigned char>(s[2]) == 0xBF) {
+        s.erase(0, 3);
+    }
+    std::size_t b = 0;
+    while (b < s.size() && (s[b] == ' ' || s[b] == '\t' || s[b] == '\r' || s[b] == '\n')) ++b;
+    std::size_t e = s.size();
+    while (e > b && (s[e - 1] == ' ' || s[e - 1] == '\t' || s[e - 1] == '\r' || s[e - 1] == '\n')) --e;
+    return s.substr(b, e - b);
+}
+
+inline std::string ReadDataDirPointer(const std::string& baseRoot) {
+    if (baseRoot.empty()) return std::string();
+    std::ifstream f((std::filesystem::path(baseRoot) / kDataDirPointerName).string(), std::ios::binary);
+    if (!f) return std::string();
+    std::string line;
+    std::getline(f, line);
+    return TrimPathText(line);
+}
+
+inline bool WriteDataDirPointer(const std::string& baseRoot, const std::string& dir) {
+    if (baseRoot.empty()) return false;
+    namespace fs = std::filesystem;
+    std::error_code ec;
+    const fs::path p = fs::path(baseRoot) / kDataDirPointerName;
+    if (dir.empty()) {
+        fs::remove(p, ec);
+        return true;
+    }
+    fs::create_directories(baseRoot, ec);
+    std::ofstream f(p.string(), std::ios::binary | std::ios::trunc);
+    if (!f) return false;
+    f << TrimPathText(dir);
+    return static_cast<bool>(f);
+}
+
+// 把旧数据目录中的配置、规则、Profile 与历史库复制到新目录（目标已存在的文件保留，不覆盖）。
+inline bool CopyDataDir(const std::string& fromRoot, const std::string& toRoot, std::string* err) {
+    namespace fs = std::filesystem;
+    if (fromRoot.empty() || toRoot.empty()) return true;
+    std::error_code ec;
+    const fs::path from = fs::path(fromRoot).lexically_normal();
+    const fs::path to = fs::path(toRoot).lexically_normal();
+    if (from == to) return true;
+    fs::create_directories(to, ec);
+    if (ec) {
+        if (err) *err = ec.message();
+        return false;
+    }
+    const char* const files[] = { kConfigName, kRulesName, kDenyLogName, "history.db", "history.db-wal",
+                                  "history.db-shm" };
+    for (const char* name : files) {
+        const fs::path src = from / name;
+        const fs::path dst = to / name;
+        if (!fs::exists(src, ec) || ec) continue;
+        if (fs::exists(dst, ec) && !ec) continue;
+        ec.clear();
+        fs::copy_file(src, dst, fs::copy_options::none, ec);
+        if (ec) {
+            if (err) *err = std::string("copy ") + name + ": " + ec.message();
+            return false;
+        }
+    }
+    const fs::path psrc = from / "profiles";
+    if (fs::exists(psrc, ec) && !ec && fs::is_directory(psrc, ec)) {
+        const fs::path pdst = to / "profiles";
+        if (!fs::exists(pdst, ec)) {
+            fs::copy(psrc, pdst, fs::copy_options::recursive, ec);
+            if (ec) {
+                if (err) *err = std::string("copy profiles: ") + ec.message();
+                return false;
+            }
+        }
     }
     return true;
 }

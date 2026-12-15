@@ -98,13 +98,6 @@ void Painter::Shutdown() {
     r_ = nullptr;
 }
 
-void Painter::SetDpi(float dpi) {
-    if (dpi <= 0.25f) return;
-    if (std::fabs(dpi - dpi_) < 0.01f) return;
-    dpi_ = dpi;
-    // 字号固定按首次 Init 的 dpi 渲染；中途跨屏 DPI 变化只影响几何缩放，不重建字体。
-}
-
 void Painter::Clear(Color c) {
     SDL_SetRenderDrawColor(r_, c.r, c.g, c.b, c.a);
     SDL_RenderClear(r_);

@@ -292,7 +292,14 @@ void Runtime::Tick(std::uint64_t now) {
 
     if (now - dnsTick_ >= 3000ull) {
         dnsTick_ = now;
-        if (!demo_ && cfg_.resolveHostnames) dnsIndex_.Poll(now);
+        if (!demo_ && cfg_.resolveHostnames) {
+            dnsIndex_.Poll(now);
+            const std::size_t dc = dnsIndex_.Count();
+            if (dc != lastDnsCount_) {
+                lastDnsCount_ = dc;
+                SSN_LOGI("dns cache entries=%zu err=%s", dc, dnsIndex_.Error());
+            }
+        }
     }
     if (now - connTick_ >= 1000ull) {
         connTick_ = now;
@@ -610,6 +617,12 @@ void Runtime::FillSnapshot(UiSnapshot* s, std::uint64_t now) {
         s->weekTx = hs.weekTx;
         s->monthRx = hs.monthRx;
         s->monthTx = hs.monthTx;
+        s->histTotalRx = hs.totalRx;
+        s->histTotalTx = hs.totalTx;
+        s->histTotalDenied = hs.totalDenied;
+        s->todayDenied = hs.todayDenied;
+        CopyStr(s->dataDir, sizeof(s->dataDir), paths_.root);
+        if (!demo_ && cfg_.resolveHostnames) CopyStr(s->dnsError, sizeof(s->dnsError), dnsIndex_.Error());
         std::vector<HistoryDayPoint> dp;
         if (history_.QueryDays(30, &dp)) {
             const std::size_t nd = dp.size() < 30 ? dp.size() : 30;
@@ -722,6 +735,50 @@ bool Runtime::RestoreFrom(const std::string& file, std::string* msg) {
     history_.Open(dbFile, &herr);
     if (msg) *msg = "已从备份恢复";
     SSN_LOGI("restore ok file=%s history=%d", file.c_str(), history_.Ready() ? 1 : 0);
+    return true;
+}
+
+bool Runtime::ChangeDataDir(const std::string& newRoot, std::string* msg) {
+    const std::string target = TrimPathText(newRoot);
+    if (target.empty()) {
+        if (msg) *msg = "数据目录为空";
+        return false;
+    }
+    namespace fs = std::filesystem;
+    const fs::path oldRoot = fs::path(paths_.root).lexically_normal();
+    const fs::path newPath = fs::path(target).lexically_normal();
+    if (oldRoot == newPath) {
+        if (msg) *msg = "数据目录未变化";
+        return true;
+    }
+    const std::string oldRootStr = oldRoot.string();
+    history_.Flush();
+    history_.Close();
+    std::string err;
+    const Paths np = BuildPaths(newPath.string());
+    if (!EnsureRootDirs(np, &err)) {
+        if (msg) *msg = "无法创建目录：" + err;
+        history_.Open((oldRoot / "history.db").string(), &err);
+        return false;
+    }
+    if (!CopyDataDir(oldRootStr, newPath.string(), &err)) {
+        if (msg) *msg = "复制数据失败：" + err;
+        history_.Open((oldRoot / "history.db").string(), &err);
+        return false;
+    }
+    paths_ = np;
+    SaveConfigNow();
+    if (!Store::SaveRules(set_, paths_, &err)) SSN_LOGW("save rules to new dir: %s", err.c_str());
+    const std::string dbFile = (newPath / "history.db").string();
+    std::string herr;
+    if (!history_.Open(dbFile, &herr)) {
+        SSN_LOGW("history open at new dir failed: %s", herr.c_str());
+        if (msg) *msg = "历史库打开失败：" + herr;
+        return false;
+    }
+    lastDnsCount_ = static_cast<std::size_t>(-1);
+    if (msg) *msg = "数据目录已更改为 " + newPath.string();
+    SSN_LOGI("data dir changed %s -> %s", oldRootStr.c_str(), newPath.string().c_str());
     return true;
 }
 
@@ -861,6 +918,8 @@ std::string Runtime::HistorySummaryJson() {
     j["monthTx"] = s.monthTx;
     j["totalRx"] = s.totalRx;
     j["totalTx"] = s.totalTx;
+    j["totalDenied"] = s.totalDenied;
+    j["todayDenied"] = s.todayDenied;
     j["oldestDay"] = s.oldestDay;
     j["newestDay"] = s.newestDay;
     j["appRows"] = s.appRows;

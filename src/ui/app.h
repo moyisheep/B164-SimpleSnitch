@@ -7,6 +7,7 @@
 #include <vector>
 
 #include "config.h"
+#include "dns_index.h"
 #include "gfx.h"
 #include "rules.h"
 #include "runtime.h"
@@ -42,7 +43,6 @@ public:
     bool HasPendingPrompt() const { return !model_.prompts.empty(); }
     bool TakeAttention() { const bool r = attention_; attention_ = false; return r; }
     void OnWindowClose();
-    void PollTray();
     bool TakeHideRequest() { const bool r = hideReq_; hideReq_ = false; return r; }
     bool TakeRestoreRequest() { const bool r = restoreReq_; restoreReq_ = false; return r; }
     bool TakeThemeChanged() { const bool r = themeChanged_; themeChanged_ = false; return r; }
@@ -51,10 +51,6 @@ public:
     void Emergency();
     bool Silent() const { return silent_; }
     bool HandCursor() const { return hand_; }
-    bool DarkTheme() const { return theme_ == 0; }
-
-    // 托盘菜单调用
-    void RequestRestore() { restoreReq_ = true; }
 
 private:
     struct AppRow {
@@ -106,6 +102,8 @@ private:
         std::uint64_t histDbBytes = 0;
         std::uint32_t histDays = 0;
         std::uint64_t todayRx = 0, todayTx = 0, weekRx = 0, weekTx = 0, monthRx = 0, monthTx = 0;
+        std::uint64_t histTotalRx = 0, histTotalTx = 0, histTotalDenied = 0, todayDenied = 0;
+        std::string dataDir, dnsError;
         std::vector<std::uint64_t> histDailyRx, histDailyTx;
         std::vector<float> histRx, histTx;
         std::vector<AppRow> apps;
@@ -170,6 +168,9 @@ private:
     void DoBackup();
     void DoRestore();
     void DoExport(bool json);
+    void DoSetDataDir();
+    void OnDataDirChanged(const std::string& newRoot, bool ok, const std::string& msg);
+    std::string CurrentDataDir() const;
     void LoadUiPrefs();
     void SaveUiPrefs();
     void OpenAppDetail(const std::string& ident);
@@ -208,7 +209,6 @@ private:
     bool Button(Painter& p, int id, float x, float y, float w, float h, const std::string& label,
                 Color bg, Color fg, bool ghost = false);
     void Card(Painter& p, float x, float y, float w, float h);
-    void Chip(Painter& p, float x, float y, const std::string& label, Color fg, Color bg);
     void Toggle(Painter& p, int id, float x, float y, bool on, bool* changed);
     void TextField(Painter& p, int id, float x, float y, float w, float h, std::string* text,
                    const std::string& hint);
@@ -221,6 +221,7 @@ private:
     static std::string FmtRate(std::uint64_t v);
     static std::string FmtNum(std::uint64_t v);
     static std::string FmtAgo(std::uint64_t tick, std::uint64_t now);
+    static std::string TrimStr(const std::string& s);
     static std::string Lower(std::string s);
     static bool Contains(const std::string& hay, const std::string& needle);
     static std::string ModeName(int m);
@@ -254,6 +255,9 @@ private:
     Paths uiPaths_;
     TrayIcon tray_;
     std::string cliHome_;
+    std::string defaultRoot_;
+    DnsIndex uiDns_;  // 远程（服务）模式下由界面进程补充本机 DNS 缓存解析
+    std::uint64_t uiDnsTick_ = 0;
 
     UiInput in_{};
     Painter* p_ = nullptr;
@@ -269,7 +273,7 @@ private:
 
     std::string searchApps_, searchIps_, searchConns_;
     float appsScroll_ = 0.0f, ipsScroll_ = 0.0f, connsScroll_ = 0.0f, rulesScroll_ = 0.0f,
-          setScroll_ = 0.0f;
+          setScroll_ = 0.0f, statsScroll_ = 0.0f;
     float appDetailScroll_ = 0.0f, ipDetailScroll_ = 0.0f;
     int appsSortCol_ = 6;
     bool appsSortDesc_ = true;
@@ -287,12 +291,13 @@ private:
     std::string setMsg_;
     std::string dataMsg_;
     std::string exportMsg_;
+    std::string dataDirInput_;
+    std::string dataDirMsg_;
+    int dataDirReq_ = 0;
     std::string toast_;
     std::uint64_t toastUntil_ = 0;
     bool autoOn_ = false;
     std::uint64_t autoTick_ = 0;
-    std::vector<std::string> profiles_;
-    std::uint64_t profilesTick_ = 0;
     std::uint64_t lastModelTick_ = 0;
     std::uint64_t lastConnectTry_ = 0;
     std::uint64_t lastRulesSync_ = 0;

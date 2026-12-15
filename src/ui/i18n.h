@@ -8,9 +8,6 @@ namespace ssn {
 enum class Lang { Zh = 0, En = 1 };
 
 void SetLang(Lang l);
-Lang GetLang();
-bool ParseLang(const std::string& code, Lang* out);
-const char* LangCode();
 std::string Tr(const char* zh);
 
 }  // namespace ssn

@@ -73,7 +73,6 @@ struct MatchSpec {
         for (const PortRange& r : ports) { if (r.Contains(p)) return true; }
         return false;
     }
-    bool HasNet() const { return netKind != NetKind::Any; }
     bool HasProcess() const { return !procPattern.empty() || !signature.empty(); }
 };
 
@@ -118,8 +117,6 @@ struct FlowVerdict {
     std::uint64_t notifyRuleId = SSN_INVALID_ID;
     bool needsAsk = false;
     bool degraded = false;
-
-    bool IsFinal() const { return !needsAsk && filter != FilterAction::Ask; }
 };
 
 struct Decision {
@@ -181,7 +178,5 @@ inline const char* ToString(BackendState v) {
     const int i = static_cast<int>(v);
     return (i >= 0 && i < 7) ? k[i] : "?";
 }
-
-inline bool IsTerminal(BackendState s) { return s == BackendState::Ok; }
 
 }  // namespace ssn

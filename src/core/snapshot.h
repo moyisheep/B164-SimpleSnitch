@@ -7,7 +7,7 @@
 namespace ssn {
 
 constexpr std::uint32_t kSnapMagic = 0x53534E50u;  // 'SSNP'
-constexpr std::uint32_t kSnapVersion = 5u;
+constexpr std::uint32_t kSnapVersion = 6u;
 
 constexpr int SNAP_APPS = 256;
 constexpr int SNAP_IPS = 256;
@@ -145,6 +145,13 @@ struct UiSnapshot {
     std::uint64_t weekTx;
     std::uint64_t monthRx;
     std::uint64_t monthTx;
+    // 长期历史总计（跨重启持久化）
+    std::uint64_t histTotalRx;
+    std::uint64_t histTotalTx;
+    std::uint64_t histTotalDenied;
+    std::uint64_t todayDenied;
+    char dataDir[SNAP_PATH];   // 当前实际数据目录（服务/本机）
+    char dnsError[SNAP_HOST];  // 最近一次 DNS 缓存轮询错误（空=正常）
     std::uint32_t histRx[SNAP_HIST];
     std::uint32_t histTx[SNAP_HIST];
     SnapPort ports[SNAP_PORTS];

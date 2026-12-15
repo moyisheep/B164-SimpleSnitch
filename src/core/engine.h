@@ -55,18 +55,12 @@ public:
                 std::uint64_t expireTick);
     void Clear();
 
-    std::uint64_t Hits() const { return hits_; }
-    std::uint64_t Misses() const { return misses_; }
-    void ResetCounters() { hits_ = 0; misses_ = 0; }
-
 private:
     static constexpr std::size_t kProbe = 8;
 
     std::vector<CacheEnt> tab_;
     std::size_t mask_;
     std::uint32_t epoch_;
-    std::uint64_t hits_;
-    std::uint64_t misses_;
 };
 
 struct EngineHooks {
@@ -95,15 +89,8 @@ public:
 
     std::size_t PendingCount() const { return pending_.size(); }
     bool PendingAt(std::size_t i, PromptReq* out) const;
-    bool HasPending(std::uint64_t token) const;
 
     std::uint64_t FlowsSeen() const { return flowsSeen_; }
-    std::uint64_t Asked() const { return asked_; }
-    std::uint64_t Answered() const { return answered_; }
-    std::uint64_t Denied() const { return denied_; }
-    std::uint64_t TimedOut() const { return timedOut_; }
-    std::uint64_t CacheHits() const { return cache_.Hits(); }
-    std::uint64_t CacheMisses() const { return cache_.Misses(); }
 
 private:
     void AutoDecide(FlowVerdict* v);
@@ -124,10 +111,6 @@ private:
     std::size_t pendingCap_;
     std::uint64_t nextToken_;
     std::uint64_t flowsSeen_;
-    std::uint64_t asked_;
-    std::uint64_t answered_;
-    std::uint64_t denied_;
-    std::uint64_t timedOut_;
 };
 
 }  // namespace ssn

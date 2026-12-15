@@ -24,9 +24,7 @@ ProcRef MakeProc(const FlowEvent& ev) {
 
 DecisionCache::DecisionCache(int bits)
     : mask_(static_cast<std::size_t>(1) << (bits > 0 ? bits : 8)),
-      epoch_(1),
-      hits_(0),
-      misses_(0) {
+      epoch_(1) {
     tab_.resize(mask_);
     mask_ -= 1;
 }
@@ -36,22 +34,16 @@ bool DecisionCache::Lookup(std::uint64_t key, std::uint64_t nowTick, FilterActio
     const std::size_t start = static_cast<std::size_t>(key & mask_);
     for (std::size_t n = 0; n < kProbe; ++n) {
         CacheEnt& e = tab_[(start + n) & mask_];
-        if (e.epoch != epoch_ || e.key == 0) {
-            ++misses_;
-            return false;
-        }
+        if (e.epoch != epoch_ || e.key == 0) return false;
         if (e.key != key) continue;
         if (nowTick > e.expireTick) {
             e.key = 0;
-            ++misses_;
             return false;
         }
         if (out) *out = e.action;
         if (ruleId) *ruleId = e.ruleId;
-        ++hits_;
         return true;
     }
-    ++misses_;
     return false;
 }
 
@@ -93,11 +85,7 @@ Engine::Engine()
       cacheTtlSec_(300),
       pendingCap_(128),
       nextToken_(1),
-      flowsSeen_(0),
-      asked_(0),
-      answered_(0),
-      denied_(0),
-      timedOut_(0) {}
+      flowsSeen_(0) {}
 
 void Engine::Attach(RuleSet* set, RuleTable* table, IFirewallBackend* backend,
                     Ring<FlowEvent>* flows, Ring<PromptReq>* prompts) {
@@ -124,7 +112,6 @@ std::uint32_t Engine::Pump(std::uint32_t maxEvents, std::uint64_t nowTick) {
         if (ev.denied) {  // 后端已拦截：只记账，不走规则匹配与弹窗
             FlowVerdict v;
             v.filter = FilterAction::Deny;
-            denied_ += ev.count;
             if (hooks_.onVerdict) hooks_.onVerdict(ev, v);
             continue;
         }
@@ -145,7 +132,6 @@ std::uint32_t Engine::Pump(std::uint32_t maxEvents, std::uint64_t nowTick) {
         if (v.needsAsk) AutoDecide(&v);
         if (!v.needsAsk) {
             cache_.Insert(key, v.filter, v.filterRuleId, nowTick + cacheTtlSec_ * 1000ull);
-            if (v.filter == FilterAction::Deny) denied_ += ev.count;
             if (hooks_.onVerdict) hooks_.onVerdict(ev, v);
         } else {
             Ask(ev, nowTick);
@@ -166,8 +152,6 @@ std::uint32_t Engine::ExpireStuck(std::uint64_t nowTick) {
         if (backend_) backend_->Resolve(req.token, FilterAction::Deny);
         cache_.Insert(FlowKey(req.flow), FilterAction::Deny, SSN_INVALID_ID,
                       nowTick + kDenyCooloffMs);
-        ++timedOut_;
-        ++denied_;
         ++n;
         SSN_LOGW("prompt timeout token=%llu pid=%u rport=%u",
                  static_cast<unsigned long long>(req.token), req.flow.pid,
@@ -182,7 +166,6 @@ bool Engine::Answer(std::uint64_t token, const Decision& d, std::uint64_t nowTic
         PromptReq req = pending_[i];
         pending_.erase(pending_.begin() + static_cast<std::ptrdiff_t>(i));
         if (backend_) backend_->Resolve(token, d.action);
-        ++answered_;
         const std::uint64_t key = FlowKey(req.flow);
         std::uint64_t ruleId = SSN_INVALID_ID;
         if (d.kind == DecisionKind::Permanent && set_ && table_) {
@@ -206,7 +189,6 @@ bool Engine::Answer(std::uint64_t token, const Decision& d, std::uint64_t nowTic
         v.filter = d.action;
         v.filterRuleId = ruleId;
         v.needsAsk = false;
-        if (d.action == FilterAction::Deny) ++denied_;
         if (hooks_.onVerdict) {
             FlowEvent ev;
             ev.flow = req.flow;
@@ -246,12 +228,6 @@ bool Engine::PendingAt(std::size_t i, PromptReq* out) const {
     return true;
 }
 
-bool Engine::HasPending(std::uint64_t token) const {
-    for (std::size_t i = 0; i < pending_.size(); ++i)
-        if (pending_[i].token == token) return true;
-    return false;
-}
-
 void Engine::AutoDecide(FlowVerdict* v) {
     if (mode_ == AppMode::SilentAllow || mode_ == AppMode::Observe ||
         mode_ == AppMode::Off) {
@@ -273,7 +249,6 @@ void Engine::Ask(const FlowEvent& ev, std::uint64_t nowTick) {
     req.host = ev.flow.host;
     req.deadlineTick = nowTick + askTimeoutMs_;
     pending_.push_back(req);
-    ++asked_;
     if (prompts_) prompts_->TryPush(req);
     if (hooks_.onAsk) hooks_.onAsk(req);
 }
@@ -284,7 +259,6 @@ void Engine::DropOldestPending(std::uint64_t nowTick) {
     if (backend_) backend_->Resolve(oldest.token, FilterAction::Deny);
     cache_.Insert(FlowKey(oldest.flow), FilterAction::Deny, SSN_INVALID_ID,
                   nowTick + kDenyCooloffMs);
-    ++timedOut_;
     SSN_LOGW("pending overflow, forced deny token=%llu cap=%zu",
              static_cast<unsigned long long>(oldest.token), pendingCap_);
 }

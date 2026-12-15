@@ -271,6 +271,38 @@ const std::unordered_map<std::string, const char*>& Dict() {
         { "关闭中", "Closing" },
         { "待关闭", "Close wait" },
         { "已结束", "Closed" },
+        // v0.5 新增
+        { "今日流量", "Today" },
+        { "历史总流量", "All-time total" },
+        { "近 7 天", "Last 7 days" },
+        { "近 30 天", "Last 30 days" },
+        { "上传与下载", "Upload & download" },
+        { "历史总计", "All-time" },
+        { "今日", "Today" },
+        { "会话实时", "Live session" },
+        { "实时下行", "Down now" },
+        { "实时上行", "Up now" },
+        { "拦截 / 放行", "Blocked / allowed" },
+        { "数据保存位置", "Data storage location" },
+        { "当前保存位置：", "Current location: " },
+        { "包含配置、规则、历史数据库与界面偏好；更改后会复制现有数据到新目录，目标已有数据时保留目标数据。留空恢复默认目录。", "Includes config, rules, history database and UI prefs. Changing copies existing data to the new folder (existing target data is kept). Leave empty to restore the default." },
+        { "数据文件夹绝对路径，例如 D:\\SimpleSnitchData", "Absolute folder path, e.g. D:\\SimpleSnitchData" },
+        { "应用更改", "Apply" },
+        { "恢复默认", "Reset" },
+        { "打开文件夹", "Open folder" },
+        { "默认目录随系统用户配置保存；修改后立即生效并持久化。", "The default folder follows the user profile; changes take effect immediately and persist." },
+        { "请输入绝对路径", "Enter an absolute path" },
+        { "数据位置未变化", "Data location unchanged" },
+        { "后台服务未连接", "Service not connected" },
+        { "正在迁移数据…", "Migrating data…" },
+        { "更改数据位置失败：", "Failed to change data location: " },
+        { "已恢复默认数据位置：", "Restored default data location: " },
+        { "数据位置已更改为：", "Data location changed to: " },
+        { " · 本机 DNS 缓存暂无记录", " · local DNS cache is empty" },
+        { "SimpleSnitch 0.5 · 纯 SDL3 自绘界面 · WFP 拦截 + ETW 流量统计", "SimpleSnitch 0.5 · pure SDL3 custom UI · WFP filtering + ETW traffic stats" },
+        { "显示主界面", "Show main window" },
+        { "静默（不弹窗）", "Silent (no prompts)" },
+        { "退出", "Exit" },
     };
     return d;
 }
@@ -278,20 +310,6 @@ const std::unordered_map<std::string, const char*>& Dict() {
 }  // namespace
 
 void SetLang(Lang l) { gLang = l; }
-Lang GetLang() { return gLang; }
-const char* LangCode() { return gLang == Lang::En ? "en" : "zh"; }
-bool ParseLang(const std::string& code, Lang* out) {
-    if (!out) return false;
-    if (code == "en" || code == "en-US" || code == "en_US") {
-        *out = Lang::En;
-        return true;
-    }
-    if (code == "zh" || code == "zh-CN" || code == "zh_CN") {
-        *out = Lang::Zh;
-        return true;
-    }
-    return false;
-}
 
 std::string Tr(const char* zh) {
     if (!zh) return std::string();

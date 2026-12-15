@@ -28,6 +28,7 @@ private:
     void ShowMenu();
 
     HWND wnd_ = nullptr;
+    HICON icon_ = nullptr;
     UINT uid_ = 0;
     bool silent_ = false;
     Action pending_ = None;

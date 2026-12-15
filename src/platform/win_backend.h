@@ -82,14 +82,12 @@ public:
     void SetMode(AppMode mode) override { mode_.store(mode, std::memory_order_relaxed); }
     void Info(BackendInfo* out) const override;
 
-    void ResolveFlow(std::uint64_t flowKey, FilterAction action);
     void BindToken(std::uint64_t token, std::uint64_t flowKey);
     void SetObserveOnly(bool on) { observeOnly_.store(on ? 1 : 0, std::memory_order_relaxed); }
     // 挂上 DNS 嗅探表后，出站首包建 FlowEvent 时填 flow.host（域名规则/弹窗生效）。
     void SetDns(DnsSnoop* dns);
     void SetHeldTtlMs(std::uint64_t ms) { holdTtlMs_ = (ms > 1000ull) ? ms : SSN_HELD_TTL_MS; }
     bool IsAvailable() const { return available_; }
-    std::uint64_t HeldNow() const { return heldCount_.load(std::memory_order_relaxed); }
 
 private:
     BackendState OpenHandle(std::string* why);

@@ -6,6 +6,8 @@
 #include <string.h>  // _TRUNCATE
 
 #include "log.h"
+#include "app_icon.h"
+#include "i18n.h"
 
 namespace ssn {
 namespace {
@@ -61,8 +63,12 @@ bool TrayIcon::Create(HINSTANCE hinst, const char* tipUtf8, std::string* err) {
     nid.uID = kUid;
     nid.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP;
     nid.uCallbackMessage = kTrayMsg;
-    // 不依赖资源项：IDI_SHIELD 语义贴防火墙，托盘小尺寸下仍清晰。
-    nid.hIcon = LoadIconW(nullptr, MAKEINTRESOURCEW(32517));
+    // 程序自绘图标：圆角蓝底 + 白色盾牌/对勾，托盘 16px 与窗口图标一致，不再显示空图标。
+    int isz = GetSystemMetrics(SM_CXSMICON);
+    if (isz < 16) isz = 16;
+    if (isz > 48) isz = 48;
+    icon_ = CreateAppIconHIcon(isz);
+    nid.hIcon = icon_ ? icon_ : LoadIconW(nullptr, MAKEINTRESOURCEW(32517));
     const std::wstring tip = W(tipUtf8 && *tipUtf8 ? tipUtf8 : "SimpleSnitch");
     wcsncpy_s(nid.szTip, 128, tip.c_str(), _TRUNCATE);
     if (!Shell_NotifyIconW(NIM_ADD, &nid)) {
@@ -87,6 +93,10 @@ void TrayIcon::Destroy() {
     }
     DestroyWindow(wnd_);
     wnd_ = nullptr;
+    if (icon_) {
+        DestroyIcon(icon_);
+        icon_ = nullptr;
+    }
     if (g_tray == this) g_tray = nullptr;
 }
 
@@ -128,10 +138,13 @@ void TrayIcon::Handle(UINT m, LPARAM l) {
 void TrayIcon::ShowMenu() {
     HMENU menu = CreatePopupMenu();
     if (!menu) return;
-    AppendMenuW(menu, MF_STRING, kIdShow, L"显示主界面");
-    AppendMenuW(menu, MF_STRING | (silent_ ? MF_CHECKED : 0), kIdSilent, L"静默（不弹窗）");
+    const std::wstring show = W(TR("显示主界面"));
+    const std::wstring silent = W(TR("静默（不弹窗）"));
+    const std::wstring quit = W(TR("退出"));
+    AppendMenuW(menu, MF_STRING, kIdShow, show.c_str());
+    AppendMenuW(menu, MF_STRING | (silent_ ? MF_CHECKED : 0), kIdSilent, silent.c_str());
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
-    AppendMenuW(menu, MF_STRING, kIdQuit, L"退出");
+    AppendMenuW(menu, MF_STRING, kIdQuit, quit.c_str());
     POINT pt;
     GetCursorPos(&pt);
     const int cmd = static_cast<int>(

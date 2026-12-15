@@ -41,10 +41,8 @@ public:
     void SetMode(AppMode m);
     AppMode Mode() const { return engine_.Mode(); }
     void SetPaused(bool p) { paused_ = p; }
-    bool Paused() const { return paused_; }
     // 是否把 IP 解析为域名（轮询系统 DNS 缓存）；关闭后只显示 IP 并停止轮询。
     void SetResolveHostnames(bool on);
-    bool ResolveHostnames() const { return cfg_.resolveHostnames; }
     void ToggleEmergency(std::uint64_t now);
     int EmergencyLeftSec(std::uint64_t now) const;
     void ResetStats();
@@ -60,15 +58,14 @@ public:
     // 备份 / 恢复全部数据（配置、规则、Profile、历史库）。
     bool BackupTo(const std::string& file, std::string* msg);
     bool RestoreFrom(const std::string& file, std::string* msg);
+    // 切换数据目录：复制现有数据到新目录、重开历史库并保存配置规则。
+    bool ChangeDataDir(const std::string& newRoot, std::string* msg);
     // 详情查询（JSON），供界面详情页使用。
     std::string AppDetailJson(const std::string& ident);
     std::string IpDetailJson(const std::string& ip);
     std::string HistorySummaryJson();
 
     const Paths& PathsRef() const { return paths_; }
-    const Config& Cfg() const { return cfg_; }
-    Config& MutableConfig() { return cfg_; }
-    bool Demo() const { return demo_; }
     bool Elevated() const;
     void SaveConfigNow();
 
@@ -107,6 +104,7 @@ private:
     AppMode preEmergencyMode_ = AppMode::Alert;
     std::uint64_t connTick_ = 0;
     std::uint64_t dnsTick_ = 0;
+    std::size_t lastDnsCount_ = static_cast<std::size_t>(-1);
     std::uint64_t histTick_ = 0;
     std::uint64_t saveTick_ = 0;
     std::uint64_t demoNext_ = 0;

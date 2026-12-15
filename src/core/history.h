@@ -37,6 +37,7 @@ struct HistorySummary {
     std::uint64_t weekRx = 0, weekTx = 0;
     std::uint64_t monthRx = 0, monthTx = 0;
     std::uint64_t totalRx = 0, totalTx = 0;
+    std::uint64_t todayDenied = 0, totalDenied = 0;
     std::int64_t oldestDay = 0, newestDay = 0;
     std::uint64_t appRows = 0, targetRows = 0, portRows = 0;
 };

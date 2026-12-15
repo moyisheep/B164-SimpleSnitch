@@ -21,8 +21,6 @@ int RunServiceHost(bool consoleMode, const std::string& homeOverride = std::stri
 
 bool InstallService(std::string* err);
 bool UninstallService(std::string* err);
-bool StartInstalledService(std::string* err);
-bool ServiceInstalled();
 
 class ServiceClient {
 public:

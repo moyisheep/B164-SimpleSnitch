@@ -23,11 +23,6 @@ inline std::uint64_t NowMs() {
             std::chrono::steady_clock::now().time_since_epoch()).count());
 }
 
-inline std::uint64_t NowTicks() {
-    return static_cast<std::uint64_t>(
-        std::chrono::steady_clock::now().time_since_epoch().count());
-}
-
 // Vyukov 有界 MPMC 环。队满时丢最老并计数，生产者路径绝不阻塞、绝不分配。
 template <typename T>
 class Ring {
@@ -62,15 +57,8 @@ public:
         return out != nullptr && PopOne(out);
     }
 
-    std::size_t SizeApprox() const {
-        const std::size_t t = tail_.load(std::memory_order_relaxed);
-        const std::size_t h = head_.load(std::memory_order_relaxed);
-        return (t >= h) ? (t - h) : 0;
-    }
-
     std::size_t Capacity() const { return mask_ + 1; }
     std::uint64_t Dropped() const { return dropped_.load(std::memory_order_relaxed); }
-    void ResetDropped() { dropped_.store(0, std::memory_order_relaxed); }
 
 private:
     bool PushOne(const T& v) {
@@ -136,8 +124,6 @@ public:
         }
         cv_.notify_all();
     }
-
-    void Wake() { cv_.notify_all(); }
 
     bool Wait(std::uint64_t ms) {
         std::unique_lock<std::mutex> lk(mu_);

@@ -24,17 +24,6 @@ std::string DupKey(const Rule& r) {
     return k;
 }
 
-bool SafeName(const std::string& n) {
-    if (n.empty() || n.size() > 64) return false;
-    for (std::size_t i = 0; i < n.size(); ++i) {
-        const char c = n[i];
-        const bool ok = (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
-                        (c >= '0' && c <= '9') || c == '.' || c == '_' || c == '-';
-        if (!ok) return false;
-    }
-    return n != "." && n != ".." && n.find("..") == std::string::npos;
-}
-
 }  // namespace
 
 std::uint64_t Transfer::Fnv1a(const std::string& s) {
@@ -165,60 +154,6 @@ ImportStat Transfer::ImportRules(RuleSet* set, const std::string& file, bool rep
     std::string text, err;
     if (!Store::ReadText(file, &text, &err)) { st.Fail(err); return st; }
     return ParseImportJson(text, set, replace);
-}
-
-std::string Transfer::ProfileFile(const Paths& paths, const std::string& name) {
-    std::filesystem::path p(paths.profilesDir);
-    p /= (name + ".json");
-    return p.string();
-}
-
-bool Transfer::ValidProfileName(const std::string& name) { return SafeName(name); }
-
-bool Transfer::SaveProfile(const RuleSet& set, const Paths& paths, const std::string& name,
-                           std::string* err) {
-    if (!SafeName(name)) { if (err) *err = "Profile 名称只允许字母数字 . _ -，≤64"; return false; }
-    std::error_code ec;
-    std::filesystem::create_directories(std::filesystem::path(paths.profilesDir), ec);
-    if (ec) { if (err) *err = "创建 profiles 目录失败: " + ec.message(); return false; }
-    return ExportRules(set, ProfileFile(paths, name), err);
-}
-
-bool Transfer::ListProfiles(const Paths& paths, std::vector<std::string>* names,
-                            std::string* err) {
-    if (!names) return false;
-    names->clear();
-    std::error_code ec;
-    if (!std::filesystem::exists(std::filesystem::path(paths.profilesDir), ec)) return true;
-    for (std::filesystem::directory_iterator it(paths.profilesDir, ec), end; !ec && it != end;
-         it.increment(ec)) {
-        if (ec) break;
-        if (!it->is_regular_file(ec)) continue;
-        const std::filesystem::path f = it->path();
-        if (f.extension().string() != ".json") continue;
-        const std::string stem = f.stem().string();
-        if (SafeName(stem)) names->push_back(stem);
-    }
-    return true;
-}
-
-ImportStat Transfer::LoadProfile(RuleSet* set, const Paths& paths, const std::string& name) {
-    if (!SafeName(name)) {
-        ImportStat st;
-        st.Fail("Profile 名称非法");
-        return st;
-    }
-    // 快照=整体状态：先清规则+组+计数器，再按合并语义灌入（此时集为空，无去重损耗）。
-    set->ResetAll();
-    return ImportRules(set, ProfileFile(paths, name), false);
-}
-
-bool Transfer::DeleteProfile(const Paths& paths, const std::string& name, std::string* err) {
-    if (!SafeName(name)) { if (err) *err = "Profile 名称非法"; return false; }
-    std::error_code ec;
-    std::filesystem::remove(std::filesystem::path(ProfileFile(paths, name)), ec);
-    if (ec) { if (err) *err = ec.message(); return false; }
-    return true;
 }
 
 }  // namespace ssn
