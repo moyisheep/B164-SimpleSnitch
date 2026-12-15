@@ -1,6 +1,7 @@
 #include "runtime.h"
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -25,6 +26,30 @@ namespace {
 
 constexpr std::uint64_t kSaveIntervalMs = 5000ull;
 constexpr std::uint64_t kEmergencyMs = 30000ull;
+constexpr std::uint64_t kPerfLogIntervalMs = 10000ull;
+
+std::uint64_t SteadyUs() {
+    return static_cast<std::uint64_t>(
+        std::chrono::duration_cast<std::chrono::microseconds>(
+            std::chrono::steady_clock::now().time_since_epoch())
+            .count());
+}
+
+// 连接去重键：pid/proto/远端地址与端口 的 64 位 FNV 混合（POD 运算，不分配字符串）。
+std::uint64_t ConnHashKey(const ConnRow& c) {
+    std::uint64_t h = 1469598103934665603ull;
+    auto mix = [&h](std::uint64_t v) {
+        for (int i = 0; i < 8; ++i) {
+            h ^= (v >> (i * 8)) & 0xFFull;
+            h *= 1099511628211ull;
+        }
+    };
+    mix(c.pid);
+    mix(static_cast<std::uint64_t>(c.proto));
+    mix(c.raddr.Hash());
+    mix(c.rport);
+    return h == 0 ? 1ull : h;
+}
 constexpr std::uint64_t kDemoPidBase = 4000;
 constexpr const char* kDemoApps[8] = {
     "C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe",
@@ -243,6 +268,7 @@ void Runtime::BindTokenToFlow(std::uint64_t token, const Flow& flow) {
 
 void Runtime::Tick(std::uint64_t now) {
     if (!inited_) return;
+    const std::uint64_t tTick = SteadyUs();
     if (!paused_) {
         engine_.Pump(256, now);
         engine_.ExpireStuck(now);
@@ -259,7 +285,9 @@ void Runtime::Tick(std::uint64_t now) {
     if (histTick_ == 0) histTick_ = now;
     if (now - histTick_ >= 1000ull) {
         histTick_ = now;
+        const std::uint64_t t0 = SteadyUs();
         history_.Sample(now, traffic_);
+        perfSample_.Add(SteadyUs() - t0);
     }
 
     if (now - dnsTick_ >= 3000ull) {
@@ -269,26 +297,26 @@ void Runtime::Tick(std::uint64_t now) {
             const std::size_t dc = dnsIndex_.Count();
             if (dc != lastDnsCount_) {
                 lastDnsCount_ = dc;
-                SSN_LOGI("dns cache entries=%zu err=%s", dc, dnsIndex_.Error());
+                const std::string dnsErr = dnsIndex_.Error();
+                SSN_LOGI("dns cache entries=%zu err=%s", dc, dnsErr.c_str());
             }
         }
     }
     if (now - connTick_ >= 1000ull) {
         connTick_ = now;
+        const std::uint64_t t0 = SteadyUs();
         PollConnTable(&conns_);
         // 记录新出现的连接（最近连接记录，按分钟聚合入历史库，保留 30 天）。
         if (!demo_ && history_.Ready()) {
-            std::unordered_map<std::string, std::uint64_t> cur;
+            std::unordered_set<std::uint64_t> cur;
             cur.reserve(conns_.size() * 2 + 8);
             const std::int64_t sec = static_cast<std::int64_t>(std::time(nullptr));
             for (const ConnRow& c : conns_) {
                 if (c.raddr.IsZero() || c.rport == 0) continue;
+                const std::uint64_t key = ConnHashKey(c);
+                cur.insert(key);
+                if (seenConns_.find(key) != seenConns_.end()) continue;
                 const std::string ip = FormatIp(c.raddr);
-                const std::string key = std::to_string(c.pid) + "|" +
-                                        std::to_string(static_cast<int>(c.proto)) + "|" + ip + "|" +
-                                        std::to_string(c.rport);
-                cur[key] = now;
-                if (seenConns_.count(key) != 0) continue;
                 std::string appName = c.name;
                 if (appName.empty() && c.pid == 0) continue;
                 if (appName.empty()) appName = "pid " + std::to_string(c.pid);
@@ -297,10 +325,13 @@ void Runtime::Tick(std::uint64_t now) {
             }
             seenConns_.swap(cur);
         }
+        perfConns_.Add(SteadyUs() - t0);
     }
     if (now - paceTick_ >= 200ull) {
         paceTick_ = now;
+        const std::uint64_t t0 = SteadyUs();
         ApplyPacing(now);
+        perfPacing_.Add(SteadyUs() - t0);
     }
     if (emergencyUntil_ != 0 && now >= emergencyUntil_) {
         emergencyUntil_ = 0;
@@ -309,6 +340,41 @@ void Runtime::Tick(std::uint64_t now) {
         SSN_LOGI("emergency allow expired, mode=%s", ToString(preEmergencyMode_));
     }
     MaybeSave(now);
+    perfTick_.Add(SteadyUs() - tTick);
+    MaybePerfLog(now);
+}
+
+void Runtime::MaybePerfLog(std::uint64_t now) {
+    if (perfLogAt_ == 0) perfLogAt_ = now;
+    if (now - perfLogAt_ < kPerfLogIntervalMs) return;
+    perfLogAt_ = now;
+    const HistoryPerf hp = history_.TakePerf();
+    const double flushAvgMs = hp.flushCount
+                                  ? static_cast<double>(hp.flushSumUs) /
+                                        static_cast<double>(hp.flushCount) / 1000.0
+                                  : 0.0;
+    const double flushMaxMs = static_cast<double>(hp.flushMaxUs) / 1000.0;
+    SSN_LOGI(
+        "perf[10s] tick=%.2f/%.2f sample=%.2f/%.2f conns=%.2f/%.2f pacing=%.2f/%.2f "
+        "snap=%.2f/%.2f(n=%llu) qApp=%.2f qTarget=%.2f qPort=%.2f qHour=%.2f qSum=%.2f | "
+        "flush=%.2f/%.2f(n=%llu) cache=%llu/%llu (ms avg/max)",
+        perfTick_.AvgMs(), perfTick_.MaxMs(), perfSample_.AvgMs(), perfSample_.MaxMs(),
+        perfConns_.AvgMs(), perfConns_.MaxMs(), perfPacing_.AvgMs(), perfPacing_.MaxMs(),
+        perfSnap_.AvgMs(), perfSnap_.MaxMs(), static_cast<unsigned long long>(perfSnap_.count),
+        perfQApp_.AvgMs(), perfQTarget_.AvgMs(), perfQPort_.AvgMs(), perfQHour_.AvgMs(),
+        perfQSummary_.AvgMs(), flushAvgMs, flushMaxMs, static_cast<unsigned long long>(hp.flushCount),
+        static_cast<unsigned long long>(hp.cacheHits),
+        static_cast<unsigned long long>(hp.cacheMisses));
+    perfTick_.Reset();
+    perfSample_.Reset();
+    perfConns_.Reset();
+    perfPacing_.Reset();
+    perfSnap_.Reset();
+    perfQApp_.Reset();
+    perfQTarget_.Reset();
+    perfQPort_.Reset();
+    perfQHour_.Reset();
+    perfQSummary_.Reset();
 }
 
 void Runtime::MaybeSave(std::uint64_t now) {
@@ -822,6 +888,7 @@ void Runtime::ApplyPacing(std::uint64_t now) {
 
 void Runtime::FillSnapshot(UiSnapshot* s, std::uint64_t now) {
     if (!s) return;
+    const std::uint64_t tSnap = SteadyUs();
     std::memset(s, 0, sizeof(*s));
     s->magic = kSnapMagic;
     s->version = kSnapVersion;
@@ -894,8 +961,12 @@ void Runtime::FillSnapshot(UiSnapshot* s, std::uint64_t now) {
     std::vector<TrafficAppRow> sessApps;
     traffic_.CollectApps(&sessApps);
     std::vector<HistoryAppTotal> histApps;
-    const bool histAppsOk =
-        history_.Ready() && history_.QueryAppTotals(1024, period_, &histApps);
+    bool histAppsOk = false;
+    if (history_.Ready()) {
+        const std::uint64_t t0 = SteadyUs();
+        histAppsOk = history_.QueryAppTotals(1024, period_, &histApps);
+        perfQApp_.Add(SteadyUs() - t0);
+    }
     std::vector<TrafficAppRow> apps;
     if (histAppsOk) {
         apps.reserve(histApps.size() + 4);
@@ -987,8 +1058,12 @@ void Runtime::FillSnapshot(UiSnapshot* s, std::uint64_t now) {
     std::vector<TrafficIpRow> sessIps;
     traffic_.CollectIps(&sessIps);
     std::vector<HistoryTargetTotal> histTargets;
-    const bool histIpsOk =
-        history_.Ready() && history_.QueryTargetTotals(1024, period_, &histTargets);
+    bool histIpsOk = false;
+    if (history_.Ready()) {
+        const std::uint64_t t0 = SteadyUs();
+        histIpsOk = history_.QueryTargetTotals(1024, period_, &histTargets);
+        perfQTarget_.Add(SteadyUs() - t0);
+    }
     std::vector<TrafficIpRow> ips;
     if (histIpsOk) {
         ips.reserve(histTargets.size() + 4);
@@ -1061,8 +1136,12 @@ void Runtime::FillSnapshot(UiSnapshot* s, std::uint64_t now) {
     std::vector<TrafficPortRow> sessPorts;
     traffic_.CollectPorts(&sessPorts);
     std::vector<HistoryPortTotal> histPorts;
-    const bool histPortsOk =
-        history_.Ready() && history_.QueryPortTotals(256, period_, &histPorts);
+    bool histPortsOk = false;
+    if (history_.Ready()) {
+        const std::uint64_t t0 = SteadyUs();
+        histPortsOk = history_.QueryPortTotals(256, period_, &histPorts);
+        perfQPort_.Add(SteadyUs() - t0);
+    }
     std::vector<TrafficPortRow> ports;
     if (histPortsOk) {
         ports.reserve(histPorts.size() + 4);
@@ -1130,7 +1209,9 @@ void Runtime::FillSnapshot(UiSnapshot* s, std::uint64_t now) {
 
     // 长期历史概要 + 最近 30 天日流量
     {
+        const std::uint64_t tSum = SteadyUs();
         const HistorySummary hs = history_.Summary();
+        perfQSummary_.Add(SteadyUs() - tSum);
         s->histReady = hs.ready ? 1u : 0u;
         s->histDbBytes = hs.dbBytes;
         s->histDays = hs.days;
@@ -1144,7 +1225,11 @@ void Runtime::FillSnapshot(UiSnapshot* s, std::uint64_t now) {
         s->histTotalTx = hs.totalTx;
         s->histTotalDenied = hs.totalDenied;
         s->todayDenied = hs.todayDenied;
-        CopyStr(s->dataDir, sizeof(s->dataDir), paths_.root);        if (!demo_ && cfg_.resolveHostnames) CopyStr(s->dnsError, sizeof(s->dnsError), dnsIndex_.Error());
+        CopyStr(s->dataDir, sizeof(s->dataDir), paths_.root);
+        if (!demo_ && cfg_.resolveHostnames) {
+            const std::string dnsErr = dnsIndex_.Error();
+            CopyStr(s->dnsError, sizeof(s->dnsError), dnsErr);
+        }
         std::uint64_t prx = 0, ptx = 0, pden = 0;
         if (!hs.ready || !history_.PeriodTotals(period_, &prx, &ptx, &pden)) {
             prx = traffic_.TotalRx();
@@ -1154,7 +1239,11 @@ void Runtime::FillSnapshot(UiSnapshot* s, std::uint64_t now) {
         s->periodRx = prx;
         s->periodTx = ptx;
         s->periodDenied = pden;
-        if (hs.ready) history_.QueryHourly(period_, s->hourRx, s->hourTx);
+        if (hs.ready) {
+            const std::uint64_t t0 = SteadyUs();
+            history_.QueryHourly(period_, s->hourRx, s->hourTx);
+            perfQHour_.Add(SteadyUs() - t0);
+        }
         // 本周 vs 上周（自然周，周一起点）
         {
             const std::int64_t sec = static_cast<std::int64_t>(std::time(nullptr));
@@ -1198,6 +1287,7 @@ void Runtime::FillSnapshot(UiSnapshot* s, std::uint64_t now) {
         o.proto = static_cast<std::uint16_t>(req.flow.proto);
         o.deadlineTick = req.deadlineTick;
     }
+    perfSnap_.Add(SteadyUs() - tSnap);
 }
 
 void Runtime::Shutdown() {

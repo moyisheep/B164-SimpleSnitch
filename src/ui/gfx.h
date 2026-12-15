@@ -87,6 +87,8 @@ private:
     };
     SDL_Texture* GetTextTex(Font f, const std::string& s, Color c, TexEnt** out);
     int TextWidthPx(Font f, const std::string& s);
+    // 不查/不写缓存的裸量宽（Fit 二分时对前缀使用，避免污染宽度缓存）。
+    int RawTextWidthPx(Font f, const char* p, std::size_t n);
     void DrawTexPx(const TexEnt& e, int xPx, int yPx);
     TTF_Font* F(Font f) const { return fonts_[static_cast<int>(f)]; }
     void DrawTriangles(std::vector<SDL_Vertex>& verts, std::vector<int>& idx);
@@ -98,6 +100,7 @@ private:
     TTF_Font* fonts_[6] = { nullptr, nullptr, nullptr, nullptr, nullptr, nullptr };
     std::unordered_map<std::string, TexEnt> cache_;
     std::unordered_map<std::string, float> widthCache_;
+    std::unordered_map<std::string, std::string> fitCache_;  // Fit() 结果缓存（每帧大量重复调用）
     std::uint64_t frame_ = 0;
     struct ClipState {
         bool enabled = false;

@@ -208,6 +208,7 @@ private:
         std::string key;  // 归一化路径（或 "pid:N"）
         std::string name;
         std::string path;
+        std::uint64_t appHash = 0;  // HashKey(key)，建表时算一次，Record 热路径直接复用
         std::uint32_t pid = 0;
         std::uint64_t tx = 0, rx = 0;
         std::uint64_t accTx = 0, accRx = 0;
@@ -224,6 +225,7 @@ private:
     };
     struct IpEnt {
         IpAddr ip;
+        std::string ipStr;  // FormatIp 结果缓存（建表时算一次）
         std::uint64_t tx = 0, rx = 0;
         std::uint64_t accTx = 0, accRx = 0;
         std::uint64_t txRate = 0, rxRate = 0;
@@ -231,6 +233,8 @@ private:
         std::uint64_t lastTick = 0;
         std::vector<std::uint64_t> appKeys;
         std::vector<PortCount> ports;
+        mutable std::string host;             // DNS 命中缓存（带 TTL，避免每次采集都加锁查询）
+        mutable std::uint64_t hostExpireMs = 0;
     };
     struct PortEnt {
         std::uint16_t port = 0;
@@ -245,13 +249,20 @@ private:
     struct PairEnt {
         std::uint64_t appKey = 0;
         IpAddr ip;
+        std::string ipStr;
         std::uint16_t rport = 0;
         std::uint64_t tx = 0, rx = 0, denied = 0, lastTick = 0;
+        mutable std::string host;
+        mutable std::uint64_t hostExpireMs = 0;
     };
     struct ProcEnt {
         std::string path;
         std::string name;
         std::uint64_t expireMs = 0;
+        // 缓存对应的 AppEnt 槽位（路径键只在首次解析时归一化/哈希一次；槽位被复用后靠哈希校验失效）。
+        std::size_t appSlot = 0;
+        std::uint64_t appHash = 0;
+        bool appValid = false;
     };
 
     static std::uint64_t HashKey(const std::string& s);
@@ -262,9 +273,12 @@ private:
     static void AddPort(std::vector<PortCount>& v, std::uint16_t port, std::uint64_t bytes);
     static void TopPorts(const std::vector<PortCount>& v, std::uint16_t* first, std::uint16_t* second);
     AppEnt* EnsureApp(const std::string& path, std::uint32_t pid, std::uint64_t now);
+    AppEnt* EnsureAppForProc(ProcEnt& pe, std::uint32_t pid, std::uint64_t now);
     IpEnt* EnsureIp(const IpAddr& ip, std::uint64_t now);
     PortEnt* EnsurePort(std::uint16_t port, std::uint64_t now);
-    const ProcEnt& ProcOf(std::uint32_t pid, std::uint64_t now);
+    ProcEnt& ProcOf(std::uint32_t pid, std::uint64_t now);
+    // 主机名缓存（3s TTL）；hostLookup_ 可能加锁查询 DNS 索引，不能在每次 Collect 时都调。
+    const std::string& HostFor(const IpAddr& ip, std::string* cache, std::uint64_t* expireMs) const;
 
     std::vector<AppEnt> apps_;
     std::unordered_map<std::uint64_t, std::size_t> appIdx_;

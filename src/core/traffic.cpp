@@ -287,7 +287,7 @@ void TrafficStore::TopPorts(const std::vector<PortCount>& v, std::uint16_t* firs
     if (second) *second = p2;
 }
 
-const TrafficStore::ProcEnt& TrafficStore::ProcOf(std::uint32_t pid, std::uint64_t now) {
+TrafficStore::ProcEnt& TrafficStore::ProcOf(std::uint32_t pid, std::uint64_t now) {
     auto it = procCache_.find(pid);
     if (it != procCache_.end() && it->second.expireMs > now) return it->second;
     if (procCache_.size() >= kMaxProcCache) procCache_.clear();
@@ -302,6 +302,16 @@ const TrafficStore::ProcEnt& TrafficStore::ProcOf(std::uint32_t pid, std::uint64
         e.expireMs = now + 5000ull;
     }
     return procCache_.emplace(pid, std::move(e)).first->second;
+}
+
+const std::string& TrafficStore::HostFor(const IpAddr& ip, std::string* cache,
+                                         std::uint64_t* expireMs) const {
+    const std::uint64_t now = NowMs();
+    if (*expireMs == 0 || now >= *expireMs) {
+        *cache = hostLookup_ ? hostLookup_(ip) : std::string();
+        *expireMs = now + 3000ull;
+    }
+    return *cache;
 }
 
 TrafficStore::AppEnt* TrafficStore::EnsureApp(const std::string& path, std::uint32_t pid,
@@ -332,12 +342,33 @@ TrafficStore::AppEnt* TrafficStore::EnsureApp(const std::string& path, std::uint
     AppEnt& a = apps_[slot];
     a = AppEnt();
     a.key = key;
+    a.appHash = h;
     a.path = path;
     a.name = path.empty() ? key : BaseName(path);
     a.pid = pid;
     a.lastTick = now;
     appIdx_[h] = slot;
     return &a;
+}
+
+TrafficStore::AppEnt* TrafficStore::EnsureAppForProc(ProcEnt& pe, std::uint32_t pid,
+                                                     std::uint64_t now) {
+    // 命中缓存：无需对完整路径做 LowerCopy/HashKey（ETW 每秒数万事件的热路径）。
+    if (pe.appValid && pe.appSlot < apps_.size()) {
+        AppEnt& a = apps_[pe.appSlot];
+        if (a.appHash == pe.appHash) {
+            a.pid = pid;
+            a.lastTick = now;
+            return &a;
+        }
+    }
+    AppEnt* a = EnsureApp(pe.path, pid, now);
+    if (a) {
+        pe.appSlot = static_cast<std::size_t>(a - apps_.data());
+        pe.appHash = a->appHash;
+        pe.appValid = true;
+    }
+    return a;
 }
 
 TrafficStore::IpEnt* TrafficStore::EnsureIp(const IpAddr& ip, std::uint64_t now) {
@@ -363,6 +394,7 @@ TrafficStore::IpEnt* TrafficStore::EnsureIp(const IpAddr& ip, std::uint64_t now)
     IpEnt& e = ips_[slot];
     e = IpEnt();
     e.ip = ip;
+    e.ipStr = FormatIp(ip);
     e.lastTick = now;
     ipIdx_[ip] = slot;
     return &e;
@@ -397,8 +429,8 @@ TrafficStore::PortEnt* TrafficStore::EnsurePort(std::uint16_t port, std::uint64_
 }
 
 void TrafficStore::Record(const TrafficDelta& d, std::uint64_t now) {
-    const ProcEnt& pe = ProcOf(d.pid, now);
-    AppEnt* a = EnsureApp(pe.path, d.pid, now);
+    ProcEnt& pe = ProcOf(d.pid, now);
+    AppEnt* a = EnsureAppForProc(pe, d.pid, now);
     IpEnt* ip = EnsureIp(d.raddr, now);
     PortEnt* pt = d.rport != 0 ? EnsurePort(d.rport, now) : nullptr;
     const bool isTx = (d.dir == 0);
@@ -438,7 +470,7 @@ void TrafficStore::Record(const TrafficDelta& d, std::uint64_t now) {
             pt->accRx += bytes;
         }
     }
-    const std::uint64_t appKey = HashKey(a->key);
+    const std::uint64_t appKey = a->appHash;
     AddUniqueKey(ip->appKeys, appKey, 32);
     AddUniqueIp(a->ipList, d.raddr, 64);
     AddPort(a->ports, d.rport, bytes);
@@ -460,6 +492,7 @@ void TrafficStore::Record(const TrafficDelta& d, std::uint64_t now) {
         pairs_[victim] = PairEnt();
         pairs_[victim].appKey = appKey;
         pairs_[victim].ip = d.raddr;
+        pairs_[victim].ipStr = ip->ipStr;
         pairs_[victim].rport = d.rport;
         pairs_[victim].lastTick = now;
         pairIdx_[pk] = victim;
@@ -468,9 +501,10 @@ void TrafficStore::Record(const TrafficDelta& d, std::uint64_t now) {
         PairEnt p;
         p.appKey = appKey;
         p.ip = d.raddr;
+        p.ipStr = ip->ipStr;
         p.rport = d.rport;
         p.lastTick = now;
-        pairs_.push_back(p);
+        pairs_.push_back(std::move(p));
         pit = pairIdx_.emplace(pk, pairs_.size() - 1).first;
     }
     PairEnt& pr = pairs_[pit->second];
@@ -495,9 +529,9 @@ void TrafficStore::NoteFlow(const FlowEvent& ev, const FlowVerdict& v, std::uint
     if (deny && ev.flow.rport != 0) {
         PortEnt* pt = EnsurePort(ev.flow.rport, now);
         pt->denied += ev.count;
-        AddUniqueKey(pt->appKeys, HashKey(a->key), 32);
+        AddUniqueKey(pt->appKeys, a->appHash, 32);
     }
-    const std::uint64_t appKey = HashKey(a->key);
+    const std::uint64_t appKey = a->appHash;
     const std::uint64_t pk = PairKey(appKey, ia);
     auto pit = pairIdx_.find(pk);
     if (pit != pairIdx_.end()) {
@@ -673,8 +707,8 @@ void TrafficStore::CollectIps(std::vector<TrafficIpRow>* out) const {
     out->reserve(sorted.size());
     for (const IpEnt* e : sorted) {
         TrafficIpRow r;
-        r.ip = FormatIp(e->ip);
-        r.host = hostLookup_ ? hostLookup_(e->ip) : std::string();
+        r.ip = e->ipStr;
+        r.host = HostFor(e->ip, &e->host, &e->hostExpireMs);
         r.tx = e->tx;
         r.rx = e->rx;
         r.txRate = e->txRate;
@@ -749,8 +783,8 @@ bool TrafficStore::AppDetail(const std::string& ident, TrafficAppDetail* out) co
         if (p.appKey != appKey) continue;
         TrafficPairRow r;
         r.ip = p.ip;
-        r.ipStr = FormatIp(p.ip);
-        r.host = hostLookup_ ? hostLookup_(p.ip) : std::string();
+        r.ipStr = p.ipStr;
+        r.host = HostFor(p.ip, &p.host, &p.hostExpireMs);
         r.tx = p.tx;
         r.rx = p.rx;
         r.denied = p.denied;
@@ -778,8 +812,8 @@ bool TrafficStore::IpDetail(const std::string& ipText, TrafficIpDetail* out) con
     if (it == ipIdx_.end()) return false;
     const IpEnt& e = ips_[it->second];
     out->found = true;
-    out->ip = FormatIp(e.ip);
-    out->host = hostLookup_ ? hostLookup_(e.ip) : std::string();
+    out->ip = e.ipStr;
+    out->host = HostFor(e.ip, &e.host, &e.hostExpireMs);
     out->tx = e.tx;
     out->rx = e.rx;
     out->txRate = e.txRate;
@@ -825,8 +859,8 @@ void TrafficStore::CollectPairs(std::vector<TrafficPairFlat>* out) const {
         r.appKey = a.key;
         r.appName = a.name;
         r.appPath = a.path;
-        r.ipStr = FormatIp(p.ip);
-        r.host = hostLookup_ ? hostLookup_(p.ip) : std::string();
+        r.ipStr = p.ipStr;
+        r.host = HostFor(p.ip, &p.host, &p.hostExpireMs);
         r.rport = p.rport;
         r.tx = p.tx;
         r.rx = p.rx;

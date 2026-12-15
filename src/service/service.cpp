@@ -5,8 +5,10 @@
 #endif
 #include <winsock2.h>
 #include <windows.h>
+#include <aclapi.h>
 #include <shlobj.h>
 #include <sddl.h>
+#include <wtsapi32.h>
 
 #include <cstdio>
 #include <cstring>
@@ -44,13 +46,71 @@ std::string ServiceHome() {
     return out + "\\SimpleSnitch";
 }
 
+std::wstring Widen(const std::string& s) {
+    if (s.empty()) return std::wstring();
+    const int n = MultiByteToWideChar(CP_UTF8, 0, s.c_str(), static_cast<int>(s.size()), nullptr, 0);
+    if (n <= 0) return std::wstring();
+    std::wstring w(static_cast<std::size_t>(n), L'\0');
+    MultiByteToWideChar(CP_UTF8, 0, s.c_str(), static_cast<int>(s.size()), w.data(), n);
+    return w;
+}
+
+// 校验管道客户端：必须是某个“活跃交互会话”里的进程（session != 0 且状态 WTSActive）。
+// 配合管道 DACL 只放行交互用户（IU），阻止其他登录会话/非交互令牌操控 SYSTEM 服务。
+bool ClientAllowed(HANDLE pipe) {
+    ULONG pid = 0;
+    if (!GetNamedPipeClientProcessId(pipe, &pid) || pid == 0) return false;
+    HANDLE proc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+    if (!proc) return false;
+    HANDLE tok = nullptr;
+    DWORD sessionId = 0;
+    DWORD retLen = 0;
+    bool ok = false;
+    if (OpenProcessToken(proc, TOKEN_QUERY, &tok)) {
+        if (GetTokenInformation(tok, TokenSessionId, &sessionId, sizeof(sessionId), &retLen) &&
+            sessionId != 0) {
+            LPWSTR info = nullptr;
+            DWORD bytes = 0;
+            if (WTSQuerySessionInformationW(WTS_CURRENT_SERVER_HANDLE, sessionId, WTSConnectState, &info,
+                                            &bytes) &&
+                info != nullptr) {
+                ok = (*reinterpret_cast<WTS_CONNECTSTATE_CLASS*>(info) == WTSActive);
+                WTSFreeMemory(info);
+            }
+        }
+        CloseHandle(tok);
+    }
+    CloseHandle(proc);
+    return ok;
+}
+
+// 收紧目录 ACL：仅 SYSTEM 与 Administrators 完全控制，普通用户只读+执行，禁止继承写入。
+bool HardenDirAcl(const std::wstring& dir) {
+    PSECURITY_DESCRIPTOR sd = nullptr;
+    if (!ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            L"D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;GRGX;;;BU)", SDDL_REVISION_1, &sd, nullptr) ||
+        !sd)
+        return false;
+    BOOL present = FALSE;
+    PACL dacl = nullptr;
+    BOOL defaulted = FALSE;
+    bool ok = false;
+    if (GetSecurityDescriptorDacl(sd, &present, &dacl, &defaulted) && present && dacl) {
+        ok = SetNamedSecurityInfoW(const_cast<LPWSTR>(dir.c_str()), SE_FILE_OBJECT,
+                                   DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
+                                   nullptr, nullptr, dacl, nullptr) == ERROR_SUCCESS;
+    }
+    LocalFree(sd);
+    return ok;
+}
+
 class PipeServer {
 public:
     PipeServer() {
-        // 服务以 SYSTEM 运行时默认 DACL 只允许 SYSTEM/管理员访问；显式放开已登录用户，
-        // 普通权限的界面进程才能连接命名管道（SYSTEM/管理员保持完全控制）。
+        // 服务以 SYSTEM 运行时默认 DACL 只允许 SYSTEM/管理员访问；显式放开交互式登录用户
+        // （IU，而非 AU 全部已认证用户），连接后还会再校验客户端会话是否活跃（见 ClientAllowed）。
         if (ConvertStringSecurityDescriptorToSecurityDescriptorW(
-                L"D:(A;;GA;;;SY)(A;;GA;;;BA)(A;;GRGW;;;AU)", SDDL_REVISION_1, &sd_, nullptr) && sd_) {
+                L"D:(A;;GA;;;SY)(A;;GA;;;BA)(A;;GRGW;;;IU)", SDDL_REVISION_1, &sd_, nullptr) && sd_) {
             sa_.nLength = sizeof(sa_);
             sa_.lpSecurityDescriptor = sd_;
             sa_.bInheritHandle = FALSE;
@@ -144,8 +204,13 @@ private:
 
     void OnConnected(Runtime* rt) {
         connecting_ = false;
-        connected_ = true;
         ResetEvent(evConnect_);  // 事件保持信号会导致每轮 Wait 立刻返回
+        if (!ClientAllowed(pipe_)) {
+            SSN_LOGW("pipe client rejected (not an active interactive session)");
+            RecreatePipe();
+            return;
+        }
+        connected_ = true;
         ArmRead(rt);
     }
 
@@ -488,24 +553,25 @@ bool InstallService(std::string* err) {
         if (err) *err = "GetModuleFileName 失败";
         return false;
     }
-    const std::wstring cmd = L"\"" + std::wstring(exe) + L"\" --svc";
     SC_HANDLE scm = OpenSCManagerW(nullptr, nullptr, SC_MANAGER_CREATE_SERVICE);
     if (!scm) {
         if (err) *err = "需要管理员权限（OpenSCManager 被拒绝）";
         return false;
     }
-    SC_HANDLE svc = CreateServiceW(scm, kSvcName, L"SimpleSnitch 网络流量防护", SERVICE_ALL_ACCESS,
-                                   SERVICE_WIN32_OWN_PROCESS, SERVICE_AUTO_START, SERVICE_ERROR_NORMAL,
-                                   cmd.c_str(), nullptr, nullptr, nullptr, nullptr, nullptr);
-    if (!svc) {
-        const DWORD e = GetLastError();
-        if (e == ERROR_SERVICE_EXISTS) svc = OpenServiceW(scm, kSvcName, SERVICE_ALL_ACCESS);
-        if (!svc) {
-            if (err) *err = "CreateService 失败 rc=" + std::to_string(e);
-            CloseServiceHandle(scm);
-            return false;
-        }
-        // 已有旧服务在运行时先停掉，确保新版本 exe 生效。
+    // 服务程序不直接指向当前 exe（可能位于用户可写的构建/下载目录，替换文件即 SYSTEM 提权），
+    // 而是复制到 ProgramData\SimpleSnitch\bin（仅管理员可写）后再注册服务。
+    const std::string baseHome = ServiceHome();
+    const std::wstring binDir = Widen(baseHome + "\\bin");
+    const std::wstring dstExe = binDir + L"\\SimpleSnitch.exe";
+    SC_HANDLE svc = OpenServiceW(scm, kSvcName, SERVICE_ALL_ACCESS);
+    const DWORD openErr = svc ? ERROR_SUCCESS : GetLastError();
+    if (!svc && openErr != ERROR_SERVICE_DOES_NOT_EXIST) {
+        if (err) *err = "OpenService 失败 rc=" + std::to_string(openErr);
+        CloseServiceHandle(scm);
+        return false;
+    }
+    if (svc) {
+        // 已有旧服务：先停掉并等待退出，避免旧 exe 占用导致无法覆盖。
         SERVICE_STATUS st{};
         if (ControlService(svc, SERVICE_CONTROL_STOP, &st)) {
             for (int i = 0; i < 60; ++i) {
@@ -518,11 +584,36 @@ bool InstallService(std::string* err) {
                 Sleep(100);
             }
         }
+    }
+    std::error_code ec;
+    std::filesystem::create_directories(std::filesystem::path(binDir), ec);
+    if (!HardenDirAcl(binDir))
+        SSN_LOGW("harden %s ACL failed rc=%lu", baseHome.c_str(), static_cast<unsigned long>(GetLastError()));
+    const bool samePath = (_wcsicmp(exe, dstExe.c_str()) == 0);
+    if (!samePath && !CopyFileW(exe, dstExe.c_str(), FALSE)) {
+        const DWORD ce = GetLastError();
+        if (err) *err = "复制服务程序到 " + baseHome + "\\bin 失败 rc=" + std::to_string(ce);
+        if (svc) CloseServiceHandle(svc);
+        CloseServiceHandle(scm);
+        return false;
+    }
+    const std::wstring cmd = L"\"" + dstExe + L"\" --svc";
+    if (!svc) {
+        svc = CreateServiceW(scm, kSvcName, L"SimpleSnitch 网络流量防护", SERVICE_ALL_ACCESS,
+                             SERVICE_WIN32_OWN_PROCESS, SERVICE_AUTO_START, SERVICE_ERROR_NORMAL,
+                             cmd.c_str(), nullptr, nullptr, nullptr, nullptr, nullptr);
+        if (!svc) {
+            const DWORD e = GetLastError();
+            if (err) *err = "CreateService 失败 rc=" + std::to_string(e);
+            CloseServiceHandle(scm);
+            return false;
+        }
+    } else {
         ChangeServiceConfigW(svc, SERVICE_NO_CHANGE, SERVICE_AUTO_START, SERVICE_NO_CHANGE,
                              cmd.c_str(), nullptr, nullptr, nullptr, nullptr, nullptr,
                              L"SimpleSnitch 网络流量防护");
     }
-    MigrateUserDataToServiceBase(ServiceHome());
+    MigrateUserDataToServiceBase(baseHome);
     const BOOL started = StartServiceW(svc, 0, nullptr);
     const DWORD se = GetLastError();
     CloseServiceHandle(svc);

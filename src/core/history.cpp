@@ -3,11 +3,14 @@
 #include <sqlite3.h>
 
 #include <algorithm>
+#include <charconv>
+#include <chrono>
 #include <cstdio>
 #include <ctime>
 #include <filesystem>
 #include <fstream>
 
+#include "log.h"
 #include "traffic.h"
 
 namespace ssn {
@@ -79,6 +82,7 @@ const char* kSchemaSql =
     " port INTEGER NOT NULL, rx INTEGER NOT NULL DEFAULT 0, tx INTEGER NOT NULL DEFAULT 0,"
     " denied INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(day, app_id, port));"
     "CREATE INDEX IF NOT EXISTS idx_apd_app ON app_port_day(app_id, day);"
+    "CREATE INDEX IF NOT EXISTS idx_apd_port ON app_port_day(port, day, app_id);"
     "CREATE TABLE IF NOT EXISTS conn_log(minute INTEGER NOT NULL, app_id INTEGER NOT NULL,"
     " target_id INTEGER NOT NULL, port INTEGER NOT NULL, proto INTEGER NOT NULL,"
     " count INTEGER NOT NULL DEFAULT 1, last_ts INTEGER NOT NULL DEFAULT 0,"
@@ -91,6 +95,13 @@ std::string LowerCopy(std::string s) {
     for (char& c : s)
         if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
     return s;
+}
+
+std::uint64_t SteadyUs() {
+    return static_cast<std::uint64_t>(
+        std::chrono::duration_cast<std::chrono::microseconds>(
+            std::chrono::steady_clock::now().time_since_epoch())
+            .count());
 }
 
 void LocalTm(std::int64_t unixSec, std::tm* out) {
@@ -220,6 +231,20 @@ bool HistoryDb::Exec(const char* sql) {
     return true;
 }
 
+sqlite3_stmt* HistoryDb::CachedStmt(const char* sql) {
+    if (!db_ || !sql) return nullptr;
+    std::string key(sql);
+    auto it = stmtCache_.find(key);
+    if (it != stmtCache_.end()) return it->second;
+    sqlite3_stmt* st = nullptr;
+    if (sqlite3_prepare_v2(db_, sql, -1, &st, nullptr) != SQLITE_OK) {
+        err_ = sqlite3_errmsg(db_);
+        return nullptr;
+    }
+    stmtCache_.emplace(std::move(key), st);
+    return st;
+}
+
 bool HistoryDb::Open(const std::string& file, std::string* err) {
     Close();
     file_ = file;
@@ -227,7 +252,7 @@ bool HistoryDb::Open(const std::string& file, std::string* err) {
     const std::filesystem::path p(file);
     if (p.has_parent_path()) std::filesystem::create_directories(p.parent_path(), ec);
     const int rc = sqlite3_open_v2(file.c_str(), &db_,
-                                   SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE | SQLITE_OPEN_FULLMUTEX,
+                                   SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE | SQLITE_OPEN_NOMUTEX,
                                    nullptr);
     if (rc != SQLITE_OK) {
         err_ = db_ ? sqlite3_errmsg(db_) : "sqlite3_open_v2 failed";
@@ -267,6 +292,11 @@ bool HistoryDb::Open(const std::string& file, std::string* err) {
     lastAppPorts_.clear();
     appIds_.clear();
     targetIds_.clear();
+    nextFlushTryMs_ = 0;
+    flushFails_ = 0;
+    perfFlushSumUs_ = perfFlushMaxUs_ = perfFlushCount_ = 0;
+    perfCacheHits_ = perfCacheMisses_ = 0;
+    InvalidateAggCache();
     return true;
 }
 
@@ -276,6 +306,10 @@ bool HistoryDb::CreateSchema() {
 }
 
 void HistoryDb::Close() {
+    for (auto& kv : stmtCache_) {
+        if (kv.second) sqlite3_finalize(kv.second);
+    }
+    stmtCache_.clear();
     if (db_) {
         sqlite3_close(db_);
         db_ = nullptr;
@@ -291,54 +325,72 @@ std::int64_t HistoryDb::AppId(const std::string& path, const std::string& name) 
     auto it = appIds_.find(key);
     if (it != appIds_.end()) return it->second;
     std::int64_t id = 0;
-    {
-        Stmt q(db_, "SELECT id FROM app WHERE path=?1");
-        q.BindText(1, key);
-        if (q.Step()) id = q.ColI64(0);
-    }
+    sqlite3_stmt* sel = CachedStmt("SELECT id FROM app WHERE path=?1");
+    if (!sel) return 0;
+    sqlite3_reset(sel);
+    sqlite3_clear_bindings(sel);
+    sqlite3_bind_text(sel, 1, key.c_str(), static_cast<int>(key.size()), SQLITE_TRANSIENT);
+    if (sqlite3_step(sel) == SQLITE_ROW) id = sqlite3_column_int64(sel, 0);
+    sqlite3_reset(sel);
     if (id == 0) {
-        Stmt ins(db_, "INSERT OR IGNORE INTO app(name,path) VALUES(?1,?2)");
-        ins.BindText(1, name);
-        ins.BindText(2, key);
-        ins.Done();
-        Stmt q(db_, "SELECT id FROM app WHERE path=?1");
-        q.BindText(1, key);
-        if (q.Step()) id = q.ColI64(0);
+        sqlite3_stmt* ins = CachedStmt("INSERT OR IGNORE INTO app(name,path) VALUES(?1,?2)");
+        if (ins) {
+            sqlite3_reset(ins);
+            sqlite3_clear_bindings(ins);
+            sqlite3_bind_text(ins, 1, name.c_str(), static_cast<int>(name.size()), SQLITE_TRANSIENT);
+            sqlite3_bind_text(ins, 2, key.c_str(), static_cast<int>(key.size()), SQLITE_TRANSIENT);
+            if (sqlite3_step(ins) != SQLITE_DONE) err_ = sqlite3_errmsg(db_);
+            sqlite3_reset(ins);
+        }
+        sqlite3_clear_bindings(sel);
+        sqlite3_bind_text(sel, 1, key.c_str(), static_cast<int>(key.size()), SQLITE_TRANSIENT);
+        if (sqlite3_step(sel) == SQLITE_ROW) id = sqlite3_column_int64(sel, 0);
+        sqlite3_reset(sel);
     }
     if (id != 0) appIds_[key] = id;
     return id;
 }
 
 std::int64_t HistoryDb::TargetId(const std::string& ip, const std::string& host) {
+    sqlite3_stmt* up = host.empty() ? nullptr : CachedStmt("UPDATE target SET host=?1 WHERE id=?2 AND host<>?1");
+    auto bumpHost = [&](std::int64_t id) {
+        if (!up) return;
+        sqlite3_reset(up);
+        sqlite3_clear_bindings(up);
+        sqlite3_bind_text(up, 1, host.c_str(), static_cast<int>(host.size()), SQLITE_TRANSIENT);
+        sqlite3_bind_int64(up, 2, id);
+        sqlite3_step(up);
+        sqlite3_reset(up);
+    };
     auto it = targetIds_.find(ip);
     if (it != targetIds_.end()) {
-        if (!host.empty()) {
-            Stmt up(db_, "UPDATE target SET host=?1 WHERE id=?2 AND host<>?1");
-            up.BindText(1, host);
-            up.BindI64(2, it->second);
-            up.Done();
-        }
+        bumpHost(it->second);
         return it->second;
     }
     std::int64_t id = 0;
-    {
-        Stmt q(db_, "SELECT id FROM target WHERE ip=?1");
-        q.BindText(1, ip);
-        if (q.Step()) id = q.ColI64(0);
-    }
+    sqlite3_stmt* sel = CachedStmt("SELECT id FROM target WHERE ip=?1");
+    if (!sel) return 0;
+    sqlite3_reset(sel);
+    sqlite3_clear_bindings(sel);
+    sqlite3_bind_text(sel, 1, ip.c_str(), static_cast<int>(ip.size()), SQLITE_TRANSIENT);
+    if (sqlite3_step(sel) == SQLITE_ROW) id = sqlite3_column_int64(sel, 0);
+    sqlite3_reset(sel);
     if (id == 0) {
-        Stmt ins(db_, "INSERT OR IGNORE INTO target(ip,host) VALUES(?1,?2)");
-        ins.BindText(1, ip);
-        ins.BindText(2, host);
-        ins.Done();
-        Stmt q(db_, "SELECT id FROM target WHERE ip=?1");
-        q.BindText(1, ip);
-        if (q.Step()) id = q.ColI64(0);
-    } else if (!host.empty()) {
-        Stmt up(db_, "UPDATE target SET host=?1 WHERE id=?2 AND host<>?1");
-        up.BindText(1, host);
-        up.BindI64(2, id);
-        up.Done();
+        sqlite3_stmt* ins = CachedStmt("INSERT OR IGNORE INTO target(ip,host) VALUES(?1,?2)");
+        if (ins) {
+            sqlite3_reset(ins);
+            sqlite3_clear_bindings(ins);
+            sqlite3_bind_text(ins, 1, ip.c_str(), static_cast<int>(ip.size()), SQLITE_TRANSIENT);
+            sqlite3_bind_text(ins, 2, host.c_str(), static_cast<int>(host.size()), SQLITE_TRANSIENT);
+            if (sqlite3_step(ins) != SQLITE_DONE) err_ = sqlite3_errmsg(db_);
+            sqlite3_reset(ins);
+        }
+        sqlite3_clear_bindings(sel);
+        sqlite3_bind_text(sel, 1, ip.c_str(), static_cast<int>(ip.size()), SQLITE_TRANSIENT);
+        if (sqlite3_step(sel) == SQLITE_ROW) id = sqlite3_column_int64(sel, 0);
+        sqlite3_reset(sel);
+    } else {
+        bumpHost(id);
     }
     if (id != 0) targetIds_[ip] = id;
     return id;
@@ -359,11 +411,12 @@ std::int64_t HistoryDb::FindTargetId(const std::string& ip) const {
     return q.Step() ? q.ColI64(0) : 0;
 }
 
-void HistoryDb::Sample(std::uint64_t nowMs, const TrafficStore& traffic) {
+void HistoryDb::Sample(std::uint64_t nowMs, const TrafficStore& traffic, std::int64_t wallSec) {
     if (!db_ || !schemaOk_) return;
     // 注意：调用方传入的 nowMs 是单调时钟（开机毫秒），不能用来做日期键；
     // 历史分桶必须使用系统墙上时间，才能跨重启对齐到真实的分钟/小时/天。
-    const std::int64_t sec = static_cast<std::int64_t>(std::time(nullptr));
+    const std::int64_t sec =
+        wallSec >= 0 ? wallSec : static_cast<std::int64_t>(std::time(nullptr));
     const std::int64_t minuteKey = sec / 60;
     const std::int64_t hourKey = sec / 3600;
     const std::int64_t dayKey = LocalDayKey(sec);
@@ -388,52 +441,27 @@ void HistoryDb::Sample(std::uint64_t nowMs, const TrafficStore& traffic) {
     }
     sampleMs_ = nowMs;
 
-    // 周期切换（顺序：分钟 → 小时 → 天；先写出旧周期数据再切换键）。
-    if (dayKey != curDay_) {
-        FlushMinute(false);
-        if (hourDelta_.rx || hourDelta_.tx || hourDelta_.denied) {
-            Stmt q(db_, "INSERT INTO hour(ts,rx,tx,tcp_rx,tcp_tx,udp_rx,udp_tx,denied)"
-                        " VALUES(?1,?2,?3,?4,?5,?6,?7,?8)"
-                        " ON CONFLICT(ts) DO UPDATE SET rx=rx+excluded.rx, tx=tx+excluded.tx,"
-                        " tcp_rx=tcp_rx+excluded.tcp_rx, tcp_tx=tcp_tx+excluded.tcp_tx,"
-                        " udp_rx=udp_rx+excluded.udp_rx, udp_tx=udp_tx+excluded.udp_tx,"
-                        " denied=denied+excluded.denied");
-            q.BindI64(1, curHour_);
-            q.BindI64(2, static_cast<std::int64_t>(hourDelta_.rx));
-            q.BindI64(3, static_cast<std::int64_t>(hourDelta_.tx));
-            q.BindI64(4, static_cast<std::int64_t>(hourDelta_.tcpRx));
-            q.BindI64(5, static_cast<std::int64_t>(hourDelta_.tcpTx));
-            q.BindI64(6, static_cast<std::int64_t>(hourDelta_.udpRx));
-            q.BindI64(7, static_cast<std::int64_t>(hourDelta_.udpTx));
-            q.BindI64(8, static_cast<std::int64_t>(hourDelta_.denied));
-            q.Done();
-            hourDelta_ = Totals();
+    // 周期切换：先写出旧周期数据，全部成功后再把 分钟/小时/天 三个键一起推进。
+    // 旧实现是 else-if 链且每个分支只更新一个键：整点后的第一个采样点会被写进上一个分钟桶，
+    // 午夜后还会把新一天的头几秒记到昨天的小时/分钟行。这里改为全有或全无：
+    // 任一步失败就保留旧键与增量，退避后重试，绝不把旧桶数据写进新桶。
+    if (dayKey != curDay_ || hourKey != curHour_ || minuteKey != curMinute_) {
+        bool ok = FlushMinute(false);
+        if (ok && (hourKey != curHour_ || dayKey != curDay_)) {
+            if (hourDelta_.rx || hourDelta_.tx || hourDelta_.denied) {
+                if (UpsertTotals("hour", curHour_, hourDelta_)) {
+                    hourDelta_ = Totals();
+                } else {
+                    ok = false;
+                    SSN_LOGW("history hour flush failed (%s); keeping pending", err_.c_str());
+                }
+            }
         }
-        RollDay(dayKey);
-    } else if (hourKey != curHour_) {
-        FlushMinute(false);
-        if (hourDelta_.rx || hourDelta_.tx || hourDelta_.denied) {
-            Stmt q(db_, "INSERT INTO hour(ts,rx,tx,tcp_rx,tcp_tx,udp_rx,udp_tx,denied)"
-                        " VALUES(?1,?2,?3,?4,?5,?6,?7,?8)"
-                        " ON CONFLICT(ts) DO UPDATE SET rx=rx+excluded.rx, tx=tx+excluded.tx,"
-                        " tcp_rx=tcp_rx+excluded.tcp_rx, tcp_tx=tcp_tx+excluded.tcp_tx,"
-                        " udp_rx=udp_rx+excluded.udp_rx, udp_tx=udp_tx+excluded.udp_tx,"
-                        " denied=denied+excluded.denied");
-            q.BindI64(1, curHour_);
-            q.BindI64(2, static_cast<std::int64_t>(hourDelta_.rx));
-            q.BindI64(3, static_cast<std::int64_t>(hourDelta_.tx));
-            q.BindI64(4, static_cast<std::int64_t>(hourDelta_.tcpRx));
-            q.BindI64(5, static_cast<std::int64_t>(hourDelta_.tcpTx));
-            q.BindI64(6, static_cast<std::int64_t>(hourDelta_.udpRx));
-            q.BindI64(7, static_cast<std::int64_t>(hourDelta_.udpTx));
-            q.BindI64(8, static_cast<std::int64_t>(hourDelta_.denied));
-            q.Done();
-            hourDelta_ = Totals();
+        if (ok) {
+            if (dayKey != curDay_) RollDay(dayKey);
+            curHour_ = hourKey;
+            curMinute_ = minuteKey;
         }
-        curHour_ = hourKey;
-    } else if (minuteKey != curMinute_) {
-        FlushMinute(false);
-        curMinute_ = minuteKey;
     }
 
     // 总量增量（会话计数器被 Reset 时重新开始计增量，不清历史）。
@@ -474,17 +502,19 @@ void HistoryDb::Sample(std::uint64_t nowMs, const TrafficStore& traffic) {
     // 应用 / 目标 / 端口增量。
     std::vector<TrafficAppRow> apps;
     traffic.CollectApps(&apps);
+    std::string keyScratch;  // 复用容量拼接 pair / app-port 键，避免每秒上千次小分配
+    keyScratch.reserve(320);
     for (const TrafficAppRow& r : apps) {
-        const std::string key = r.path.empty() ? r.name : r.path;
-        LastEnt& last = lastApps_[key];
+        const std::string& key = r.path.empty() ? r.name : r.path;
+        auto lit = lastApps_.find(key);
+        if (lit == lastApps_.end()) lit = lastApps_.emplace(key, LastEnt()).first;
+        LastEnt& last = lit->second;
         const std::uint64_t drx = diff(r.rx, last.rx);
         const std::uint64_t dtx = diff(r.tx, last.tx);
         const std::uint64_t dden = diff(r.denied, last.denied);
         last.rx = r.rx;
         last.tx = r.tx;
         last.denied = r.denied;
-        last.name = r.name;
-        last.path = r.path;
         if (r.topPort != 0) last.port = r.topPort;
         if (drx || dtx || dden) {
             EntDelta& e = pendingApps_[key];
@@ -506,7 +536,6 @@ void HistoryDb::Sample(std::uint64_t nowMs, const TrafficStore& traffic) {
         last.rx = r.rx;
         last.tx = r.tx;
         last.denied = r.denied;
-        last.host = r.host;
         if (r.topPort != 0) last.port = r.topPort;
         if (drx || dtx || dden) {
             EntDelta& e = pendingTargets_[r.ip];
@@ -539,20 +568,21 @@ void HistoryDb::Sample(std::uint64_t nowMs, const TrafficStore& traffic) {
     std::vector<TrafficPairFlat> pairs;
     traffic.CollectPairs(&pairs);
     for (const TrafficPairFlat& r : pairs) {
-        const std::string key = r.appKey + "|" + r.ipStr;
-        LastEnt& last = lastPairs_[key];
+        keyScratch.clear();
+        keyScratch.append(r.appKey).push_back('|');
+        keyScratch.append(r.ipStr);
+        auto lit = lastPairs_.find(keyScratch);
+        if (lit == lastPairs_.end()) lit = lastPairs_.emplace(keyScratch, LastEnt()).first;
+        LastEnt& last = lit->second;
         const std::uint64_t drx = diff(r.rx, last.rx);
         const std::uint64_t dtx = diff(r.tx, last.tx);
         const std::uint64_t dden = diff(r.denied, last.denied);
         last.rx = r.rx;
         last.tx = r.tx;
         last.denied = r.denied;
-        last.name = r.appName;
-        last.path = r.appPath;
-        last.host = r.host;
         if (r.rport != 0) last.port = r.rport;
         if (drx || dtx || dden) {
-            PairDelta& e = pendingPairs_[key];
+            PairDelta& e = pendingPairs_[keyScratch];
             e.appKey = r.appKey;
             e.appName = r.appName;
             e.appPath = r.appPath;
@@ -568,14 +598,18 @@ void HistoryDb::Sample(std::uint64_t nowMs, const TrafficStore& traffic) {
     std::vector<TrafficAppPortFlat> aport;
     traffic.CollectAppPorts(&aport);
     for (const TrafficAppPortFlat& r : aport) {
-        const std::string key = r.appKey + "|" + std::to_string(r.port);
-        LastEnt& last = lastAppPorts_[key];
+        char pbuf[8];
+        const auto pr = std::to_chars(pbuf, pbuf + sizeof(pbuf), r.port);
+        keyScratch.clear();
+        keyScratch.append(r.appKey).push_back('|');
+        keyScratch.append(pbuf, pr.ptr);
+        auto lit = lastAppPorts_.find(keyScratch);
+        if (lit == lastAppPorts_.end()) lit = lastAppPorts_.emplace(keyScratch, LastEnt()).first;
+        LastEnt& last = lit->second;
         const std::uint64_t db = diff(r.bytes, last.rx);
         last.rx = r.bytes;
-        last.name = r.appName;
-        last.path = r.appPath;
         if (db) {
-            AppPortDelta& e = pendingAppPorts_[key];
+            AppPortDelta& e = pendingAppPorts_[keyScratch];
             e.appKey = r.appKey;
             e.appName = r.appName;
             e.appPath = r.appPath;
@@ -585,133 +619,263 @@ void HistoryDb::Sample(std::uint64_t nowMs, const TrafficStore& traffic) {
     }
 }
 
-void HistoryDb::FlushMinute(bool /*force*/) {
-    if (!db_ || !schemaOk_) return;
-    if (minDelta_.rx || minDelta_.tx || minDelta_.tcpRx || minDelta_.tcpTx || minDelta_.udpRx ||
-        minDelta_.udpTx || minDelta_.denied) {
-        auto upsert = [&](const char* table) {
-            std::string sql = std::string("INSERT INTO ") + table +
-                              "(ts,rx,tx,tcp_rx,tcp_tx,udp_rx,udp_tx,denied)"
-                              " VALUES(?1,?2,?3,?4,?5,?6,?7,?8)"
-                              " ON CONFLICT(ts) DO UPDATE SET rx=rx+excluded.rx, tx=tx+excluded.tx,"
-                              " tcp_rx=tcp_rx+excluded.tcp_rx, tcp_tx=tcp_tx+excluded.tcp_tx,"
-                              " udp_rx=udp_rx+excluded.udp_rx, udp_tx=udp_tx+excluded.udp_tx,"
-                              " denied=denied+excluded.denied";
-            Stmt q(db_, sql.c_str());
-            q.BindI64(1, std::string(table) == "minute" ? curMinute_ : curDay_);
-            q.BindI64(2, static_cast<std::int64_t>(minDelta_.rx));
-            q.BindI64(3, static_cast<std::int64_t>(minDelta_.tx));
-            q.BindI64(4, static_cast<std::int64_t>(minDelta_.tcpRx));
-            q.BindI64(5, static_cast<std::int64_t>(minDelta_.tcpTx));
-            q.BindI64(6, static_cast<std::int64_t>(minDelta_.udpRx));
-            q.BindI64(7, static_cast<std::int64_t>(minDelta_.udpTx));
-            q.BindI64(8, static_cast<std::int64_t>(minDelta_.denied));
-            q.Done();
-        };
-        upsert("minute");
-        upsert("day");
-        minDelta_ = Totals();
+bool HistoryDb::UpsertTotals(const char* table, std::int64_t ts, const Totals& d) {
+    const std::string sql =
+        std::string("INSERT INTO ") + table +
+        "(ts,rx,tx,tcp_rx,tcp_tx,udp_rx,udp_tx,denied) VALUES(?1,?2,?3,?4,?5,?6,?7,?8)"
+        " ON CONFLICT(ts) DO UPDATE SET rx=rx+excluded.rx, tx=tx+excluded.tx,"
+        " tcp_rx=tcp_rx+excluded.tcp_rx, tcp_tx=tcp_tx+excluded.tcp_tx,"
+        " udp_rx=udp_rx+excluded.udp_rx, udp_tx=udp_tx+excluded.udp_tx,"
+        " denied=denied+excluded.denied";
+    sqlite3_stmt* st = CachedStmt(sql.c_str());
+    if (!st) return false;
+    sqlite3_reset(st);
+    sqlite3_clear_bindings(st);
+    sqlite3_bind_int64(st, 1, ts);
+    sqlite3_bind_int64(st, 2, static_cast<std::int64_t>(d.rx));
+    sqlite3_bind_int64(st, 3, static_cast<std::int64_t>(d.tx));
+    sqlite3_bind_int64(st, 4, static_cast<std::int64_t>(d.tcpRx));
+    sqlite3_bind_int64(st, 5, static_cast<std::int64_t>(d.tcpTx));
+    sqlite3_bind_int64(st, 6, static_cast<std::int64_t>(d.udpRx));
+    sqlite3_bind_int64(st, 7, static_cast<std::int64_t>(d.udpTx));
+    sqlite3_bind_int64(st, 8, static_cast<std::int64_t>(d.denied));
+    const int rc = sqlite3_step(st);
+    sqlite3_reset(st);
+    if (rc != SQLITE_DONE) {
+        err_ = sqlite3_errmsg(db_);
+        return false;
     }
-    if (pendingApps_.empty() && pendingTargets_.empty() && pendingPorts_.empty() &&
-        pendingPairs_.empty() && pendingAppPorts_.empty() && pendingConns_.empty())
-        return;
-    Exec("BEGIN IMMEDIATE;");
-    for (const auto& kv : pendingApps_) {
-        const std::int64_t id = AppId(kv.second.path, kv.second.name);
-        if (id == 0) continue;
-        Stmt q(db_, "INSERT INTO app_day(day,app_id,rx,tx,denied,top_port) VALUES(?1,?2,?3,?4,?5,?6)"
-                    " ON CONFLICT(day,app_id) DO UPDATE SET rx=rx+excluded.rx, tx=tx+excluded.tx,"
-                    " denied=denied+excluded.denied, top_port=excluded.top_port");
-        q.BindI64(1, curDay_);
-        q.BindI64(2, id);
-        q.BindI64(3, static_cast<std::int64_t>(kv.second.rx));
-        q.BindI64(4, static_cast<std::int64_t>(kv.second.tx));
-        q.BindI64(5, static_cast<std::int64_t>(kv.second.denied));
-        q.BindI64(6, kv.second.port);
-        q.Done();
+    return true;
+}
+
+bool HistoryDb::FlushMinute(bool force) {
+    if (!db_ || !schemaOk_) return false;
+    const bool hasMinute = minDelta_.rx || minDelta_.tx || minDelta_.tcpRx || minDelta_.tcpTx ||
+                           minDelta_.udpRx || minDelta_.udpTx || minDelta_.denied;
+    const bool hasPending = !pendingApps_.empty() || !pendingTargets_.empty() ||
+                            !pendingPorts_.empty() || !pendingPairs_.empty() ||
+                            !pendingAppPorts_.empty() || !pendingConns_.empty();
+    if (!hasMinute && !hasPending) return true;
+    if (!force && NowMs() < nextFlushTryMs_) return false;
+    const std::uint64_t t0 = SteadyUs();
+
+    auto failed = [&](const char* stage) -> bool {
+        ++flushFails_;
+        nextFlushTryMs_ = NowMs() + 2000ull;  // 退避 2s 再试，失败期间增量留在内存里
+        if (flushFails_ == 1 || flushFails_ % 30 == 1) {
+            SSN_LOGW("history flush %s failed (%s); pending kept for retry (fails=%llu)", stage,
+                     err_.c_str(), static_cast<unsigned long long>(flushFails_));
+        }
+        return false;
+    };
+
+    if (!Exec("BEGIN IMMEDIATE;")) return failed("begin");
+
+    bool ok = true;
+    // 先把分钟/天总量 UPSERT 纳入同一事务：提交成功前不清空任何内存增量。
+    if (ok && hasMinute) ok = UpsertTotals("minute", curMinute_, minDelta_);
+    if (ok && hasMinute) ok = UpsertTotals("day", curDay_, minDelta_);
+    if (ok) {
+        sqlite3_stmt* st = CachedStmt(
+            "INSERT INTO app_day(day,app_id,rx,tx,denied,top_port) VALUES(?1,?2,?3,?4,?5,?6)"
+            " ON CONFLICT(day,app_id) DO UPDATE SET rx=rx+excluded.rx, tx=tx+excluded.tx,"
+            " denied=denied+excluded.denied, top_port=excluded.top_port");
+        if (!st) {
+            ok = false;
+        } else {
+            for (const auto& kv : pendingApps_) {
+                const std::int64_t id = AppId(kv.second.path, kv.second.name);
+                if (id == 0) continue;
+                sqlite3_reset(st);
+                sqlite3_clear_bindings(st);
+                sqlite3_bind_int64(st, 1, curDay_);
+                sqlite3_bind_int64(st, 2, id);
+                sqlite3_bind_int64(st, 3, static_cast<std::int64_t>(kv.second.rx));
+                sqlite3_bind_int64(st, 4, static_cast<std::int64_t>(kv.second.tx));
+                sqlite3_bind_int64(st, 5, static_cast<std::int64_t>(kv.second.denied));
+                sqlite3_bind_int64(st, 6, kv.second.port);
+                if (sqlite3_step(st) != SQLITE_DONE) {
+                    err_ = sqlite3_errmsg(db_);
+                    ok = false;
+                    break;
+                }
+            }
+            sqlite3_reset(st);
+        }
     }
-    for (const auto& kv : pendingTargets_) {
-        const std::int64_t id = TargetId(kv.first, kv.second.host);
-        if (id == 0) continue;
-        Stmt q(db_, "INSERT INTO target_day(day,target_id,rx,tx,denied,top_port) VALUES(?1,?2,?3,?4,?5,?6)"
-                    " ON CONFLICT(day,target_id) DO UPDATE SET rx=rx+excluded.rx, tx=tx+excluded.tx,"
-                    " denied=denied+excluded.denied, top_port=excluded.top_port");
-        q.BindI64(1, curDay_);
-        q.BindI64(2, id);
-        q.BindI64(3, static_cast<std::int64_t>(kv.second.rx));
-        q.BindI64(4, static_cast<std::int64_t>(kv.second.tx));
-        q.BindI64(5, static_cast<std::int64_t>(kv.second.denied));
-        q.BindI64(6, kv.second.port);
-        q.Done();
+    if (ok) {
+        sqlite3_stmt* st = CachedStmt(
+            "INSERT INTO target_day(day,target_id,rx,tx,denied,top_port) VALUES(?1,?2,?3,?4,?5,?6)"
+            " ON CONFLICT(day,target_id) DO UPDATE SET rx=rx+excluded.rx, tx=tx+excluded.tx,"
+            " denied=denied+excluded.denied, top_port=excluded.top_port");
+        if (!st) {
+            ok = false;
+        } else {
+            for (const auto& kv : pendingTargets_) {
+                const std::int64_t id = TargetId(kv.first, kv.second.host);
+                if (id == 0) continue;
+                sqlite3_reset(st);
+                sqlite3_clear_bindings(st);
+                sqlite3_bind_int64(st, 1, curDay_);
+                sqlite3_bind_int64(st, 2, id);
+                sqlite3_bind_int64(st, 3, static_cast<std::int64_t>(kv.second.rx));
+                sqlite3_bind_int64(st, 4, static_cast<std::int64_t>(kv.second.tx));
+                sqlite3_bind_int64(st, 5, static_cast<std::int64_t>(kv.second.denied));
+                sqlite3_bind_int64(st, 6, kv.second.port);
+                if (sqlite3_step(st) != SQLITE_DONE) {
+                    err_ = sqlite3_errmsg(db_);
+                    ok = false;
+                    break;
+                }
+            }
+            sqlite3_reset(st);
+        }
     }
-    for (const auto& kv : pendingPorts_) {
-        Stmt q(db_, "INSERT INTO port_day(day,port,rx,tx,denied,apps) VALUES(?1,?2,?3,?4,?5,?6)"
-                    " ON CONFLICT(day,port) DO UPDATE SET rx=rx+excluded.rx, tx=tx+excluded.tx,"
-                    " denied=denied+excluded.denied, apps=excluded.apps");
-        q.BindI64(1, curDay_);
-        q.BindI64(2, static_cast<std::int64_t>(kv.first));
-        q.BindI64(3, static_cast<std::int64_t>(kv.second.rx));
-        q.BindI64(4, static_cast<std::int64_t>(kv.second.tx));
-        q.BindI64(5, static_cast<std::int64_t>(kv.second.denied));
-        q.BindI64(6, 1);
-        q.Done();
+    if (ok) {
+        sqlite3_stmt* st = CachedStmt(
+            "INSERT INTO port_day(day,port,rx,tx,denied,apps) VALUES(?1,?2,?3,?4,?5,?6)"
+            " ON CONFLICT(day,port) DO UPDATE SET rx=rx+excluded.rx, tx=tx+excluded.tx,"
+            " denied=denied+excluded.denied, apps=excluded.apps");
+        if (!st) {
+            ok = false;
+        } else {
+            for (const auto& kv : pendingPorts_) {
+                sqlite3_reset(st);
+                sqlite3_clear_bindings(st);
+                sqlite3_bind_int64(st, 1, curDay_);
+                sqlite3_bind_int64(st, 2, static_cast<std::int64_t>(kv.first));
+                sqlite3_bind_int64(st, 3, static_cast<std::int64_t>(kv.second.rx));
+                sqlite3_bind_int64(st, 4, static_cast<std::int64_t>(kv.second.tx));
+                sqlite3_bind_int64(st, 5, static_cast<std::int64_t>(kv.second.denied));
+                sqlite3_bind_int64(st, 6, 1);
+                if (sqlite3_step(st) != SQLITE_DONE) {
+                    err_ = sqlite3_errmsg(db_);
+                    ok = false;
+                    break;
+                }
+            }
+            sqlite3_reset(st);
+        }
     }
-    for (const auto& kv : pendingAppPorts_) {
-        const std::int64_t id = AppId(kv.second.appPath, kv.second.appName);
-        if (id == 0) continue;
-        Stmt q(db_, "INSERT INTO app_port_day(day,app_id,port,rx,tx,denied) VALUES(?1,?2,?3,?4,?5,?6)"
-                    " ON CONFLICT(day,app_id,port) DO UPDATE SET rx=rx+excluded.rx, tx=tx+excluded.tx,"
-                    " denied=denied+excluded.denied");
-        q.BindI64(1, curDay_);
-        q.BindI64(2, id);
-        q.BindI64(3, static_cast<std::int64_t>(kv.second.port));
-        q.BindI64(4, static_cast<std::int64_t>(kv.second.rx));
-        q.BindI64(5, static_cast<std::int64_t>(kv.second.tx));
-        q.BindI64(6, static_cast<std::int64_t>(kv.second.denied));
-        q.Done();
+    if (ok) {
+        sqlite3_stmt* st = CachedStmt(
+            "INSERT INTO app_port_day(day,app_id,port,rx,tx,denied) VALUES(?1,?2,?3,?4,?5,?6)"
+            " ON CONFLICT(day,app_id,port) DO UPDATE SET rx=rx+excluded.rx, tx=tx+excluded.tx,"
+            " denied=denied+excluded.denied");
+        if (!st) {
+            ok = false;
+        } else {
+            for (const auto& kv : pendingAppPorts_) {
+                const std::int64_t id = AppId(kv.second.appPath, kv.second.appName);
+                if (id == 0) continue;
+                sqlite3_reset(st);
+                sqlite3_clear_bindings(st);
+                sqlite3_bind_int64(st, 1, curDay_);
+                sqlite3_bind_int64(st, 2, id);
+                sqlite3_bind_int64(st, 3, static_cast<std::int64_t>(kv.second.port));
+                sqlite3_bind_int64(st, 4, static_cast<std::int64_t>(kv.second.rx));
+                sqlite3_bind_int64(st, 5, static_cast<std::int64_t>(kv.second.tx));
+                sqlite3_bind_int64(st, 6, static_cast<std::int64_t>(kv.second.denied));
+                if (sqlite3_step(st) != SQLITE_DONE) {
+                    err_ = sqlite3_errmsg(db_);
+                    ok = false;
+                    break;
+                }
+            }
+            sqlite3_reset(st);
+        }
     }
-    for (const auto& kv : pendingPairs_) {
-        const std::int64_t aid = AppId(kv.second.appPath, kv.second.appName);
-        const std::int64_t tid = TargetId(kv.second.ip, kv.second.host);
-        if (aid == 0 || tid == 0) continue;
-        Stmt q(db_, "INSERT INTO app_target_day(day,app_id,target_id,rx,tx,denied,top_port)"
-                    " VALUES(?1,?2,?3,?4,?5,?6,?7)"
-                    " ON CONFLICT(day,app_id,target_id) DO UPDATE SET rx=rx+excluded.rx,"
-                    " tx=tx+excluded.tx, denied=denied+excluded.denied, top_port=excluded.top_port");
-        q.BindI64(1, curDay_);
-        q.BindI64(2, aid);
-        q.BindI64(3, tid);
-        q.BindI64(4, static_cast<std::int64_t>(kv.second.rx));
-        q.BindI64(5, static_cast<std::int64_t>(kv.second.tx));
-        q.BindI64(6, static_cast<std::int64_t>(kv.second.denied));
-        q.BindI64(7, static_cast<std::int64_t>(kv.second.port));
-        q.Done();
+    if (ok) {
+        sqlite3_stmt* st = CachedStmt(
+            "INSERT INTO app_target_day(day,app_id,target_id,rx,tx,denied,top_port)"
+            " VALUES(?1,?2,?3,?4,?5,?6,?7)"
+            " ON CONFLICT(day,app_id,target_id) DO UPDATE SET rx=rx+excluded.rx,"
+            " tx=tx+excluded.tx, denied=denied+excluded.denied, top_port=excluded.top_port");
+        if (!st) {
+            ok = false;
+        } else {
+            for (const auto& kv : pendingPairs_) {
+                const std::int64_t aid = AppId(kv.second.appPath, kv.second.appName);
+                const std::int64_t tid = TargetId(kv.second.ip, kv.second.host);
+                if (aid == 0 || tid == 0) continue;
+                sqlite3_reset(st);
+                sqlite3_clear_bindings(st);
+                sqlite3_bind_int64(st, 1, curDay_);
+                sqlite3_bind_int64(st, 2, aid);
+                sqlite3_bind_int64(st, 3, tid);
+                sqlite3_bind_int64(st, 4, static_cast<std::int64_t>(kv.second.rx));
+                sqlite3_bind_int64(st, 5, static_cast<std::int64_t>(kv.second.tx));
+                sqlite3_bind_int64(st, 6, static_cast<std::int64_t>(kv.second.denied));
+                sqlite3_bind_int64(st, 7, static_cast<std::int64_t>(kv.second.port));
+                if (sqlite3_step(st) != SQLITE_DONE) {
+                    err_ = sqlite3_errmsg(db_);
+                    ok = false;
+                    break;
+                }
+            }
+            sqlite3_reset(st);
+        }
     }
-    for (const auto& kv : pendingConns_) {
-        const ConnDelta& e = kv.second;
-        const std::int64_t aid = AppId(e.appPath, e.appName);
-        const std::int64_t tid = TargetId(e.ip, e.host);
-        if (aid == 0 || tid == 0) continue;
-        Stmt q(db_, "INSERT INTO conn_log(minute,app_id,target_id,port,proto,count,last_ts)"
-                    " VALUES(?1,?2,?3,?4,?5,?6,?7)"
-                    " ON CONFLICT(minute,app_id,target_id,port,proto) DO UPDATE SET"
-                    " count=count+excluded.count, last_ts=MAX(last_ts,excluded.last_ts)");
-        q.BindI64(1, e.minute);
-        q.BindI64(2, aid);
-        q.BindI64(3, tid);
-        q.BindI64(4, e.port);
-        q.BindI64(5, e.proto);
-        q.BindI64(6, e.count);
-        q.BindI64(7, e.lastTs);
-        q.Done();
+    if (ok) {
+        sqlite3_stmt* st = CachedStmt(
+            "INSERT INTO conn_log(minute,app_id,target_id,port,proto,count,last_ts)"
+            " VALUES(?1,?2,?3,?4,?5,?6,?7)"
+            " ON CONFLICT(minute,app_id,target_id,port,proto) DO UPDATE SET"
+            " count=count+excluded.count, last_ts=MAX(last_ts,excluded.last_ts)");
+        if (!st) {
+            ok = false;
+        } else {
+            for (const auto& kv : pendingConns_) {
+                const ConnDelta& e = kv.second;
+                const std::int64_t aid = AppId(e.appPath, e.appName);
+                const std::int64_t tid = TargetId(e.ip, e.host);
+                if (aid == 0 || tid == 0) continue;
+                sqlite3_reset(st);
+                sqlite3_clear_bindings(st);
+                sqlite3_bind_int64(st, 1, e.minute);
+                sqlite3_bind_int64(st, 2, aid);
+                sqlite3_bind_int64(st, 3, tid);
+                sqlite3_bind_int64(st, 4, e.port);
+                sqlite3_bind_int64(st, 5, e.proto);
+                sqlite3_bind_int64(st, 6, e.count);
+                sqlite3_bind_int64(st, 7, e.lastTs);
+                if (sqlite3_step(st) != SQLITE_DONE) {
+                    err_ = sqlite3_errmsg(db_);
+                    ok = false;
+                    break;
+                }
+            }
+            sqlite3_reset(st);
+        }
     }
-    Exec("COMMIT;");
+    if (!ok) {
+        const std::string why = err_;
+        Exec("ROLLBACK;");
+        err_ = why;
+        return failed("write");
+    }
+    if (!Exec("COMMIT;")) {
+        const std::string why = err_;
+        Exec("ROLLBACK;");
+        err_ = why;
+        return failed("commit");
+    }
+    // 事务提交成功后才清空内存增量与待写队列；失败时一条都不丢，下一轮重试。
+    if (hasMinute) minDelta_ = Totals();
     pendingApps_.clear();
     pendingTargets_.clear();
     pendingPorts_.clear();
     pendingPairs_.clear();
     pendingAppPorts_.clear();
     pendingConns_.clear();
+    flushFails_ = 0;
+    nextFlushTryMs_ = 0;
+    InvalidateAggCache();  // 底层聚合表已变化，缓存的 SQL 结果作废（pending 已并入库）
+    const std::uint64_t us = SteadyUs() - t0;
+    ++perfFlushCount_;
+    perfFlushSumUs_ += us;
+    if (us > perfFlushMaxUs_) perfFlushMaxUs_ = us;
+    return true;
 }
 
 void HistoryDb::RollDay(std::int64_t newDay) {
@@ -731,7 +895,7 @@ bool HistoryDb::Compact(std::string* msg) {
         if (msg) *msg = "历史数据库未就绪";
         return false;
     }
-    FlushMinute(false);
+    FlushMinute(true);
     const std::uint64_t before = FileBytes();
     Exec("PRAGMA incremental_vacuum;");
     if (!Exec("VACUUM;")) {
@@ -780,33 +944,40 @@ bool HistoryDb::RangeTotals(std::int64_t fromDay, std::int64_t toDayExclusive, s
 
 void HistoryDb::UpdateTargetHost(const std::string& ip, const std::string& host) {
     if (!db_ || !schemaOk_ || ip.empty() || host.empty()) return;
-    Stmt up(db_, "UPDATE target SET host=?1 WHERE ip=?2 AND host<>?1");
-    up.BindText(1, host);
-    up.BindText(2, ip);
-    up.Done();
+    sqlite3_stmt* up = CachedStmt("UPDATE target SET host=?1 WHERE ip=?2 AND host<>?1");
+    if (!up) return;
+    sqlite3_reset(up);
+    sqlite3_clear_bindings(up);
+    sqlite3_bind_text(up, 1, host.c_str(), static_cast<int>(host.size()), SQLITE_TRANSIENT);
+    sqlite3_bind_text(up, 2, ip.c_str(), static_cast<int>(ip.size()), SQLITE_TRANSIENT);
+    const int rc = sqlite3_step(up);
+    sqlite3_reset(up);
+    if (rc == SQLITE_DONE) InvalidateAggCache();  // 目标缓存里的 host 可能已过期
 }
 
 void HistoryDb::Flush() {
     if (!db_ || !schemaOk_ || !started_) return;
-    FlushMinute(false);
+    FlushMinute(true);
     if (hourDelta_.rx || hourDelta_.tx || hourDelta_.denied) {
-        Stmt q(db_, "INSERT INTO hour(ts,rx,tx,tcp_rx,tcp_tx,udp_rx,udp_tx,denied)"
-                    " VALUES(?1,?2,?3,?4,?5,?6,?7,?8)"
-                    " ON CONFLICT(ts) DO UPDATE SET rx=rx+excluded.rx, tx=tx+excluded.tx,"
-                    " tcp_rx=tcp_rx+excluded.tcp_rx, tcp_tx=tcp_tx+excluded.tcp_tx,"
-                    " udp_rx=udp_rx+excluded.udp_rx, udp_tx=udp_tx+excluded.udp_tx,"
-                    " denied=denied+excluded.denied");
-        q.BindI64(1, curHour_);
-        q.BindI64(2, static_cast<std::int64_t>(hourDelta_.rx));
-        q.BindI64(3, static_cast<std::int64_t>(hourDelta_.tx));
-        q.BindI64(4, static_cast<std::int64_t>(hourDelta_.tcpRx));
-        q.BindI64(5, static_cast<std::int64_t>(hourDelta_.tcpTx));
-        q.BindI64(6, static_cast<std::int64_t>(hourDelta_.udpRx));
-        q.BindI64(7, static_cast<std::int64_t>(hourDelta_.udpTx));
-        q.BindI64(8, static_cast<std::int64_t>(hourDelta_.denied));
-        q.Done();
-        hourDelta_ = Totals();
+        if (UpsertTotals("hour", curHour_, hourDelta_)) {
+            hourDelta_ = Totals();
+            InvalidateAggCache();
+        } else {
+            SSN_LOGW("history final hour flush failed (%s)", err_.c_str());
+        }
     }
+}
+
+HistoryPerf HistoryDb::TakePerf() const {
+    HistoryPerf p;
+    p.flushSumUs = perfFlushSumUs_;
+    p.flushMaxUs = perfFlushMaxUs_;
+    p.flushCount = perfFlushCount_;
+    p.cacheHits = perfCacheHits_;
+    p.cacheMisses = perfCacheMisses_;
+    perfFlushSumUs_ = perfFlushMaxUs_ = perfFlushCount_ = 0;
+    perfCacheHits_ = perfCacheMisses_ = 0;
+    return p;
 }
 
 std::uint64_t HistoryDb::FileBytes() const {
@@ -819,41 +990,60 @@ std::uint64_t HistoryDb::FileBytes() const {
 HistorySummary HistoryDb::Summary() const {
     HistorySummary s;
     if (!db_ || !schemaOk_) return s;
-    s.ready = true;
-    s.dbBytes = FileBytes();
     const std::int64_t today = LocalDayKey(static_cast<std::int64_t>(std::time(nullptr)));
-    {
-        Stmt q(db_, "SELECT COUNT(*), COALESCE(MIN(ts),0), COALESCE(MAX(ts),0),"
-                    " COALESCE(SUM(rx),0), COALESCE(SUM(tx),0), COALESCE(SUM(denied),0) FROM day");
-        if (q.Step()) {
-            s.days = static_cast<std::uint32_t>(q.ColI64(0));
-            s.oldestDay = q.ColI64(1);
-            s.newestDay = q.ColI64(2);
-            s.totalRx = static_cast<std::uint64_t>(q.ColI64(3));
-            s.totalTx = static_cast<std::uint64_t>(q.ColI64(4));
-            s.totalDenied = static_cast<std::uint64_t>(q.ColI64(5));
+    const std::uint64_t nowMs = NowMs();
+    if (sumCacheValid_ && sumCacheToday_ == today && nowMs - sumCacheStampMs_ < kAggCacheMs) {
+        ++perfCacheHits_;
+    } else {
+        ++perfCacheMisses_;
+        HistorySummary c;
+        c.ready = true;
+        c.dbBytes = FileBytes();
+        {
+            Stmt q(db_, "SELECT COUNT(*), COALESCE(MIN(ts),0), COALESCE(MAX(ts),0),"
+                        " COALESCE(SUM(rx),0), COALESCE(SUM(tx),0), COALESCE(SUM(denied),0) FROM day");
+            if (q.Step()) {
+                c.days = static_cast<std::uint32_t>(q.ColI64(0));
+                c.oldestDay = q.ColI64(1);
+                c.newestDay = q.ColI64(2);
+                c.totalRx = static_cast<std::uint64_t>(q.ColI64(3));
+                c.totalTx = static_cast<std::uint64_t>(q.ColI64(4));
+                c.totalDenied = static_cast<std::uint64_t>(q.ColI64(5));
+            }
         }
+        auto sumDays = [&](std::int64_t fromDay, std::uint64_t* rx, std::uint64_t* tx) {
+            Stmt q(db_, "SELECT COALESCE(SUM(rx),0), COALESCE(SUM(tx),0) FROM day WHERE ts>=?1");
+            q.BindI64(1, fromDay);
+            if (q.Step()) {
+                *rx = static_cast<std::uint64_t>(q.ColI64(0));
+                *tx = static_cast<std::uint64_t>(q.ColI64(1));
+            }
+        };
+        {
+            Stmt q(db_, "SELECT rx,tx,denied FROM day WHERE ts=?1");
+            q.BindI64(1, today);
+            if (q.Step()) {
+                c.todayRx = static_cast<std::uint64_t>(q.ColI64(0));
+                c.todayTx = static_cast<std::uint64_t>(q.ColI64(1));
+                c.todayDenied = static_cast<std::uint64_t>(q.ColI64(2));
+            }
+        }
+        sumDays(today - 6, &c.weekRx, &c.weekTx);
+        sumDays(today - 29, &c.monthRx, &c.monthTx);
+        auto cnt = [&](const char* table) -> std::uint64_t {
+            Stmt q(db_, (std::string("SELECT COUNT(*) FROM ") + table).c_str());
+            return q.Step() ? static_cast<std::uint64_t>(q.ColI64(0)) : 0ull;
+        };
+        c.appRows = cnt("app_day");
+        c.targetRows = cnt("target_day");
+        c.portRows = cnt("port_day");
+        sumCache_ = c;
+        sumCacheValid_ = true;
+        sumCacheToday_ = today;
+        sumCacheStampMs_ = nowMs;
     }
-    auto sumDays = [&](std::int64_t fromDay, std::uint64_t* rx, std::uint64_t* tx) {
-        Stmt q(db_, "SELECT COALESCE(SUM(rx),0), COALESCE(SUM(tx),0) FROM day WHERE ts>=?1");
-        q.BindI64(1, fromDay);
-        if (q.Step()) {
-            *rx = static_cast<std::uint64_t>(q.ColI64(0));
-            *tx = static_cast<std::uint64_t>(q.ColI64(1));
-        }
-    };
-    {
-        Stmt q(db_, "SELECT rx,tx,denied FROM day WHERE ts=?1");
-        q.BindI64(1, today);
-        if (q.Step()) {
-            s.todayRx = static_cast<std::uint64_t>(q.ColI64(0));
-            s.todayTx = static_cast<std::uint64_t>(q.ColI64(1));
-            s.todayDenied = static_cast<std::uint64_t>(q.ColI64(2));
-        }
-    }
-    sumDays(today - 6, &s.weekRx, &s.weekTx);
-    sumDays(today - 29, &s.monthRx, &s.monthTx);
-    // 当前分钟尚未落盘的增量也计入今日/近 7 天/近 30 天，界面无需等满一分钟才显示。
+    s = sumCache_;
+    // 当前分钟尚未落盘的增量也计入今日/近 7 天/近 30 天：每次实时合并，不受缓存影响。
     if (started_ && curDay_ == today && (minDelta_.rx || minDelta_.tx || minDelta_.denied)) {
         s.todayRx += minDelta_.rx;
         s.todayTx += minDelta_.tx;
@@ -867,13 +1057,6 @@ HistorySummary HistoryDb::Summary() const {
         s.totalDenied += minDelta_.denied;
         if (s.newestDay < today) s.days += 1;
     }
-    auto cnt = [&](const char* table) -> std::uint64_t {
-        Stmt q(db_, (std::string("SELECT COUNT(*) FROM ") + table).c_str());
-        return q.Step() ? static_cast<std::uint64_t>(q.ColI64(0)) : 0ull;
-    };
-    s.appRows = cnt("app_day");
-    s.targetRows = cnt("target_day");
-    s.portRows = cnt("port_day");
     return s;
 }
 
@@ -947,43 +1130,64 @@ bool HistoryDb::QueryAppTotals(int limit, Period period, std::vector<HistoryAppT
     const std::int64_t sec = static_cast<std::int64_t>(std::time(nullptr));
     const std::int64_t fromDay = PeriodStartDay(period, sec);
     const std::int64_t today = LocalDayKey(sec);
-    Stmt q(db_,
-           "SELECT a.name, a.path, COALESCE(SUM(d.rx),0), COALESCE(SUM(d.tx),0),"
-           " COALESCE(SUM(d.denied),0), COALESCE(MAX(d.day),0),"
-           " COALESCE((SELECT d2.top_port FROM app_day d2 WHERE d2.app_id=d.app_id AND d2.day>=?2"
-           " ORDER BY d2.day DESC LIMIT 1),0)"
-           " FROM app_day d JOIN app a ON a.id=d.app_id WHERE d.day>=?2"
-           " GROUP BY d.app_id ORDER BY SUM(d.rx+d.tx) DESC LIMIT ?1");
-    q.BindI64(1, limit);
-    q.BindI64(2, fromDay);
-    while (q.Step()) {
-        HistoryAppTotal t;
-        t.name = q.ColText(0);
-        t.path = q.ColText(1);
-        t.rx = static_cast<std::uint64_t>(q.ColI64(2));
-        t.tx = static_cast<std::uint64_t>(q.ColI64(3));
-        t.denied = static_cast<std::uint64_t>(q.ColI64(4));
-        t.lastDay = q.ColI64(5);
-        const std::int64_t port = q.ColI64(6);
-        t.topPort = (port > 0 && port <= 65535) ? static_cast<std::uint16_t>(port) : 0;
-        out->push_back(std::move(t));
-    }
-    // 合并尚未落盘的当前分钟增量。
-    for (const auto& kv : pendingApps_) {
-        const EntDelta& e = kv.second;
-        const std::string key = LowerCopy(e.path.empty() ? e.name : e.path);
-        bool found = false;
-        for (HistoryAppTotal& t : *out) {
-            if (LowerCopy(t.path.empty() ? t.name : t.path) != key) continue;
-            t.rx += e.rx;
-            t.tx += e.tx;
-            t.denied += e.denied;
-            if (e.port != 0) t.topPort = e.port;
-            if (t.lastDay < today) t.lastDay = today;
-            found = true;
-            break;
+    const std::uint64_t nowMs = NowMs();
+    if (appCacheValid_ && appCacheFromDay_ == fromDay && appCacheLimit_ == limit &&
+        nowMs - appCacheStampMs_ < kAggCacheMs) {
+        ++perfCacheHits_;
+    } else {
+        ++perfCacheMisses_;
+        appCache_.clear();
+        Stmt q(db_,
+               "SELECT a.name, a.path, COALESCE(SUM(d.rx),0), COALESCE(SUM(d.tx),0),"
+               " COALESCE(SUM(d.denied),0), COALESCE(MAX(d.day),0),"
+               " COALESCE((SELECT d2.top_port FROM app_day d2 WHERE d2.app_id=d.app_id AND d2.day>=?2"
+               " ORDER BY d2.day DESC LIMIT 1),0)"
+               " FROM app_day d JOIN app a ON a.id=d.app_id WHERE d.day>=?2"
+               " GROUP BY d.app_id ORDER BY SUM(d.rx+d.tx) DESC LIMIT ?1");
+        q.BindI64(1, limit);
+        q.BindI64(2, fromDay);
+        while (q.Step()) {
+            HistoryAppTotal t;
+            t.name = q.ColText(0);
+            t.path = q.ColText(1);
+            t.rx = static_cast<std::uint64_t>(q.ColI64(2));
+            t.tx = static_cast<std::uint64_t>(q.ColI64(3));
+            t.denied = static_cast<std::uint64_t>(q.ColI64(4));
+            t.lastDay = q.ColI64(5);
+            const std::int64_t port = q.ColI64(6);
+            t.topPort = (port > 0 && port <= 65535) ? static_cast<std::uint16_t>(port) : 0;
+            appCache_.push_back(std::move(t));
         }
-        if (!found) {
+        if (q.Ok()) {
+            appCacheValid_ = true;
+            appCacheFromDay_ = fromDay;
+            appCacheLimit_ = limit;
+            appCacheStampMs_ = nowMs;
+        }
+    }
+    // 缓存里是 SQL 原始结果（未合并 pending），合并只改 out，不回写缓存。
+    *out = appCache_;
+    // 合并尚未落盘的当前分钟增量：用哈希索引定位，避免原先 O(N×M) 的 LowerCopy 扫描。
+    if (!pendingApps_.empty()) {
+        std::unordered_map<std::string, std::size_t> idx;
+        idx.reserve(out->size() * 2 + 8);
+        for (std::size_t i = 0; i < out->size(); ++i) {
+            const HistoryAppTotal& t = (*out)[i];
+            idx.emplace(LowerCopy(t.path.empty() ? t.name : t.path), i);
+        }
+        for (const auto& kv : pendingApps_) {
+            const EntDelta& e = kv.second;
+            const std::string key = LowerCopy(e.path.empty() ? e.name : e.path);
+            const auto it = idx.find(key);
+            if (it != idx.end()) {
+                HistoryAppTotal& t = (*out)[it->second];
+                t.rx += e.rx;
+                t.tx += e.tx;
+                t.denied += e.denied;
+                if (e.port != 0) t.topPort = e.port;
+                if (t.lastDay < today) t.lastDay = today;
+                continue;
+            }
             HistoryAppTotal t;
             t.name = e.name;
             t.path = e.path;
@@ -992,6 +1196,7 @@ bool HistoryDb::QueryAppTotals(int limit, Period period, std::vector<HistoryAppT
             t.denied = e.denied;
             t.topPort = e.port;
             t.lastDay = today;
+            idx.emplace(key, out->size());
             out->push_back(std::move(t));
         }
     }
@@ -1012,41 +1217,58 @@ bool HistoryDb::QueryTargetTotals(int limit, Period period,
     const std::int64_t sec = static_cast<std::int64_t>(std::time(nullptr));
     const std::int64_t fromDay = PeriodStartDay(period, sec);
     const std::int64_t today = LocalDayKey(sec);
-    Stmt q(db_,
-           "SELECT t.ip, t.host, COALESCE(SUM(d.rx),0), COALESCE(SUM(d.tx),0),"
-           " COALESCE(SUM(d.denied),0), COALESCE(MAX(d.day),0),"
-           " COALESCE((SELECT d2.top_port FROM target_day d2 WHERE d2.target_id=d.target_id"
-           " AND d2.day>=?2 ORDER BY d2.day DESC LIMIT 1),0)"
-           " FROM target_day d JOIN target t ON t.id=d.target_id WHERE d.day>=?2"
-           " GROUP BY d.target_id ORDER BY SUM(d.rx+d.tx) DESC LIMIT ?1");
-    q.BindI64(1, limit);
-    q.BindI64(2, fromDay);
-    while (q.Step()) {
-        HistoryTargetTotal t;
-        t.ip = q.ColText(0);
-        t.host = q.ColText(1);
-        t.rx = static_cast<std::uint64_t>(q.ColI64(2));
-        t.tx = static_cast<std::uint64_t>(q.ColI64(3));
-        t.denied = static_cast<std::uint64_t>(q.ColI64(4));
-        t.lastDay = q.ColI64(5);
-        const std::int64_t port = q.ColI64(6);
-        t.topPort = (port > 0 && port <= 65535) ? static_cast<std::uint16_t>(port) : 0;
-        out->push_back(std::move(t));
-    }
-    for (const auto& kv : pendingTargets_) {
-        const EntDelta& e = kv.second;
-        bool found = false;
-        for (HistoryTargetTotal& t : *out) {
-            if (t.ip != kv.first) continue;
-            t.rx += e.rx;
-            t.tx += e.tx;
-            t.denied += e.denied;
-            if (e.port != 0) t.topPort = e.port;
-            if (t.lastDay < today) t.lastDay = today;
-            found = true;
-            break;
+    const std::uint64_t nowMs = NowMs();
+    if (targetCacheValid_ && targetCacheFromDay_ == fromDay && targetCacheLimit_ == limit &&
+        nowMs - targetCacheStampMs_ < kAggCacheMs) {
+        ++perfCacheHits_;
+    } else {
+        ++perfCacheMisses_;
+        targetCache_.clear();
+        Stmt q(db_,
+               "SELECT t.ip, t.host, COALESCE(SUM(d.rx),0), COALESCE(SUM(d.tx),0),"
+               " COALESCE(SUM(d.denied),0), COALESCE(MAX(d.day),0),"
+               " COALESCE((SELECT d2.top_port FROM target_day d2 WHERE d2.target_id=d.target_id"
+               " AND d2.day>=?2 ORDER BY d2.day DESC LIMIT 1),0)"
+               " FROM target_day d JOIN target t ON t.id=d.target_id WHERE d.day>=?2"
+               " GROUP BY d.target_id ORDER BY SUM(d.rx+d.tx) DESC LIMIT ?1");
+        q.BindI64(1, limit);
+        q.BindI64(2, fromDay);
+        while (q.Step()) {
+            HistoryTargetTotal t;
+            t.ip = q.ColText(0);
+            t.host = q.ColText(1);
+            t.rx = static_cast<std::uint64_t>(q.ColI64(2));
+            t.tx = static_cast<std::uint64_t>(q.ColI64(3));
+            t.denied = static_cast<std::uint64_t>(q.ColI64(4));
+            t.lastDay = q.ColI64(5);
+            const std::int64_t port = q.ColI64(6);
+            t.topPort = (port > 0 && port <= 65535) ? static_cast<std::uint16_t>(port) : 0;
+            targetCache_.push_back(std::move(t));
         }
-        if (!found) {
+        if (q.Ok()) {
+            targetCacheValid_ = true;
+            targetCacheFromDay_ = fromDay;
+            targetCacheLimit_ = limit;
+            targetCacheStampMs_ = nowMs;
+        }
+    }
+    *out = targetCache_;
+    if (!pendingTargets_.empty()) {
+        std::unordered_map<std::string, std::size_t> idx;
+        idx.reserve(out->size() * 2 + 8);
+        for (std::size_t i = 0; i < out->size(); ++i) idx.emplace((*out)[i].ip, i);
+        for (const auto& kv : pendingTargets_) {
+            const EntDelta& e = kv.second;
+            const auto it = idx.find(kv.first);
+            if (it != idx.end()) {
+                HistoryTargetTotal& t = (*out)[it->second];
+                t.rx += e.rx;
+                t.tx += e.tx;
+                t.denied += e.denied;
+                if (e.port != 0) t.topPort = e.port;
+                if (t.lastDay < today) t.lastDay = today;
+                continue;
+            }
             HistoryTargetTotal t;
             t.ip = kv.first;
             t.host = e.host;
@@ -1055,6 +1277,7 @@ bool HistoryDb::QueryTargetTotals(int limit, Period period,
             t.denied = e.denied;
             t.topPort = e.port;
             t.lastDay = today;
+            idx.emplace(t.ip, out->size());
             out->push_back(std::move(t));
         }
     }
@@ -1174,38 +1397,56 @@ bool HistoryDb::QueryPortTotals(int limit, Period period, std::vector<HistoryPor
     const std::int64_t sec = static_cast<std::int64_t>(std::time(nullptr));
     const std::int64_t fromDay = PeriodStartDay(period, sec);
     const std::int64_t today = LocalDayKey(sec);
-    Stmt q(db_,
-           "SELECT port, COALESCE(SUM(rx),0), COALESCE(SUM(tx),0), COALESCE(SUM(denied),0),"
-           " COALESCE(MAX(day),0),"
-           " COALESCE((SELECT COUNT(DISTINCT p.app_id) FROM app_port_day p"
-           " WHERE p.port=port_day.port AND p.day>=?2),0)"
-           " FROM port_day WHERE day>=?2 GROUP BY port ORDER BY SUM(rx+tx) DESC LIMIT ?1");
-    q.BindI64(1, limit);
-    q.BindI64(2, fromDay);
-    while (q.Step()) {
-        HistoryPortTotal t;
-        const std::int64_t port = q.ColI64(0);
-        t.port = (port > 0 && port <= 65535) ? static_cast<std::uint16_t>(port) : 0;
-        t.rx = static_cast<std::uint64_t>(q.ColI64(1));
-        t.tx = static_cast<std::uint64_t>(q.ColI64(2));
-        t.denied = static_cast<std::uint64_t>(q.ColI64(3));
-        t.lastDay = q.ColI64(4);
-        t.apps = static_cast<std::uint32_t>(q.ColI64(5));
-        out->push_back(t);
-    }
-    for (const auto& kv : pendingPorts_) {
-        const EntDelta& e = kv.second;
-        bool found = false;
-        for (HistoryPortTotal& t : *out) {
-            if (t.port != kv.first) continue;
-            t.rx += e.rx;
-            t.tx += e.tx;
-            t.denied += e.denied;
-            if (t.lastDay < today) t.lastDay = today;
-            found = true;
-            break;
+    const std::uint64_t nowMs = NowMs();
+    if (portCacheValid_ && portCacheFromDay_ == fromDay && portCacheLimit_ == limit &&
+        nowMs - portCacheStampMs_ < kAggCacheMs) {
+        ++perfCacheHits_;
+    } else {
+        ++perfCacheMisses_;
+        portCache_.clear();
+        // apps 子查询依赖 idx_apd_port(port, day, app_id) 索引，避免全表扫描 × 端口数。
+        Stmt q(db_,
+               "SELECT port, COALESCE(SUM(rx),0), COALESCE(SUM(tx),0), COALESCE(SUM(denied),0),"
+               " COALESCE(MAX(day),0),"
+               " COALESCE((SELECT COUNT(DISTINCT p.app_id) FROM app_port_day p"
+               " WHERE p.port=port_day.port AND p.day>=?2),0)"
+               " FROM port_day WHERE day>=?2 GROUP BY port ORDER BY SUM(rx+tx) DESC LIMIT ?1");
+        q.BindI64(1, limit);
+        q.BindI64(2, fromDay);
+        while (q.Step()) {
+            HistoryPortTotal t;
+            const std::int64_t port = q.ColI64(0);
+            t.port = (port > 0 && port <= 65535) ? static_cast<std::uint16_t>(port) : 0;
+            t.rx = static_cast<std::uint64_t>(q.ColI64(1));
+            t.tx = static_cast<std::uint64_t>(q.ColI64(2));
+            t.denied = static_cast<std::uint64_t>(q.ColI64(3));
+            t.lastDay = q.ColI64(4);
+            t.apps = static_cast<std::uint32_t>(q.ColI64(5));
+            portCache_.push_back(t);
         }
-        if (!found) {
+        if (q.Ok()) {
+            portCacheValid_ = true;
+            portCacheFromDay_ = fromDay;
+            portCacheLimit_ = limit;
+            portCacheStampMs_ = nowMs;
+        }
+    }
+    *out = portCache_;
+    if (!pendingPorts_.empty()) {
+        std::unordered_map<std::uint16_t, std::size_t> idx;
+        idx.reserve(out->size() * 2 + 8);
+        for (std::size_t i = 0; i < out->size(); ++i) idx.emplace((*out)[i].port, i);
+        for (const auto& kv : pendingPorts_) {
+            const EntDelta& e = kv.second;
+            const auto it = idx.find(kv.first);
+            if (it != idx.end()) {
+                HistoryPortTotal& t = (*out)[it->second];
+                t.rx += e.rx;
+                t.tx += e.tx;
+                t.denied += e.denied;
+                if (t.lastDay < today) t.lastDay = today;
+                continue;
+            }
             HistoryPortTotal t;
             t.port = kv.first;
             t.rx = e.rx;
@@ -1213,6 +1454,7 @@ bool HistoryDb::QueryPortTotals(int limit, Period period, std::vector<HistoryPor
             t.denied = e.denied;
             t.apps = 1;
             t.lastDay = today;
+            idx.emplace(t.port, out->size());
             out->push_back(t);
         }
     }
@@ -1539,17 +1781,37 @@ bool HistoryDb::QueryHourly(Period p, std::uint64_t rx[24], std::uint64_t tx[24]
         const std::int64_t fromDay = PeriodStartDay(p, sec);
         fromHour = DayKeyToMidnight(fromDay) / 3600;
     }
-    Stmt q(db_, "SELECT ts, rx, tx FROM hour WHERE ts>=?1 ORDER BY ts");
-    q.BindI64(1, fromHour);
-    while (q.Step()) {
-        const std::int64_t hourTs = q.ColI64(0);
-        std::tm tm;
-        LocalTm(hourTs * 3600, &tm);
-        if (tm.tm_hour >= 0 && tm.tm_hour < 24) {
-            rx[tm.tm_hour] += static_cast<std::uint64_t>(q.ColI64(1));
-            tx[tm.tm_hour] += static_cast<std::uint64_t>(q.ColI64(2));
+    const std::uint64_t nowMs = NowMs();
+    if (hourCacheValid_ && hourCacheFromHour_ == fromHour && nowMs - hourCacheStampMs_ < kAggCacheMs) {
+        ++perfCacheHits_;
+    } else {
+        ++perfCacheMisses_;
+        for (int i = 0; i < 24; ++i) {
+            hourCacheRx_[i] = 0;
+            hourCacheTx_[i] = 0;
+        }
+        Stmt q(db_, "SELECT ts, rx, tx FROM hour WHERE ts>=?1 ORDER BY ts");
+        q.BindI64(1, fromHour);
+        while (q.Step()) {
+            const std::int64_t hourTs = q.ColI64(0);
+            std::tm tm;
+            LocalTm(hourTs * 3600, &tm);
+            if (tm.tm_hour >= 0 && tm.tm_hour < 24) {
+                hourCacheRx_[tm.tm_hour] += static_cast<std::uint64_t>(q.ColI64(1));
+                hourCacheTx_[tm.tm_hour] += static_cast<std::uint64_t>(q.ColI64(2));
+            }
+        }
+        if (q.Ok()) {
+            hourCacheValid_ = true;
+            hourCacheFromHour_ = fromHour;
+            hourCacheStampMs_ = nowMs;
         }
     }
+    for (int i = 0; i < 24; ++i) {
+        rx[i] = hourCacheRx_[i];
+        tx[i] = hourCacheTx_[i];
+    }
+    // 当前小时尚未落盘的增量每次实时合并，不受缓存影响。
     if (started_) {
         const std::int64_t curHour = sec / 3600;
         if (curHour >= fromHour) {
@@ -1657,7 +1919,7 @@ bool HistoryDb::ExportCsv(const std::string& dir, std::string* msg) {
         if (msg) *msg = "导出目录为空";
         return false;
     }
-    FlushMinute(false);
+    FlushMinute(true);
     namespace fs = std::filesystem;
     std::error_code ec;
     fs::create_directories(dir, ec);

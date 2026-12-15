@@ -44,6 +44,7 @@ target_link_libraries(SimpleSnitch PRIVATE
   user32
   dwmapi
   ole32
+  wtsapi32
 )
 target_compile_options(SimpleSnitch PRIVATE /utf-8 /W4 /permissive- /wd4244 /wd4267
   "/FI${CMAKE_CURRENT_SOURCE_DIR}/src/platform/win_prelude.h")

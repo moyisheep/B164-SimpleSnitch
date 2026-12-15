@@ -251,18 +251,19 @@ void App::Tick() {
             ApplyRulesText(runtime_->RulesJson());
         }
     }
-    // 定期刷新限速规则列表（设置页与右键菜单共用）。
-    if (now_ - limitsTick_ >= 2000ull) {
+    // 限速规则列表只在可见处（设置页 / 右键菜单 / 限速弹窗）刷新；服务状态只在设置页轮询。
+    const bool needLimits = (page_ == 7) || ctxOpen_ || limitOpen_;
+    if (needLimits && now_ - limitsTick_ >= 2000ull) {
         limitsTick_ = now_;
         DoGetLimits();
     }
-    // 后台服务安装/运行状态（2 秒轮询一次，设置页展示）。
-    if (now_ - svcTick_ >= 2000ull) {
+    // 后台服务安装/运行状态（仅设置页可见，2 秒轮询一次）。
+    if (page_ == 7 && now_ - svcTick_ >= 2000ull) {
         svcTick_ = now_;
         svcState_ = QueryServiceState();
     }
     HandleTray();
-    // 托盘提示动态显示实时上下行速率（约 1.5 秒刷新一次）。
+    // 托盘提示动态显示实时上下行速率（约 1.5 秒刷新一次；文本未变化不发 Shell_NotifyIcon）。
     if (trayOk_ && now_ - trayTipTick_ >= 1500ull) {
         trayTipTick_ = now_;
         std::string tip = "SimpleSnitch";
@@ -270,7 +271,10 @@ void App::Tick() {
             tip += "  ↓" + FmtRate(model_.rxRate) + " ↑" + FmtRate(model_.txRate);
         }
         if (silent_) tip += TR("（静默）");
-        tray_.SetTip(tip);
+        if (tip != lastTrayTip_) {
+            lastTrayTip_ = tip;
+            tray_.SetTip(tip);
+        }
     }
     if (now_ - autoTick_ >= 2000ull) {
         autoTick_ = now_;
@@ -754,6 +758,10 @@ void App::SwitchPage(int p) {
     limitOpen_ = false;
     ctxOpen_ = false;
     pageEnterTick_ = now_;
+    if (p == 7) {
+        svcTick_ = 0;    // 进入设置页立即查询服务状态与限速列表
+        limitsTick_ = 0;
+    }
 }
 
 void App::DoSetScale(int pref) {
@@ -878,6 +886,11 @@ void App::OpenCtxMenu() {
     ctxOpen_ = true;
     ctxX_ = in_.mx;
     ctxY_ = in_.my;
+    // 右键菜单要显示限速命中次数：打开时按需刷新一次（节流 500ms）。
+    if (now_ - limitsTick_ >= 500ull) {
+        limitsTick_ = now_;
+        DoGetLimits();
+    }
 }
 
 void App::OnRightClick(float x, float y) {
@@ -1475,7 +1488,7 @@ void App::SetSilent(bool on) {
     silent_ = on;
     if (trayOk_) {
         tray_.SetSilent(on);
-        tray_.SetTip(on ? (std::string("SimpleSnitch") + TR("（静默）")).c_str() : "SimpleSnitch");
+        trayTipTick_ = 0;  // 下一 Tick 立即刷新托盘提示（含静默标记与当前速率）
     }
     if (on) {
         preSilentMode_ = model_.mode;

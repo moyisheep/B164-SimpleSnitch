@@ -201,9 +201,9 @@ std::size_t DnsIndex::Count() const {
     return map_.size();
 }
 
-const char* DnsIndex::Error() const {
+std::string DnsIndex::Error() const {
     std::lock_guard<std::mutex> lk(mu_);
-    return err_.c_str();
+    return err_;
 }
 
 void DnsIndex::Clear() {

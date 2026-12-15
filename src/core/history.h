@@ -1,23 +1,27 @@
 #pragma once
 
-// 长期流量历史（SQLite）。设计目标：至少保存 10 年以上，且磁盘增长有界。
+// 长期流量历史（SQLite）。设计目标：长期保存，且不自动删除任何历史数据。
 //
-// 分层聚合（全部为增量 UPSERT，崩溃最多丢最近 1 分钟）：
-//   minute      每分钟一行，保留 7 天（7*1440 行）
-//   hour        每小时一行，保留 730 天（17520 行）
-//   day         每天一行，保留 20 年（约 7305 行）
-//   app_day     每天每应用一行（当日 Top 64），保留 20 年
-//   target_day  每天每目标 IP 一行（当日 Top 64），保留 10 年
-//   port_day    每天每端口一行（当日 Top 32），保留 20 年
+// 分层聚合（全部为增量 UPSERT，落库失败时保留在内存里重试，提交前不清空）：
+//   minute      每分钟一行（约 1440 行/天，增长最快）
+//   hour        每小时一行
+//   day         每天一行
+//   app_day     每天每应用一行
+//   target_day  每天每目标 IP 一行
+//   port_day    每天每端口一行
+//   app_port_day / app_target_day  应用×端口 / 应用×目标 明细
+//   conn_log    最近连接（按分钟聚合）
 //
-// 最坏情况（每天满额 64 应用 + 64 目标 + 32 端口）20 年总占用约 35~45 MB，
-// 实际家庭/办公场景通常 < 5 MB/年；每天结束时裁剪超额行并 incremental_vacuum。
+// 说明：v0.9 起不再按天数/条数自动裁剪，也不再自动删除；仅在开启“自动压缩”时
+// 回收空闲页（incremental_vacuum），或在设置页手动压缩（VACUUM）。
+// 聚合查询（应用/目标/端口/24 小时分布/概要）带结果缓存，写库成功后主动失效。
 #include <cstdint>
 #include <string>
 #include <unordered_map>
 #include <vector>
 
 struct sqlite3;
+struct sqlite3_stmt;
 
 namespace ssn {
 
@@ -113,6 +117,12 @@ struct HistoryRecentAppConn {
     std::uint32_t count = 0;
 };
 
+// 历史库内部耗时计数（供运行时周期性输出性能日志；单线程使用，取走即清零）。
+struct HistoryPerf {
+    std::uint64_t flushSumUs = 0, flushMaxUs = 0, flushCount = 0;
+    std::uint64_t cacheHits = 0, cacheMisses = 0;
+};
+
 class HistoryDb {
 public:
     HistoryDb();
@@ -128,7 +138,8 @@ public:
     const char* Error() const { return err_.c_str(); }
 
     // 运行时周期调用（建议每 250~500ms；内部按分钟/小时/天切分）。
-    void Sample(std::uint64_t nowMs, const TrafficStore& traffic);
+    // wallSec 仅供测试注入墙上时间（<0 表示使用系统时间），模拟跨小时/跨天边界。
+    void Sample(std::uint64_t nowMs, const TrafficStore& traffic, std::int64_t wallSec = -1);
     // 退出前落盘当前分钟/未写出的增量。
     void Flush();
 
@@ -186,6 +197,8 @@ public:
 
     // 导出历史库为 CSV 文件（daily / apps / targets / ports / recent_conns）。
     bool ExportCsv(const std::string& dir, std::string* msg);
+    // 取出并清零内部耗时计数（周期性性能日志用）。
+    HistoryPerf TakePerf() const;
 
     static std::int64_t LocalDayKey(std::int64_t unixSec);
 
@@ -231,7 +244,12 @@ private:
 
     bool Exec(const char* sql);
     bool CreateSchema();
-    void FlushMinute(bool force);
+    // 预编译语句缓存：写入热路径（每分钟 flush、AppId/TargetId 查找）不再逐行 prepare/finalize。
+    sqlite3_stmt* CachedStmt(const char* sql);
+    // 把 minute/day/hour 表按 ts 增量 UPSERT；返回是否成功（失败时保留 err_）。
+    bool UpsertTotals(const char* table, std::int64_t ts, const Totals& d);
+    // 返回 false 表示失败：待写数据保留在内存里，下轮重试（force=true 跳过失败退避）。
+    bool FlushMinute(bool force);
     void RollDay(std::int64_t newDay);
     void Prune();
     std::int64_t AppId(const std::string& path, const std::string& name);
@@ -241,6 +259,7 @@ private:
     std::uint64_t FileBytes() const;
 
     sqlite3* db_ = nullptr;
+    std::unordered_map<std::string, sqlite3_stmt*> stmtCache_;
     std::string file_;
     std::string err_;
     bool schemaOk_ = false;
@@ -255,6 +274,52 @@ private:
     Totals minDelta_;   // 本分钟尚未写出的增量
     Totals hourDelta_;  // 本小时尚未写出的增量
     std::uint64_t sampleMs_ = 0;
+    // 落库失败退避：避免磁盘满/被锁时每轮重试空转；失败期间增量保留在内存，不写进错误的桶。
+    std::uint64_t nextFlushTryMs_ = 0;
+    std::uint64_t flushFails_ = 0;
+    mutable std::uint64_t perfFlushSumUs_ = 0;
+    mutable std::uint64_t perfFlushMaxUs_ = 0;
+    mutable std::uint64_t perfFlushCount_ = 0;
+    mutable std::uint64_t perfCacheHits_ = 0;
+    mutable std::uint64_t perfCacheMisses_ = 0;
+
+    // ---- 聚合查询缓存 ----
+    // 快照每 0.5s 调用这些聚合查询，但 SQL 结果只在 FlushMinute 成功提交后变化；
+    // 未落盘的当前分钟增量仍在每次调用时实时合并。写库成功后 InvalidateAggCache() 整体失效，
+    // TTL 只是兜底（文件大小等非 SQL 数据）；数据一致性由写库后的主动失效保证，
+    // 所以可以给得较长（30s），避免每个 TTL 周期都触发一轮 3 年范围的全量聚合。
+    static constexpr std::uint64_t kAggCacheMs = 30000ull;
+    mutable bool appCacheValid_ = false;
+    mutable std::int64_t appCacheFromDay_ = -1;
+    mutable int appCacheLimit_ = 0;
+    mutable std::uint64_t appCacheStampMs_ = 0;
+    mutable std::vector<HistoryAppTotal> appCache_;
+    mutable bool targetCacheValid_ = false;
+    mutable std::int64_t targetCacheFromDay_ = -1;
+    mutable int targetCacheLimit_ = 0;
+    mutable std::uint64_t targetCacheStampMs_ = 0;
+    mutable std::vector<HistoryTargetTotal> targetCache_;
+    mutable bool portCacheValid_ = false;
+    mutable std::int64_t portCacheFromDay_ = -1;
+    mutable int portCacheLimit_ = 0;
+    mutable std::uint64_t portCacheStampMs_ = 0;
+    mutable std::vector<HistoryPortTotal> portCache_;
+    mutable bool hourCacheValid_ = false;
+    mutable std::int64_t hourCacheFromHour_ = -1;
+    mutable std::uint64_t hourCacheStampMs_ = 0;
+    mutable std::uint64_t hourCacheRx_[24] = {};
+    mutable std::uint64_t hourCacheTx_[24] = {};
+    mutable bool sumCacheValid_ = false;
+    mutable std::int64_t sumCacheToday_ = -1;
+    mutable std::uint64_t sumCacheStampMs_ = 0;
+    mutable HistorySummary sumCache_;
+    void InvalidateAggCache() const {
+        appCacheValid_ = false;
+        targetCacheValid_ = false;
+        portCacheValid_ = false;
+        hourCacheValid_ = false;
+        sumCacheValid_ = false;
+    }
 
     std::unordered_map<std::string, EntDelta> pendingApps_;
     std::unordered_map<std::string, EntDelta> pendingTargets_;
@@ -267,7 +332,6 @@ private:
     struct LastEnt {
         std::uint64_t rx = 0, tx = 0, denied = 0;
         std::uint16_t port = 0;
-        std::string name, path, host;
     };
     std::unordered_map<std::string, LastEnt> lastApps_;
     std::unordered_map<std::string, LastEnt> lastTargets_;

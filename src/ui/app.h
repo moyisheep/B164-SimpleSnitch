@@ -379,6 +379,7 @@ private:
     std::string histExportMsg_;
     int histExportReq_ = 0;
     std::uint64_t trayTipTick_ = 0;
+    std::string lastTrayTip_;  // 托盘提示文本没变就不重复 Shell_NotifyIcon
 
     // 偏好与设置
     int theme_ = 0;  // 0 深色 1 浅色

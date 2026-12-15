@@ -17,7 +17,8 @@ public:
     void Poll(std::uint64_t nowMs);
     std::string Lookup(const IpAddr& ip) const;
     std::size_t Count() const;
-    const char* Error() const;
+    // 返回错误文本副本（值语义，避免锁外持有内部字符串指针）。
+    std::string Error() const;
     void Clear();
 
 private:

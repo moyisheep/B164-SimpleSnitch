@@ -109,12 +109,19 @@ IpAddr FromV6Bytes(const UCHAR* b) {
     return a;
 }
 
+// 复用同一块连接表缓冲区，避免每秒两到四次 2MB 级分配/释放（仅轮询线程使用）。
+std::vector<unsigned char>& TableBuf() {
+    static thread_local std::vector<unsigned char> buf;
+    return buf;
+}
+
 bool PollV4(std::vector<ConnRow>* rows) {
     ULONG len = 0;
     DWORD r = GetExtendedTcpTable(nullptr, &len, FALSE, AF_INET, TCP_TABLE_OWNER_PID_ALL, 0);
     if (r != ERROR_INSUFFICIENT_BUFFER && r != NO_ERROR) return false;
     if (len == 0 || len > (16u << 20)) return false;
-    std::vector<unsigned char> buf(len);
+    std::vector<unsigned char>& buf = TableBuf();
+    buf.resize(len);
     r = GetExtendedTcpTable(buf.data(), &len, FALSE, AF_INET, TCP_TABLE_OWNER_PID_ALL, 0);
     if (r != NO_ERROR) return false;
     const MIB_TCPTABLE_OWNER_PID* t = reinterpret_cast<const MIB_TCPTABLE_OWNER_PID*>(buf.data());
@@ -140,7 +147,8 @@ bool PollV6(std::vector<ConnRow>* rows) {
     DWORD r = GetExtendedTcpTable(nullptr, &len, FALSE, AF_INET6, TCP_TABLE_OWNER_PID_ALL, 0);
     if (r != ERROR_INSUFFICIENT_BUFFER && r != NO_ERROR) return false;
     if (len == 0 || len > (32u << 20)) return false;
-    std::vector<unsigned char> buf(len);
+    std::vector<unsigned char>& buf = TableBuf();
+    buf.resize(len);
     r = GetExtendedTcpTable(buf.data(), &len, FALSE, AF_INET6, TCP_TABLE_OWNER_PID_ALL, 0);
     if (r != NO_ERROR) return false;
     const MIB_TCP6TABLE_OWNER_PID* t = reinterpret_cast<const MIB_TCP6TABLE_OWNER_PID*>(buf.data());
@@ -203,26 +211,25 @@ std::unordered_map<std::uint32_t, std::string> BuildProcessNameMap() {
 
 bool PollConnTable(std::vector<ConnRow>* out) {
     if (out == nullptr) return false;
-    std::vector<ConnRow> rows;
-    rows.reserve(256);
-    const bool ok4 = PollV4(&rows);
-    PollV6(&rows);  // IPv6 失败不影响 v4 结果
-    if (!ok4 && rows.empty()) return false;
+    // 原地复用 out 的容量，不再每次轮询都新建/销毁一批 ConnRow（含进程名字符串）。
+    out->clear();
+    const bool ok4 = PollV4(out);
+    PollV6(out);  // IPv6 失败不影响 v4 结果
+    if (!ok4 && out->empty()) return false;
     // 进程名解析放在整表读完后做：缓存未命中时要开句柄，不能在持有表缓冲时逐行查。
     bool needFallback = false;
-    for (std::size_t i = 0; i < rows.size(); ++i) {
-        rows[i].name = QueryName(rows[i].pid);
-        if (rows[i].name.empty() && rows[i].pid != 0) needFallback = true;
+    for (std::size_t i = 0; i < out->size(); ++i) {
+        (*out)[i].name = QueryName((*out)[i].pid);
+        if ((*out)[i].name.empty() && (*out)[i].pid != 0) needFallback = true;
     }
     if (needFallback) {
         const std::unordered_map<std::uint32_t, std::string> names = BuildProcessNameMap();
-        for (std::size_t i = 0; i < rows.size(); ++i) {
-            if (!rows[i].name.empty()) continue;
-            const auto it = names.find(rows[i].pid);
-            if (it != names.end()) rows[i].name = it->second;
+        for (std::size_t i = 0; i < out->size(); ++i) {
+            if (!(*out)[i].name.empty()) continue;
+            const auto it = names.find((*out)[i].pid);
+            if (it != names.end()) (*out)[i].name = it->second;
         }
     }
-    out->swap(rows);
     return true;
 }
 

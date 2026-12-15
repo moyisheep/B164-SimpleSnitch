@@ -7,6 +7,7 @@
 #include <memory>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 #include "backend.h"
@@ -104,6 +105,28 @@ private:
     void ApplyPacing(std::uint64_t now);
     std::string ResolveHostText(const std::string& ip) const;
 
+    // 周期性性能打点：10 秒汇总一次平均/最大耗时，写 INFO 日志（诊断热路径用）。
+    struct PerfStat {
+        std::uint64_t sumUs = 0;
+        std::uint64_t maxUs = 0;
+        std::uint64_t count = 0;
+        void Add(std::uint64_t us) {
+            sumUs += us;
+            ++count;
+            if (us > maxUs) maxUs = us;
+        }
+        double AvgMs() const {
+            return count ? static_cast<double>(sumUs) / static_cast<double>(count) / 1000.0 : 0.0;
+        }
+        double MaxMs() const { return static_cast<double>(maxUs) / 1000.0; }
+        void Reset() { sumUs = maxUs = count = 0; }
+    };
+    void MaybePerfLog(std::uint64_t now);
+
+    PerfStat perfTick_, perfSample_, perfConns_, perfPacing_;
+    PerfStat perfSnap_, perfQApp_, perfQTarget_, perfQPort_, perfQHour_, perfQSummary_;
+    std::uint64_t perfLogAt_ = 0;
+
     Config cfg_;
     Paths paths_;
     RuleSet set_;
@@ -124,7 +147,7 @@ private:
     std::unordered_map<std::string, std::uint32_t> paceHits_;  // 限速触发次数
     std::uint64_t paceTick_ = 0;
     std::string paceApplied_;
-    std::unordered_map<std::string, std::uint64_t> seenConns_;  // 最近连接去重（记录新连接）
+    std::unordered_set<std::uint64_t> seenConns_;  // 最近连接去重（哈希键，避免每秒拼接字符串）
 
     bool demo_ = false;
     bool paused_ = false;

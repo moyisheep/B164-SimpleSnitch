@@ -4,6 +4,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <utility>
 
 namespace ssn {
 namespace {
@@ -82,6 +83,9 @@ bool Painter::Init(SDL_Renderer* r, float dpi, std::string* err) {
         TTF_SetFontHinting(fonts_[i], TTF_HINTING_NORMAL);
         TTF_SetFontKerning(fonts_[i], true);
     }
+    cache_.reserve(4096);
+    widthCache_.reserve(8192);
+    fitCache_.reserve(2048);
     return true;
 }
 
@@ -93,6 +97,7 @@ void Painter::SetDpi(float dpi) {
     }
     cache_.clear();
     widthCache_.clear();
+    fitCache_.clear();
     for (int i = 0; i < 6; ++i) {
         if (fonts_[i]) TTF_CloseFont(fonts_[i]);
         fonts_[i] = nullptr;
@@ -115,6 +120,7 @@ void Painter::Shutdown() {
     }
     cache_.clear();
     widthCache_.clear();
+    fitCache_.clear();
     for (int i = 0; i < 6; ++i) {
         if (fonts_[i]) TTF_CloseFont(fonts_[i]);
         fonts_[i] = nullptr;
@@ -438,15 +444,22 @@ SDL_Texture* Painter::GetTextTex(Font f, const std::string& s, Color c, TexEnt**
     auto ins = cache_.emplace(std::move(key), e);
     if (out) *out = &ins.first->second;
     if (cache_.size() > 3000) {
-        // 淘汰最久未用的 1/3，避免动态数值字符串无限堆积。
-        std::vector<std::pair<std::uint64_t, std::string>> order;
+        // 增量淘汰：每次只清理最久未用的 160 项，且只收集迭代器（不拷贝 key）。
+        // 原实现一次性拷贝全部 key 并销毁 1/3 纹理，容易在单帧里造成明显卡顿。
+        constexpr std::size_t kEvictBatch = 160;
+        std::vector<std::pair<std::uint64_t, decltype(cache_)::iterator>> order;
         order.reserve(cache_.size());
-        for (const auto& kv : cache_) order.emplace_back(kv.second.lastUse, kv.first);
-        const std::size_t cut = cache_.size() / 3;
-        std::nth_element(order.begin(), order.begin() + static_cast<std::ptrdiff_t>(cut), order.end());
+        for (auto it = cache_.begin(); it != cache_.end(); ++it) {
+            order.emplace_back(it->second.lastUse, it);
+        }
+        const std::size_t cut = order.size() < kEvictBatch ? order.size() : kEvictBatch;
+        std::nth_element(order.begin(), order.begin() + static_cast<std::ptrdiff_t>(cut), order.end(),
+                         [](const std::pair<std::uint64_t, decltype(cache_)::iterator>& a,
+                            const std::pair<std::uint64_t, decltype(cache_)::iterator>& b) {
+                             return a.first < b.first;
+                         });
         for (std::size_t i = 0; i < cut; ++i) {
-            auto victim = cache_.find(order[i].second);
-            if (victim == cache_.end()) continue;
+            auto victim = order[i].second;
             if (out && *out == &victim->second) *out = nullptr;
             if (victim->second.tex) SDL_DestroyTexture(victim->second.tex);
             cache_.erase(victim);
@@ -455,16 +468,22 @@ SDL_Texture* Painter::GetTextTex(Font f, const std::string& s, Color c, TexEnt**
     return tex;
 }
 
-int Painter::TextWidthPx(Font f, const std::string& s) {
+int Painter::RawTextWidthPx(Font f, const char* p, std::size_t n) {
     TTF_Font* font = fonts_[static_cast<int>(f)];
-    if (!font || s.empty()) return 0;
+    if (!font || !p || n == 0) return 0;
+    int w = 0, h = 0;
+    if (!TTF_GetStringSize(font, p, n, &w, &h)) return 0;
+    return w;
+}
+
+int Painter::TextWidthPx(Font f, const std::string& s) {
+    if (s.empty()) return 0;
     char hdr[2] = { static_cast<char>('0' + static_cast<int>(f)), '\0' };
     std::string key(hdr, 1);
     key += s;
     auto it = widthCache_.find(key);
     if (it != widthCache_.end()) return static_cast<int>(it->second);
-    int w = 0, h = 0;
-    if (!TTF_GetStringSize(font, s.c_str(), s.size(), &w, &h)) w = 0;
+    const int w = RawTextWidthPx(f, s.data(), s.size());
     if (widthCache_.size() > 8000) widthCache_.clear();
     widthCache_.emplace(std::move(key), static_cast<float>(w));
     return w;
@@ -523,21 +542,39 @@ float Painter::DrawTextCenter(Font f, const std::string& s, float cx, float y, C
 
 std::string Painter::Fit(Font f, const std::string& s, float maxW) {
     if (s.empty() || TextWidth(f, s) <= maxW) return s;
+    // 同一串文本每帧都会被调用：缓存截断结果（字体/DPI 变化时缓存已清空）。
+    char hdr[5];
+    hdr[0] = static_cast<char>('0' + static_cast<int>(f));
+    const int mw = static_cast<int>(std::lround(maxW * 4.0f));  // 1/4 逻辑像素量化
+    std::memcpy(hdr + 1, &mw, 4);
+    std::string key(hdr, 5);
+    key += s;
+    auto cit = fitCache_.find(key);
+    if (cit != fitCache_.end()) return cit->second;
     const std::string ell = "…";
     const float ew = TextWidth(f, ell);
-    if (maxW <= ew) return ell;
-    std::size_t lo = 0, hi = s.size();
-    while (lo < hi) {
-        const std::size_t mid = (lo + hi + 1) / 2;
-        // 退到 UTF-8 字符边界
-        std::size_t cut = mid;
+    std::string result;
+    if (maxW <= ew) {
+        result = ell;
+    } else {
+        // 裸指针 + 长度量宽（TTF_GetStringSize）：不再 substr 分配，也不把前缀写进宽度缓存。
+        std::size_t lo = 0, hi = s.size();
+        while (lo < hi) {
+            const std::size_t mid = (lo + hi + 1) / 2;
+            std::size_t cut = mid;
+            while (cut > 0 && cut < s.size() && (static_cast<unsigned char>(s[cut]) & 0xC0) == 0x80) --cut;
+            const float w = static_cast<float>(RawTextWidthPx(f, s.data(), cut)) / dpi_;
+            if (w + ew <= maxW) lo = mid;
+            else hi = mid - 1;
+        }
+        std::size_t cut = lo;
         while (cut > 0 && cut < s.size() && (static_cast<unsigned char>(s[cut]) & 0xC0) == 0x80) --cut;
-        if (TextWidth(f, s.substr(0, cut)) + ew <= maxW) lo = mid;
-        else hi = mid - 1;
+        result.assign(s.data(), cut);
+        result += ell;
     }
-    std::size_t cut = lo;
-    while (cut > 0 && cut < s.size() && (static_cast<unsigned char>(s[cut]) & 0xC0) == 0x80) --cut;
-    return s.substr(0, cut) + ell;
+    if (fitCache_.size() > 4096) fitCache_.clear();
+    fitCache_.emplace(std::move(key), result);
+    return result;
 }
 
 }  // namespace ssn
