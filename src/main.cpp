@@ -240,11 +240,22 @@ int main(int argc, char** argv) {
     }
     SDL_SetHint(SDL_HINT_QUIT_ON_LAST_WINDOW_CLOSE, "0");
     int winW = 1180, winH = 780;
-    float scale = 1.0f;
+    float sysScale = 1.0f;
     {
         const SDL_DisplayID disp = SDL_GetPrimaryDisplay();
-        scale = SDL_GetDisplayContentScale(disp);
-        if (scale < 1.0f || scale > 4.0f) scale = 1.0f;
+        sysScale = SDL_GetDisplayContentScale(disp);
+        if (sysScale < 1.0f || sysScale > 4.0f) sysScale = 1.0f;
+    }
+    auto effectiveScale = [&]() -> float {
+        const int pref = app.ScalePref();
+        float s = (pref > 0) ? static_cast<float>(pref) / 100.0f : sysScale;
+        if (s < 0.5f) s = 0.5f;
+        if (s > 4.0f) s = 4.0f;
+        return s;
+    };
+    float scale = effectiveScale();
+    {
+        const SDL_DisplayID disp = SDL_GetPrimaryDisplay();
         SDL_Rect ub;
         if (SDL_GetDisplayUsableBounds(disp, &ub) && ub.w > 200 && ub.h > 200) {
             const int lw = static_cast<int>(static_cast<float>(ub.w) / scale);
@@ -300,7 +311,7 @@ int main(int argc, char** argv) {
     DarkTitleBar(win);
 
     auto updateScale = [&]() {
-        // 逻辑坐标 = 物理像素 / 系统缩放；字体按同一缩放加载，保证高分屏清晰。
+        // 逻辑坐标 = 物理像素 / 界面缩放；字体按同一缩放加载，保证高分屏清晰。
         SDL_SetRenderScale(ren, scale, scale);
     };
     updateScale();
@@ -348,6 +359,11 @@ int main(int argc, char** argv) {
         case SDL_EVENT_MOUSE_BUTTON_DOWN:
             if (e.button.button == SDL_BUTTON_LEFT) {
                 app.OnMouseDown(e.button.x / scale, e.button.y / scale);
+                lastInputMs = SDL_GetTicks();
+                dirty = true;
+            } else if (e.button.button == SDL_BUTTON_RIGHT) {
+                app.OnMouseMove(e.button.x / scale, e.button.y / scale);
+                app.OnRightClick(e.button.x / scale, e.button.y / scale);
                 lastInputMs = SDL_GetTicks();
                 dirty = true;
             }
@@ -399,6 +415,13 @@ int main(int argc, char** argv) {
             app.Tick();
             if (app.TakeThemeChanged()) {
                 DarkTitleBar(win);
+                dirty = true;
+            }
+            if (app.TakeScaleChanged()) {
+                scale = effectiveScale();
+                SDL_SetWindowMinimumSize(win, static_cast<int>(960 * scale), static_cast<int>(620 * scale));
+                painter.SetDpi(scale);
+                SDL_SetRenderScale(ren, scale, scale);
                 dirty = true;
             }
             const bool visibleNow =

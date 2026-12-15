@@ -21,6 +21,8 @@ int RunServiceHost(bool consoleMode, const std::string& homeOverride = std::stri
 
 bool InstallService(std::string* err);
 bool UninstallService(std::string* err);
+// 后台服务运行状态：0=未安装 1=已停止 2=运行中 3=启动/停止中 4=无法查询
+int QueryServiceState();
 
 class ServiceClient {
 public:

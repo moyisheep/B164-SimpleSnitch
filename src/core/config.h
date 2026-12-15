@@ -60,6 +60,7 @@ struct Config {
     std::vector<AppLimit> limits;        // 应用限速表（最多 64 条）
     std::vector<TargetLimit> targetLimits;  // 目标 IP 限速表（最多 64 条）
     std::vector<PortLimit> portLimits;      // 远端端口限速表（最多 64 条）
+    bool dbAutoCompress = true;             // 自动压缩历史数据库（只回收空闲页，不删除数据）
 
     // 越界值夹紧，避免配置文件被手改后把引擎调死。
     void Clamp() {

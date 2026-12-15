@@ -169,6 +169,7 @@ bool Runtime::Init(const std::string& cliHome, bool demo) {
         if (!history_.Open((std::filesystem::path(paths_.root) / "history.db").string(), &herr))
             SSN_LOGW("history db open failed: %s", herr.c_str());
         else {
+            history_.SetAutoCompress(cfg_.dbAutoCompress);
             SSN_LOGI("history db ready file=%s", history_.File().c_str());
         }
     }
@@ -608,6 +609,70 @@ bool Runtime::ExportHistoryCsv(const std::string& dir, std::string* msg) {
     return history_.ExportCsv(dir, msg);
 }
 
+bool Runtime::SetDbAutoCompress(bool on) {
+    if (cfg_.dbAutoCompress == on) return true;
+    cfg_.dbAutoCompress = on;
+    cfgDirty_ = true;
+    history_.SetAutoCompress(on);
+    SSN_LOGI("db auto compress=%d", on ? 1 : 0);
+    return true;
+}
+
+bool Runtime::CompactHistoryDb(std::string* msg) {
+    return history_.Compact(msg);
+}
+
+std::string Runtime::LimitsJson() const {
+    nlohmann::json j;
+    j["ok"] = true;
+    j["kind"] = "limits";
+    nlohmann::json items = nlohmann::json::array();
+    for (const AppLimit& l : cfg_.limits) {
+        nlohmann::json x;
+        x["kind"] = 0;
+        x["key"] = l.path;
+        x["rx"] = l.rxKBps;
+        x["tx"] = l.txKBps;
+        x["hits"] = LimitHits(0, l.path);
+        items.push_back(x);
+    }
+    for (const TargetLimit& l : cfg_.targetLimits) {
+        nlohmann::json x;
+        x["kind"] = 1;
+        x["key"] = l.ip;
+        x["rx"] = l.rxKBps;
+        x["tx"] = l.txKBps;
+        x["hits"] = LimitHits(1, l.ip);
+        items.push_back(x);
+    }
+    for (const PortLimit& l : cfg_.portLimits) {
+        nlohmann::json x;
+        x["kind"] = 2;
+        x["key"] = std::to_string(l.port);
+        x["rx"] = l.rxKBps;
+        x["tx"] = l.txKBps;
+        x["hits"] = LimitHits(2, std::to_string(l.port));
+        items.push_back(x);
+    }
+    j["items"] = items;
+    return j.dump();
+}
+
+std::string Runtime::ResolveHostText(const std::string& ip) const {
+    if (!cfg_.resolveHostnames || ip.empty()) return std::string();
+    IpAddr a;
+    if (!ParseIp(ip, &a)) return std::string();
+    if (demo_) {
+        if (a.v6) {
+            auto it6 = demoHosts6_.find(FormatIp(a));
+            return it6 == demoHosts6_.end() ? std::string() : it6->second;
+        }
+        auto it = demoHosts_.find(a.V4());
+        return it == demoHosts_.end() ? std::string() : it->second;
+    }
+    return dnsIndex_.Lookup(a);
+}
+
 bool Runtime::SetAppLimit(const std::string& path, std::uint32_t rxKBps, std::uint32_t txKBps,
                           std::string* msg) {
     const std::string key = LowerKey(TrimPathText(path));
@@ -796,6 +861,7 @@ void Runtime::FillSnapshot(UiSnapshot* s, std::uint64_t now) {
     s->peakTxRate = traffic_.PeakTxRate();
     s->peakRxRate = traffic_.PeakRxRate();
     s->resolveHostnames = cfg_.resolveHostnames ? 1u : 0u;
+    s->dbAutoCompress = cfg_.dbAutoCompress ? 1u : 0u;
     s->dnsHosts = !cfg_.resolveHostnames ? 0ull
                   : (demo_ ? static_cast<std::uint64_t>(demoHosts_.size())
                            : static_cast<std::uint64_t>(dnsIndex_.Count()));
@@ -835,7 +901,7 @@ void Runtime::FillSnapshot(UiSnapshot* s, std::uint64_t now) {
         apps.reserve(histApps.size() + 4);
         for (const HistoryAppTotal& h : histApps) {
             TrafficAppRow r;
-            r.name = h.name;
+            r.name = h.name.empty() ? BaseName(h.path) : h.name;
             r.path = h.path;
             r.rx = h.rx;
             r.tx = h.tx;
@@ -930,6 +996,11 @@ void Runtime::FillSnapshot(UiSnapshot* s, std::uint64_t now) {
             TrafficIpRow r;
             r.ip = h.ip;
             r.host = h.host;
+            // 旧历史行没存域名：用当前本机 DNS 缓存补全并回填历史库，目标页即可显示域名。
+            if (r.host.empty()) {
+                r.host = ResolveHostText(h.ip);
+                if (!r.host.empty()) history_.UpdateTargetHost(h.ip, r.host);
+            }
             r.rx = h.rx;
             r.tx = h.tx;
             r.denied = h.denied;
@@ -954,6 +1025,10 @@ void Runtime::FillSnapshot(UiSnapshot* s, std::uint64_t now) {
             r.lastTick = a.lastTick;
             if (r.topPort == 0) r.topPort = a.topPort;
             if (r.host.empty()) r.host = a.host;
+        }
+        // 会话与历史都没域名时再尝试一次本机缓存解析（例如仅连接表出现的 IP）。
+        for (TrafficIpRow& r : ips) {
+            if (r.host.empty()) r.host = ResolveHostText(r.ip);
         }
         std::sort(ips.begin(), ips.end(), [](const TrafficIpRow& a, const TrafficIpRow& b) {
             return (a.rx + a.tx) > (b.rx + b.tx);
@@ -1069,8 +1144,7 @@ void Runtime::FillSnapshot(UiSnapshot* s, std::uint64_t now) {
         s->histTotalTx = hs.totalTx;
         s->histTotalDenied = hs.totalDenied;
         s->todayDenied = hs.todayDenied;
-        CopyStr(s->dataDir, sizeof(s->dataDir), paths_.root);
-        if (!demo_ && cfg_.resolveHostnames) CopyStr(s->dnsError, sizeof(s->dnsError), dnsIndex_.Error());
+        CopyStr(s->dataDir, sizeof(s->dataDir), paths_.root);        if (!demo_ && cfg_.resolveHostnames) CopyStr(s->dnsError, sizeof(s->dnsError), dnsIndex_.Error());
         std::uint64_t prx = 0, ptx = 0, pden = 0;
         if (!hs.ready || !history_.PeriodTotals(period_, &prx, &ptx, &pden)) {
             prx = traffic_.TotalRx();
@@ -1081,6 +1155,22 @@ void Runtime::FillSnapshot(UiSnapshot* s, std::uint64_t now) {
         s->periodTx = ptx;
         s->periodDenied = pden;
         if (hs.ready) history_.QueryHourly(period_, s->hourRx, s->hourTx);
+        // 本周 vs 上周（自然周，周一起点）
+        {
+            const std::int64_t sec = static_cast<std::int64_t>(std::time(nullptr));
+            const std::int64_t weekStart = PeriodStartDay(Period::Week, sec);
+            std::uint64_t r1 = 0, t1 = 0, d1 = 0, r2 = 0, t2 = 0, d2 = 0;
+            if (hs.ready) {
+                history_.RangeTotals(weekStart, weekStart + 7, &r1, &t1, &d1);
+                history_.RangeTotals(weekStart - 7, weekStart, &r2, &t2, &d2);
+            }
+            s->thisWeekRx = r1;
+            s->thisWeekTx = t1;
+            s->thisWeekDenied = d1;
+            s->lastWeekRx = r2;
+            s->lastWeekTx = t2;
+            s->lastWeekDenied = d2;
+        }
         std::vector<HistoryDayPoint> dp;
         if (history_.QueryDays(30, &dp)) {
             const std::size_t nd = dp.size() < 30 ? dp.size() : 30;
@@ -1331,6 +1421,10 @@ std::string Runtime::AppDetailJson(const std::string& ident, Period period) {
         IpOut o;
         o.ip = p.ip;
         o.host = p.host;
+        if (o.host.empty()) {
+            o.host = ResolveHostText(p.ip);
+            if (!o.host.empty()) history_.UpdateTargetHost(p.ip, o.host);
+        }
         o.rx = p.rx;
         o.tx = p.tx;
         o.denied = p.denied;
@@ -1380,6 +1474,7 @@ std::string Runtime::AppDetailJson(const std::string& ident, Period period) {
     }
     for (IpOut& o : ipRows) {
         if (std::find(liveIps.begin(), liveIps.end(), o.ip) != liveIps.end()) o.active = true;
+        if (o.host.empty()) o.host = ResolveHostText(o.ip);
     }
     std::sort(ipRows.begin(), ipRows.end(), [](const IpOut& a, const IpOut& b) {
         return (a.rx + a.tx) > (b.rx + b.tx);
@@ -1491,10 +1586,15 @@ std::string Runtime::IpDetailJson(const std::string& ip, Period period) {
         d.found = true;
         if (d.ip.empty()) d.ip = h.ip;
         if (d.host.empty()) d.host = h.host;
+        if (d.host.empty()) {
+            d.host = ResolveHostText(d.ip);
+            if (!d.host.empty()) history_.UpdateTargetHost(d.ip, d.host);
+        }
         d.rx = h.rx;
         d.tx = h.tx;
         d.denied = h.denied;
     }
+    if (d.host.empty() && !d.ip.empty()) d.host = ResolveHostText(d.ip);
     const std::uint64_t now = NowMs();
     std::vector<std::string> liveApps;  // 连向该 IP 的进程名
     std::vector<std::uint16_t> livePorts;

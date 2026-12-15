@@ -35,49 +35,69 @@ bool InRoundedRect(float x, float y, float s, float r) {
 }
 
 // 在逻辑坐标（0..s）上采样图标颜色，输出预乘 RGBA（0..1）。
+// 设计：深灰圆角方块（与界面卡片同色系）+ 强调蓝盾牌 + 白色流量脉冲线，简洁且有辨识度。
 void SampleIcon(float x, float y, float s, float* pr, float* pg, float* pb, float* pa) {
     *pr = *pg = *pb = *pa = 0.0f;
-    const float radius = s * 0.22f;
+    const float radius = s * 0.235f;
     if (!InRoundedRect(x, y, s, radius)) return;
-    // 背景：强调蓝竖向渐变（#5C98F8 -> #3B78E6）
+    // 背景：中性深灰竖向渐变（#2B3038 -> #191C21）
     const float t = y / s;
-    float r = 0x5C + (0x3B - 0x5C) * t;
-    float g = 0x98 + (0x78 - 0x98) * t;
-    float b = 0xF8 + (0xE6 - 0xF8) * t;
+    float r = 0x2B + (0x19 - 0x2B) * t;
+    float g = 0x30 + (0x1C - 0x30) * t;
+    float b = 0x38 + (0x21 - 0x38) * t;
+    // 细描边：贴近边缘的一圈提亮，与界面卡片边框一致
+    const float edge = s * 0.032f;
+    if (!InRoundedRect(x + edge, y + edge, s - edge * 2.0f, radius - edge * 0.8f)) {
+        r = 0x45;
+        g = 0x4D;
+        b = 0x5B;
+    }
     *pr = r / 255.0f;
     *pg = g / 255.0f;
     *pb = b / 255.0f;
     *pa = 1.0f;
 
-    // 白色盾牌
+    // 蓝色盾牌（强调色渐变 #6AA5FF -> #3D7BE6）
     const float cx = s * 0.5f;
     const float top = s * 0.19f;
+    const float shoulder = s * 0.55f;
     const float bottom = s * 0.83f;
-    const float half = s * 0.275f;
-    const float shoulder = s * 0.54f;
+    const float half = s * 0.25f;
     bool inShield = false;
     if (y >= top && y <= bottom) {
         float hw = half;
         if (y > shoulder) {
             const float u = (y - shoulder) / (bottom - shoulder);
-            hw = half * (1.0f - u * 0.94f);
+            hw = half * (1.0f - u * 0.96f);
         }
         inShield = std::fabs(x - cx) <= hw;
     }
     if (!inShield) return;
-
-    // 对勾：用强调蓝镂空，小尺寸下仍能与白色盾牌区分
-    const float th = s * 0.068f;
-    const float d1 = SegDist(x, y, cx - s * 0.16f, s * 0.50f, cx - s * 0.04f, s * 0.63f);
-    const float d2 = SegDist(x, y, cx - s * 0.04f, s * 0.63f, cx + s * 0.17f, s * 0.38f);
-    if (d1 < th || d2 < th) {
-        *pr = 0x3A / 255.0f;
-        *pg = 0x78 / 255.0f;
-        *pb = 0xE4 / 255.0f;
-    } else {
-        *pr = *pg = *pb = 1.0f;
+    {
+        const float st = (y - top) / (bottom - top);
+        *pr = (0x6A + (0x3D - 0x6A) * st) / 255.0f;
+        *pg = (0xA5 + (0x7B - 0xA5) * st) / 255.0f;
+        *pb = (0xFF + (0xE6 - 0xFF) * st) / 255.0f;
+        *pa = 1.0f;
     }
-    *pa = 1.0f;
+
+    // 白色流量脉冲线（折线胶囊）
+    const float th = s * 0.062f;
+    static const float kPts[][2] = {
+        { 0.310f, 0.525f }, { 0.405f, 0.525f }, { 0.458f, 0.395f }, { 0.522f, 0.645f },
+        { 0.575f, 0.525f }, { 0.690f, 0.525f },
+    };
+    const int n = static_cast<int>(sizeof(kPts) / sizeof(kPts[0]));
+    float best = 1e9f;
+    for (int i = 0; i + 1 < n; ++i) {
+        const float d = SegDist(x, y, kPts[i][0] * s, kPts[i][1] * s, kPts[i + 1][0] * s,
+                                kPts[i + 1][1] * s);
+        if (d < best) best = d;
+    }
+    if (best <= th * 0.5f) {
+        *pr = *pg = *pb = 1.0f;
+        *pa = 1.0f;
+    }
 }
 
 }  // namespace

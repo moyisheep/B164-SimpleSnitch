@@ -53,6 +53,8 @@ class Painter {
 public:
     bool Init(SDL_Renderer* r, float dpi, std::string* err);
     void Shutdown();
+    // 运行时切换界面缩放：按新 dpi 重新加载字体并清空文本缓存。
+    void SetDpi(float dpi);
 
     void Clear(Color c);
     void FillRect(float x, float y, float w, float h, Color c);
@@ -92,6 +94,7 @@ private:
 
     SDL_Renderer* r_ = nullptr;
     float dpi_ = 1.0f;
+    std::string fontPath_;
     TTF_Font* fonts_[6] = { nullptr, nullptr, nullptr, nullptr, nullptr, nullptr };
     std::unordered_map<std::string, TexEnt> cache_;
     std::unordered_map<std::string, float> widthCache_;

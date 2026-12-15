@@ -67,6 +67,11 @@ public:
     std::uint32_t LimitHits(int kind, const std::string& key) const;
     // 导出长期历史为 CSV 到指定目录。
     bool ExportHistoryCsv(const std::string& dir, std::string* msg);
+    // 数据库自动压缩开关 / 立即压缩 / 全部限速规则列表 JSON。
+    bool SetDbAutoCompress(bool on);
+    bool DbAutoCompress() const { return cfg_.dbAutoCompress; }
+    bool CompactHistoryDb(std::string* msg);
+    std::string LimitsJson() const;
 
     // 整表替换规则（UI 编辑后整包下发）；JSON 为 Store::RulesJson 格式。
     bool ReplaceRulesJson(const std::string& json, std::string* err);
@@ -97,6 +102,7 @@ private:
     void MaybeSave(std::uint64_t now);
     void InjectDemo(std::uint64_t now);
     void ApplyPacing(std::uint64_t now);
+    std::string ResolveHostText(const std::string& ip) const;
 
     Config cfg_;
     Paths paths_;

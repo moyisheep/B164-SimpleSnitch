@@ -36,8 +36,12 @@ enum : int {
     kIdBackupPath = 304,
     kIdExportPath = 305,
     kIdDataDir = 306,
+    kIdRecentFilter = 309,
+    kIdSearchPorts = 308,
+    kIdCsvDir = 310,
     kIdAppHdr = 600,
     kIdIpHdr = 620,
+    kIdPortHdr = 640,
     kIdPromptRange = 700,
     kIdPromptAllow = 710,
     kIdPromptDeny = 711,
@@ -47,6 +51,7 @@ enum : int {
     kIdPeriodApps = 4500,
     kIdPeriodIps = 4510,
     kIdPeriodStats = 4520,
+    kIdPeriodPorts = 4525,
     // 限速弹窗
     kIdLimitRx = 4530,
     kIdLimitTx = 4531,
@@ -59,6 +64,10 @@ enum : int {
     kIdAppDetPortHdr = 4546,
     kIdIpDetAppHdr = 4550,
     kIdIpDetPortHdr = 4555,
+    // 右键菜单项（按顺序递增）
+    kIdCtxMenu = 4600,
+    // 行筛选清除按钮
+    kIdFilterClear = 4570,
 };
 
 }  // namespace ui

@@ -7,11 +7,11 @@
 namespace ssn {
 
 constexpr std::uint32_t kSnapMagic = 0x53534E50u;  // 'SSNP'
-constexpr std::uint32_t kSnapVersion = 8u;
+constexpr std::uint32_t kSnapVersion = 9u;
 
-constexpr int SNAP_APPS = 256;
-constexpr int SNAP_IPS = 256;
-constexpr int SNAP_PORTS = 64;
+constexpr int SNAP_APPS = 512;
+constexpr int SNAP_IPS = 512;
+constexpr int SNAP_PORTS = 128;
 constexpr int SNAP_CONNS = 512;
 constexpr int SNAP_PROMPTS = 8;
 constexpr int SNAP_HIST = 120;
@@ -112,6 +112,7 @@ struct UiSnapshot {
     std::uint32_t histCount;
     std::uint32_t resolveHostnames;
     std::uint32_t period;  // 当前统计周期（Period 枚举值：0今日 1本周 2本月 3本年 4全部）
+    std::uint32_t dbAutoCompress;
     char backendName[32];
     char backendError[SNAP_HOST];
     char trafficName[32];
@@ -158,6 +159,13 @@ struct UiSnapshot {
     std::uint64_t periodDenied;
     std::uint64_t hourRx[24];
     std::uint64_t hourTx[24];
+    // 本周 / 上周（自然周，周一为起点）对比
+    std::uint64_t thisWeekRx;
+    std::uint64_t thisWeekTx;
+    std::uint64_t thisWeekDenied;
+    std::uint64_t lastWeekRx;
+    std::uint64_t lastWeekTx;
+    std::uint64_t lastWeekDenied;
     char dataDir[SNAP_PATH];   // 当前实际数据目录（服务/本机）
     char dnsError[SNAP_HOST];  // 最近一次 DNS 缓存轮询错误（空=正常）
     std::uint32_t histRx[SNAP_HIST];

@@ -11,6 +11,7 @@
 #include <winsock2.h>
 #include <windows.h>
 #include <iphlpapi.h>
+#include <tlhelp32.h>
 
 #include <cstdio>
 #include <cstring>
@@ -178,6 +179,28 @@ const char* TcpStateName(std::uint8_t s) {
     }
 }
 
+// 进程名补充：OpenProcess 对系统/提权进程可能被拒，用进程快照兜底（不打开进程句柄）。
+std::unordered_map<std::uint32_t, std::string> BuildProcessNameMap() {
+    std::unordered_map<std::uint32_t, std::string> map;
+    HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+    if (snap == INVALID_HANDLE_VALUE) return map;
+    PROCESSENTRY32W pe;
+    std::memset(&pe, 0, sizeof(pe));
+    pe.dwSize = sizeof(pe);
+    if (Process32FirstW(snap, &pe)) {
+        do {
+            const int n = WideCharToMultiByte(CP_UTF8, 0, pe.szExeFile, -1, nullptr, 0, nullptr, nullptr);
+            if (n > 1) {
+                std::string s(static_cast<std::size_t>(n - 1), '\0');
+                WideCharToMultiByte(CP_UTF8, 0, pe.szExeFile, -1, &s[0], n, nullptr, nullptr);
+                map[pe.th32ProcessID] = s;
+            }
+        } while (Process32NextW(snap, &pe));
+    }
+    CloseHandle(snap);
+    return map;
+}
+
 bool PollConnTable(std::vector<ConnRow>* out) {
     if (out == nullptr) return false;
     std::vector<ConnRow> rows;
@@ -186,7 +209,19 @@ bool PollConnTable(std::vector<ConnRow>* out) {
     PollV6(&rows);  // IPv6 失败不影响 v4 结果
     if (!ok4 && rows.empty()) return false;
     // 进程名解析放在整表读完后做：缓存未命中时要开句柄，不能在持有表缓冲时逐行查。
-    for (std::size_t i = 0; i < rows.size(); ++i) rows[i].name = QueryName(rows[i].pid);
+    bool needFallback = false;
+    for (std::size_t i = 0; i < rows.size(); ++i) {
+        rows[i].name = QueryName(rows[i].pid);
+        if (rows[i].name.empty() && rows[i].pid != 0) needFallback = true;
+    }
+    if (needFallback) {
+        const std::unordered_map<std::uint32_t, std::string> names = BuildProcessNameMap();
+        for (std::size_t i = 0; i < rows.size(); ++i) {
+            if (!rows[i].name.empty()) continue;
+            const auto it = names.find(rows[i].pid);
+            if (it != names.end()) rows[i].name = it->second;
+        }
+    }
     out->swap(rows);
     return true;
 }

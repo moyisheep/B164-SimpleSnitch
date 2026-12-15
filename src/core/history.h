@@ -156,8 +156,19 @@ public:
     bool QueryTargetPorts(const std::string& ip, int limit, Period period,
                           std::vector<HistoryPortBytes>* out);
 
+    // 自动压缩（只回收空闲页，不删除任何历史数据）。
+    void SetAutoCompress(bool on) { autoCompress_ = on; }
+    // 手动压缩数据库（VACUUM + incremental_vacuum），返回释放的字节数描述。
+    bool Compact(std::string* msg);
+
     // 用 SQLite 在线备份 API 导出一致性快照（备份用）。
     bool SnapshotTo(const std::string& file, std::string* err) const;
+
+    // 任意日期区间 [fromDay, toDayExclusive) 的总量（含未落盘增量）。
+    bool RangeTotals(std::int64_t fromDay, std::int64_t toDayExclusive, std::uint64_t* rx,
+                     std::uint64_t* tx, std::uint64_t* denied) const;
+    // 回填目标 IP 的域名（解析到新域名时调用，避免每次快照都写库）。
+    void UpdateTargetHost(const std::string& ip, const std::string& host);
 
     // 周期总量（全局 day 表 + 未落盘增量）。
     bool PeriodTotals(Period p, std::uint64_t* rx, std::uint64_t* tx, std::uint64_t* denied) const;
@@ -233,6 +244,7 @@ private:
     std::string file_;
     std::string err_;
     bool schemaOk_ = false;
+    bool autoCompress_ = true;
 
     // 当前累计
     bool started_ = false;

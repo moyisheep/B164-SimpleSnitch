@@ -71,6 +71,7 @@ bool Painter::Init(SDL_Renderer* r, float dpi, std::string* err) {
     }
     // 字号取整到物理像素：FreeType 在整数像素尺寸下才能把笔画对齐到像素网格，
     // 分数尺寸（如 13.75px）会导致小字号发虚。
+    fontPath_ = picked;
     for (int i = 0; i < 6; ++i) {
         const int px = std::max(8, static_cast<int>(std::lround(kBasePx[i] * dpi_)));
         fonts_[i] = TTF_OpenFont(picked, static_cast<float>(px));
@@ -82,6 +83,30 @@ bool Painter::Init(SDL_Renderer* r, float dpi, std::string* err) {
         TTF_SetFontKerning(fonts_[i], true);
     }
     return true;
+}
+
+void Painter::SetDpi(float dpi) {
+    if (dpi < 0.25f) return;
+    if (std::fabs(dpi - dpi_) < 0.001f) return;
+    for (auto& kv : cache_) {
+        if (kv.second.tex) SDL_DestroyTexture(kv.second.tex);
+    }
+    cache_.clear();
+    widthCache_.clear();
+    for (int i = 0; i < 6; ++i) {
+        if (fonts_[i]) TTF_CloseFont(fonts_[i]);
+        fonts_[i] = nullptr;
+    }
+    dpi_ = dpi;
+    if (fontPath_.empty()) return;
+    for (int i = 0; i < 6; ++i) {
+        const int px = std::max(8, static_cast<int>(std::lround(kBasePx[i] * dpi_)));
+        fonts_[i] = TTF_OpenFont(fontPath_.c_str(), static_cast<float>(px));
+        if (fonts_[i]) {
+            TTF_SetFontHinting(fonts_[i], TTF_HINTING_NORMAL);
+            TTF_SetFontKerning(fonts_[i], true);
+        }
+    }
 }
 
 void Painter::Shutdown() {

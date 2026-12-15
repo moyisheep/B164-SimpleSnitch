@@ -243,6 +243,7 @@ std::string Store::ConfigJson(const Config& c) {
         plim.push_back(x);
     }
     j["portLimits"] = plim;
+    j["dbAutoCompress"] = c.dbAutoCompress;
     return j.dump(2);
 }
 
@@ -261,6 +262,7 @@ bool Store::ConfigFromJson(const std::string& text, Config* c, std::string* err)
     c->observeOnly = JGet<bool>(j, "observeOnly", c->observeOnly);
     c->autoStartBackend = JGet<bool>(j, "autoStartBackend", c->autoStartBackend);
     c->resolveHostnames = JGet<bool>(j, "resolveHostnames", c->resolveHostnames);
+    c->dbAutoCompress = JGet<bool>(j, "dbAutoCompress", c->dbAutoCompress);
     c->askTimeoutMs = JGet<std::uint64_t>(j, "askTimeoutMs", c->askTimeoutMs);
     c->cacheTtlSec = JGet<std::uint64_t>(j, "cacheTtlSec", c->cacheTtlSec);
     c->pendingCap = JGet<std::size_t>(j, "pendingCap", c->pendingCap);

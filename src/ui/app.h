@@ -38,6 +38,7 @@ public:
     void OnWheel(float dy);
     void OnText(const char* utf8);
     void OnKey(int sdlKey, bool ctrl, bool shift);
+    void OnRightClick(float x, float y);
 
     bool ShouldQuit() const { return quit_; }
     bool HasPendingPrompt() const { return !model_.prompts.empty(); }
@@ -51,6 +52,8 @@ public:
     void Emergency();
     bool Silent() const { return silent_; }
     bool HandCursor() const { return hand_; }
+    int ScalePref() const { return scalePref_; }
+    bool TakeScaleChanged() { const bool r = scaleChanged_; scaleChanged_ = false; return r; }
 
 private:
     struct AppRow {
@@ -92,8 +95,9 @@ private:
         std::string backendName, backendError;
         int mode = 0;
         bool paused = false, elevated = false, serviceMode = false, demo = false;
-        bool resolveHostnames = true;
-        int emergencyLeftSec = 0;
+    bool resolveHostnames = true;
+    bool dbAutoCompress = true;
+    int emergencyLeftSec = 0;
         std::string trafficName, trafficError;
         std::uint64_t allowed = 0, denied = 0, pending = 0, activeConns = 0, flowsSeen = 0;
         std::uint64_t rxRate = 0, txRate = 0, totalRx = 0, totalTx = 0;
@@ -106,6 +110,8 @@ private:
         std::uint64_t todayRx = 0, todayTx = 0, weekRx = 0, weekTx = 0, monthRx = 0, monthTx = 0;
         std::uint64_t histTotalRx = 0, histTotalTx = 0, histTotalDenied = 0, todayDenied = 0;
         std::uint64_t periodRx = 0, periodTx = 0, periodDenied = 0;
+        std::uint64_t thisWeekRx = 0, thisWeekTx = 0, thisWeekDenied = 0;
+        std::uint64_t lastWeekRx = 0, lastWeekTx = 0, lastWeekDenied = 0;
         std::vector<std::uint64_t> hourRx, hourTx;  // 24 小时活跃分布
         std::string dataDir, dnsError;
         std::vector<std::uint64_t> histDailyRx, histDailyTx;
@@ -172,6 +178,18 @@ private:
         std::vector<DetailRecent> recent;
     };
 
+    struct LimitRow {
+        int kind = 0;  // 0 应用 1 目标 2 端口
+        std::string key;
+        std::uint32_t rx = 0, tx = 0, hits = 0;
+    };
+    // 右键菜单目标（行悬停时记录，右键按下时使用）
+    struct CtxTarget {
+        int kind = 0;  // 1 应用 2 目标 3 端口
+        std::string key, label, path;
+        std::uint16_t port = 0;
+    };
+
     // ---- 数据 ----
     void FromSnapshot(const UiSnapshot& s);
     void SortModel();
@@ -183,6 +201,13 @@ private:
     void DoReset();
     void DoSetResolve(bool on);
     void DoSetPeriod(int p);
+    void DoSetScale(int pref);
+    void DoSetDbCompress(bool on);
+    void DoCompactDb();
+    void DoGetLimits();
+    void DoDenyRule(const CtxTarget& t);
+    void OpenCtxMenu();
+    void RenderContextMenu(Painter& p, float w, float h);
     void SwitchPage(int p);
     void OpenLimitDialog(int kind, const std::string& key, const std::string& name,
                          std::uint32_t rxKBps, std::uint32_t txKBps, std::uint32_t hits = 0);
@@ -222,6 +247,7 @@ private:
     void RenderAppDetail(Painter& p, float x, float y, float w, float h);
     void RenderTargets(Painter& p, float x, float y, float w, float h);
     void RenderIpDetail(Painter& p, float x, float y, float w, float h);
+    void RenderPorts(Painter& p, float x, float y, float w, float h);
     void RenderConnections(Painter& p, float x, float y, float w, float h);
     void RenderRules(Painter& p, float x, float y, float w, float h);
     void RenderSettings(Painter& p, float x, float y, float w, float h);
@@ -298,9 +324,9 @@ private:
     std::string bannerText_;
     bool bannerGood_ = false;
 
-    std::string searchApps_, searchIps_, searchConns_;
+    std::string searchApps_, searchIps_, searchConns_, searchPorts_;
     float appsScroll_ = 0.0f, ipsScroll_ = 0.0f, connsScroll_ = 0.0f, rulesScroll_ = 0.0f,
-          setScroll_ = 0.0f, statsScroll_ = 0.0f;
+          setScroll_ = 0.0f, statsScroll_ = 0.0f, portsScroll_ = 0.0f;
     float appDetailScroll_ = 0.0f, ipDetailScroll_ = 0.0f;
     int appsSortCol_ = 6;
     bool appsSortDesc_ = true;
@@ -308,7 +334,32 @@ private:
     bool ipsSortDesc_ = true;
     int connsSortCol_ = 6;
     bool connsSortDesc_ = false;
+    int portsSortCol_ = 2;
+    bool portsSortDesc_ = true;
     int period_ = 4;  // 周期筛选：0 今日 1 本周 2 本月 3 本年 4 全部（默认全部）
+    // 行筛选（procmon 风格：仅显示 / 排除）
+    std::string appFilterInc_, appFilterExc_;
+    std::string ipFilterInc_, ipFilterExc_;
+    std::string portFilterInc_, portFilterExc_;
+    std::string recentFilter_;
+    // 右键菜单
+    CtxTarget hoverTarget_;
+    CtxTarget ctxTarget_;
+    bool ctxOpen_ = false;
+    float ctxX_ = 0.0f, ctxY_ = 0.0f;
+    // 限速规则集中管理
+    std::vector<LimitRow> limitsList_;
+    std::uint64_t limitsTick_ = 0;
+    int limitsReq_ = 0;
+    int compactReq_ = 0;
+    std::string dbCompressMsg_;
+    // 界面缩放 / 服务状态 / CSV 目录
+    int scalePref_ = 0;  // 0 跟随系统；否则百分比（100/125/150/175/200）
+    bool scaleChanged_ = false;
+    std::string csvDir_;
+    int svcState_ = 0;
+    std::uint64_t svcTick_ = 0;
+    bool serviceMismatch_ = false;
 
     // 详情页卡片排序（应用详情：IP/端口；目标详情：应用/端口）
     int appDetIpCol_ = 2;

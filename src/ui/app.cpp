@@ -149,6 +149,12 @@ void App::Tick() {
             for (int i = 0; i < 16; ++i) {
                 std::string reply;
                 const int r = client_.Poll(snap_.get(), &rulesTmp_, &reply);
+                if (r == -2) {
+                    // 服务端快照版本与界面不一致（旧服务进程仍在运行）：提示用户重装/重启服务。
+                    serviceMismatch_ = true;
+                    client_.Close();
+                    break;
+                }
                 if (r <= 0) break;
                 if (r == static_cast<int>(kPipeSnap)) {
                     FromSnapshot(*snap_);
@@ -185,6 +191,23 @@ void App::Tick() {
                             histExportReq_ = 0;
                             histExportMsg_ = msg;
                             Toast(msg);
+                        } else if (kind == "compact" && req != 0 && req == compactReq_) {
+                            compactReq_ = 0;
+                            dbCompressMsg_ = msg;
+                            Toast(msg);
+                        } else if (kind == "limits") {
+                            limitsList_.clear();
+                            if (j.contains("items") && j.at("items").is_array()) {
+                                for (const auto& x : j.at("items")) {
+                                    LimitRow lr;
+                                    lr.kind = x.value("kind", 0);
+                                    lr.key = x.value("key", std::string());
+                                    lr.rx = x.value("rx", 0u);
+                                    lr.tx = x.value("tx", 0u);
+                                    lr.hits = x.value("hits", 0u);
+                                    limitsList_.push_back(std::move(lr));
+                                }
+                            }
                         }
                     } catch (...) {
                     }
@@ -220,13 +243,23 @@ void App::Tick() {
         }
     }
     // 规则页停留时定期同步命中计数。
-    if (page_ == 5 && detailKind_ == 0 && rulesSynced_ && now_ - lastRulesSync_ >= 2000ull) {
+    if (page_ == 6 && detailKind_ == 0 && rulesSynced_ && now_ - lastRulesSync_ >= 2000ull) {
         lastRulesSync_ = now_;
         if (remote_) {
             if (client_.Connected()) SendCmd("{\"cmd\":\"get_rules\"}");
         } else if (runtime_) {
             ApplyRulesText(runtime_->RulesJson());
         }
+    }
+    // 定期刷新限速规则列表（设置页与右键菜单共用）。
+    if (now_ - limitsTick_ >= 2000ull) {
+        limitsTick_ = now_;
+        DoGetLimits();
+    }
+    // 后台服务安装/运行状态（2 秒轮询一次，设置页展示）。
+    if (now_ - svcTick_ >= 2000ull) {
+        svcTick_ = now_;
+        svcState_ = QueryServiceState();
     }
     HandleTray();
     // 托盘提示动态显示实时上下行速率（约 1.5 秒刷新一次）。
@@ -257,6 +290,7 @@ void App::FromSnapshot(const UiSnapshot& s) {
     m.serviceMode = s.serviceMode != 0 || remote_;
     m.demo = s.demo != 0;
     m.resolveHostnames = s.resolveHostnames != 0;
+    m.dbAutoCompress = s.dbAutoCompress != 0;
     m.emergencyLeftSec = static_cast<int>(s.emergencyLeftSec);
     m.trafficName = s.trafficName;
     m.trafficError = s.trafficError;
@@ -293,6 +327,12 @@ void App::FromSnapshot(const UiSnapshot& s) {
     m.periodRx = s.periodRx;
     m.periodTx = s.periodTx;
     m.periodDenied = s.periodDenied;
+    m.thisWeekRx = s.thisWeekRx;
+    m.thisWeekTx = s.thisWeekTx;
+    m.thisWeekDenied = s.thisWeekDenied;
+    m.lastWeekRx = s.lastWeekRx;
+    m.lastWeekTx = s.lastWeekTx;
+    m.lastWeekDenied = s.lastWeekDenied;
     m.hourRx.assign(s.hourRx, s.hourRx + 24);
     m.hourTx.assign(s.hourTx, s.hourTx + 24);
     m.dataDir = s.dataDir;
@@ -575,6 +615,9 @@ void App::LoadUiPrefs() {
             lang_ = (l == "en") ? 1 : 0;
             const int pv = j.value("period", 4);
             period_ = (pv >= 0 && pv <= 4) ? pv : 4;
+            const int sv = j.value("scale", 0);
+            scalePref_ = (sv == 0 || (sv >= 80 && sv <= 250)) ? sv : 0;
+            csvDir_ = j.value("csvDir", std::string());
         } catch (...) {
         }
     }
@@ -587,6 +630,8 @@ void App::SaveUiPrefs() {
     j["theme"] = theme_;
     j["lang"] = lang_ == 1 ? "en" : "zh";
     j["period"] = period_;
+    j["scale"] = scalePref_;
+    j["csvDir"] = csvDir_;
     std::string err;
     Store::AtomicWrite((std::filesystem::path(defaultRoot_) / "ui.json").string(), j.dump(2), &err);
 }
@@ -679,7 +724,7 @@ void App::DoSetPeriod(int p) {
     if (p > 4) p = 4;
     if (p == period_) return;
     period_ = p;
-    appsScroll_ = ipsScroll_ = statsScroll_ = 0.0f;
+    appsScroll_ = ipsScroll_ = statsScroll_ = portsScroll_ = 0.0f;
     if (remote_) {
         nlohmann::json j;
         j["cmd"] = "period";
@@ -699,7 +744,7 @@ void App::DoSetPeriod(int p) {
 
 void App::SwitchPage(int p) {
     if (p < 0) p = 0;
-    if (p > 6) p = 6;
+    if (p > 7) p = 7;
     if (p == page_ && detailKind_ == 0) return;
     page_ = p;
     detailKind_ = 0;
@@ -707,7 +752,142 @@ void App::SwitchPage(int p) {
     focusId_ = 0;
     modeOpen_ = false;
     limitOpen_ = false;
+    ctxOpen_ = false;
     pageEnterTick_ = now_;
+}
+
+void App::DoSetScale(int pref) {
+    if (pref != 0 && (pref < 80 || pref > 250)) pref = 0;
+    if (pref == scalePref_) return;
+    scalePref_ = pref;
+    scaleChanged_ = true;
+    SaveUiPrefs();
+    Toast(TR("已切换界面缩放"));
+}
+
+void App::DoSetDbCompress(bool on) {
+    model_.dbAutoCompress = on;
+    if (remote_) {
+        nlohmann::json j;
+        j["cmd"] = "set_db_compress";
+        j["on"] = on ? 1 : 0;
+        SendCmd(j.dump());
+    } else if (runtime_) {
+        runtime_->SetDbAutoCompress(on);
+    }
+    dbCompressMsg_ = on ? TR("已开启自动压缩数据库（不删除任何数据）")
+                        : TR("已关闭自动压缩数据库");
+    Toast(dbCompressMsg_);
+}
+
+void App::DoCompactDb() {
+    dbCompressMsg_ = TR("正在压缩数据库…");
+    Toast(dbCompressMsg_);
+    if (remote_) {
+        if (!client_.Connected()) {
+            dbCompressMsg_ = TR("后台服务未连接");
+            return;
+        }
+        nlohmann::json j;
+        j["cmd"] = "compact_db";
+        j["req"] = ++reqSeq_;
+        compactReq_ = reqSeq_;
+        SendCmd(j.dump());
+        return;
+    }
+    if (runtime_) {
+        std::string msg;
+        runtime_->CompactHistoryDb(&msg);
+        dbCompressMsg_ = msg;
+        Toast(msg);
+    }
+}
+
+void App::DoGetLimits() {
+    if (remote_) {
+        if (client_.Connected()) SendCmd("{\"cmd\":\"get_limits\"}");
+        return;
+    }
+    limitsList_.clear();
+    if (!runtime_) return;
+    const auto parse = [&](const std::string& js) {
+        try {
+            const nlohmann::json j = nlohmann::json::parse(js);
+            if (!j.contains("items") || !j.at("items").is_array()) return;
+            for (const auto& x : j.at("items")) {
+                LimitRow lr;
+                lr.kind = x.value("kind", 0);
+                lr.key = x.value("key", std::string());
+                lr.rx = x.value("rx", 0u);
+                lr.tx = x.value("tx", 0u);
+                lr.hits = x.value("hits", 0u);
+                limitsList_.push_back(std::move(lr));
+            }
+        } catch (...) {
+        }
+    };
+    parse(runtime_->LimitsJson());
+}
+
+void App::DoDenyRule(const CtxTarget& t) {
+    Rule r;
+    r.name = std::string(TR("禁止联网")) + " · " + t.label;
+    r.filter = FilterAction::Deny;
+    r.enabled = true;
+    r.source = RuleSource::User;
+    r.spec.direction = Direction::Out;
+    if (t.kind == 1) {
+        const std::string pat = t.path.empty() ? t.label : t.path;
+        r.spec.procPattern = pat;
+        r.name = std::string(TR("禁止联网")) + " · " + (t.label.empty() ? pat : t.label);
+    } else if (t.kind == 2) {
+        IpAddr ip;
+        if (!ParseIp(t.key, &ip)) {
+            Toast(TR("目标地址无效"));
+            return;
+        }
+        if (ip.v6) {
+            r.spec.netKind = NetKind::Ipv6Exact;
+            std::memcpy(r.spec.net6, ip.b, 16);
+            r.spec.net6Prefix = 128;
+            r.spec.netValue = t.key;
+        } else {
+            r.spec.netKind = NetKind::Ipv4Exact;
+            r.spec.net.addr = ip.V4();
+            r.spec.net.mask = 0xFFFFFFFFu;
+            r.spec.netValue = t.key;
+        }
+        r.name = std::string(TR("禁止访问")) + " · " + t.label;
+    } else if (t.kind == 3) {
+        PortRange pr;
+        pr.lo = t.port;
+        pr.hi = t.port;
+        r.spec.ports.push_back(pr);
+        r.name = std::string(TR("禁止端口")) + " · " + std::to_string(t.port);
+    } else {
+        return;
+    }
+    uiRules_.AddRule(r);
+    PushRules();
+    Toast(std::string(TR("已添加禁止规则：")) + r.name);
+}
+
+void App::OpenCtxMenu() {
+    if (hoverTarget_.kind == 0) return;
+    ctxTarget_ = hoverTarget_;
+    ctxOpen_ = true;
+    ctxX_ = in_.mx;
+    ctxY_ = in_.my;
+}
+
+void App::OnRightClick(float x, float y) {
+    in_.mx = x;
+    in_.my = y;
+    if (ctxOpen_) {
+        ctxOpen_ = false;
+        return;
+    }
+    OpenCtxMenu();
 }
 
 void App::OpenLimitDialog(int kind, const std::string& key, const std::string& name,
@@ -741,17 +921,22 @@ void App::DoSetLimit(int kind, const std::string& key, std::uint32_t rxKBps, std
     }
     lastModelTick_ = 0;
     detailTick_ = 0;
+    limitsTick_ = 0;  // 触发设置页刷新限速列表
 }
 
 void App::DoExportHistory() {
-    std::string dir = CurrentDataDir();
+    std::string dir = TrimStr(csvDir_);
     if (dir.empty()) {
-        Toast(TR("当前没有可用的数据源"));
-        return;
+        dir = CurrentDataDir();
+        if (dir.empty()) {
+            Toast(TR("当前没有可用的数据源"));
+            return;
+        }
+        if (dir.back() != '\\' && dir.back() != '/') dir += "\\";
+        dir += "history_csv";
     }
-    if (dir.back() != '\\' && dir.back() != '/') dir += "\\";
-    dir += "history_csv";
     histExportMsg_ = TR("正在导出历史 CSV…");
+    SaveUiPrefs();  // 记住导出目录
     if (remote_) {
         if (!client_.Connected()) {
             histExportMsg_ = TR("后台服务未连接");
@@ -1058,6 +1243,7 @@ void App::OpenAppDetail(const std::string& ident) {
     detailTick_ = 0;
     appDetail_ = AppDetailData();
     appDetailScroll_ = 0.0f;
+    recentFilter_.clear();
     RequestDetail(true);
 }
 
@@ -1332,6 +1518,9 @@ std::string* App::FocusedText() {
     case ui::kIdDataDir: return &dataDirInput_;
     case ui::kIdLimitRx: return &limitRxBuf_;
     case ui::kIdLimitTx: return &limitTxBuf_;
+    case ui::kIdSearchPorts: return &searchPorts_;
+    case ui::kIdRecentFilter: return &recentFilter_;
+    case ui::kIdCsvDir: return &csvDir_;
     default: return nullptr;
     }
 }
@@ -1376,6 +1565,10 @@ void App::OnKey(int sdlKey, bool ctrl, bool shift) {
     (void)ctrl;
     if (focusId_ == 0) {
         if (sdlKey == SDLK_ESCAPE) {
+            if (ctxOpen_) {
+                ctxOpen_ = false;
+                return;
+            }
             if (limitOpen_) {
                 limitOpen_ = false;
                 return;
@@ -1390,21 +1583,21 @@ void App::OnKey(int sdlKey, bool ctrl, bool shift) {
             }
             return;
         }
-        if (limitOpen_ || modeOpen_) return;
-        // 键盘导航：Tab / ←→ 切页，数字键 1-7 直达，Home/End/PageUp/PageDown 滚动当前列表。
+        if (limitOpen_ || modeOpen_ || ctxOpen_) return;
+        // 键盘导航：Tab / ←→ 切页，数字键 1-8 直达，Home/End/PageUp/PageDown 滚动当前列表。
         if (sdlKey == SDLK_TAB) {
-            SwitchPage(shift ? (page_ + 6) % 7 : (page_ + 1) % 7);
+            SwitchPage(shift ? (page_ + 7) % 8 : (page_ + 1) % 8);
             return;
         }
         if (sdlKey == SDLK_RIGHT) {
-            SwitchPage((page_ + 1) % 7);
+            SwitchPage((page_ + 1) % 8);
             return;
         }
         if (sdlKey == SDLK_LEFT) {
-            SwitchPage((page_ + 6) % 7);
+            SwitchPage((page_ + 7) % 8);
             return;
         }
-        if (sdlKey >= SDLK_1 && sdlKey <= SDLK_7) {
+        if (sdlKey >= SDLK_1 && sdlKey <= SDLK_8) {
             SwitchPage(sdlKey - SDLK_1);
             return;
         }
@@ -1412,9 +1605,10 @@ void App::OnKey(int sdlKey, bool ctrl, bool shift) {
         if (page_ == 1) sc = &statsScroll_;
         else if (page_ == 2) sc = (detailKind_ == 1) ? &appDetailScroll_ : &appsScroll_;
         else if (page_ == 3) sc = (detailKind_ == 2) ? &ipDetailScroll_ : &ipsScroll_;
-        else if (page_ == 4) sc = &connsScroll_;
-        else if (page_ == 5) sc = &rulesScroll_;
-        else if (page_ == 6) sc = &setScroll_;
+        else if (page_ == 4) sc = &portsScroll_;
+        else if (page_ == 5) sc = &connsScroll_;
+        else if (page_ == 6) sc = &rulesScroll_;
+        else if (page_ == 7) sc = &setScroll_;
         if (sc) {
             if (sdlKey == SDLK_HOME) *sc = 0.0f;
             else if (sdlKey == SDLK_END) *sc = 1000000.0f;
@@ -1517,35 +1711,85 @@ const char* App::PortService(std::uint16_t port) {
     case 22: return "SSH";
     case 23: return "Telnet";
     case 25: return "SMTP";
+    case 37: return "Time";
+    case 43: return "WHOIS";
+    case 49: return "TACACS+";
     case 53: return "DNS";
     case 67: case 68: return "DHCP";
+    case 69: return "TFTP";
     case 80: return "HTTP";
+    case 88: return "Kerberos";
     case 110: return "POP3";
+    case 111: return "RPC";
+    case 119: return "NNTP";
     case 123: return "NTP";
     case 135: return "RPC";
     case 137: case 138: case 139: return "NetBIOS";
     case 143: return "IMAP";
-    case 161: return "SNMP";
+    case 161: case 162: return "SNMP";
+    case 179: return "BGP";
     case 389: return "LDAP";
+    case 427: return "SLP";
     case 443: return "HTTPS";
     case 445: return "SMB";
     case 465: return "SMTPS";
+    case 500: return "IKE";
+    case 514: return "Syslog";
+    case 515: return "LPD";
+    case 548: return "AFP";
+    case 554: return "RTSP";
     case 587: return "SMTP";
+    case 631: return "IPP";
     case 636: return "LDAPS";
+    case 853: return "DNS-over-TLS";
+    case 873: return "rsync";
+    case 902: return "VMware";
+    case 989: case 990: return "FTPS";
     case 993: return "IMAPS";
     case 995: return "POP3S";
+    case 1080: return "SOCKS";
+    case 1194: return "OpenVPN";
     case 1433: return "SQL Server";
     case 1521: return "Oracle";
+    case 1723: return "PPTP";
+    case 1883: return "MQTT";
+    case 1900: return "SSDP";
+    case 2049: return "NFS";
+    case 2375: case 2376: return "Docker";
+    case 3000: return "Dev/HTTP";
+    case 3128: return "HTTP-Proxy";
+    case 3260: return "iSCSI";
     case 3306: return "MySQL";
     case 3389: return "RDP";
+    case 3478: return "STUN/TURN";
+    case 3690: return "SVN";
+    case 4444: return "Custom";
+    case 5000: return "UPnP/HTTP";
+    case 5060: case 5061: return "SIP";
+    case 5222: return "XMPP";
     case 5228: case 5229: case 5230: return "GCM";
+    case 5353: return "mDNS";
     case 5432: return "PostgreSQL";
+    case 5555: return "ADB";
+    case 5672: return "AMQP";
+    case 5900: return "VNC";
+    case 5938: return "TeamViewer";
     case 6379: return "Redis";
+    case 6443: return "K8s API";
+    case 6881: return "BitTorrent";
     case 8080: return "HTTP-Alt";
+    case 8081: return "HTTP-Alt";
     case 8443: return "HTTPS-Alt";
     case 8888: return "HTTP-Proxy";
-    case 9000: return "QUIC/Alt";
+    case 9000: return "HTTP-Alt";
+    case 9090: return "Prometheus";
+    case 9200: return "Elasticsearch";
+    case 9418: return "Git";
+    case 11211: return "Memcached";
     case 27015: return "Source";
+    case 27017: return "MongoDB";
+    case 25565: return "Minecraft";
+    case 51820: return "WireGuard";
     default: return "";
     }
 }
@@ -1699,11 +1943,18 @@ void App::DrawIcon(Painter& p, int which, float cx, float cy, Color c) {
         p.Ring(cx, cy, 3.0f, 1.2f, c);
         break;
     case 4:
+        // 端口：网口插槽
+        p.StrokeRoundRect(cx - 7.0f, cy - 5.5f, 14.0f, 11.0f, 3.0f, 1.4f, c);
+        p.FillCircle(cx - 4.2f, cy, 1.5f, c);
+        p.FillCircle(cx, cy, 1.5f, c);
+        p.FillCircle(cx + 4.2f, cy, 1.5f, c);
+        break;
+    case 5:
         p.FillCircle(cx - 5.0f, cy - 3.2f, 2.7f, c);
         p.FillCircle(cx + 5.0f, cy + 3.2f, 2.7f, c);
         p.Line(cx - 3.0f, cy - 1.8f, cx + 3.0f, cy + 1.8f, 1.4f, c);
         break;
-    case 5: {
+    case 6: {
         std::vector<SDL_FPoint> pts = {
             { cx, cy - 8.0f }, { cx + 7.0f, cy - 5.0f }, { cx + 7.0f, cy + 1.0f },
             { cx, cy + 8.0f }, { cx - 7.0f, cy + 1.0f }, { cx - 7.0f, cy - 5.0f },
@@ -1731,13 +1982,27 @@ void App::RenderSidebar(Painter& p, float w, float h) {
     p.FillRect(0, 0, ui::kSidebarW, h, kSidebar);
     p.FillRect(ui::kSidebarW - 1.0f, 0, 1.0f, h, kBorder);
 
-    p.FillRoundRect(18.0f, 20.0f, 32.0f, 32.0f, 10.0f, kAccent);
-    p.DrawTextCenter(Font::Large, "S", 34.0f, 26.0f, Rgba(255, 255, 255));
+    // 应用图标：深灰圆角底 + 蓝色盾牌 + 白色流量脉冲线，与界面配色一致。
+    {
+        const float lx = 18.0f, ly = 20.0f, ls = 32.0f;
+        p.FillRoundRect(lx, ly, ls, ls, 8.0f, kSurface2);
+        p.StrokeRoundRect(lx, ly, ls, ls, 8.0f, 1.0f, kBorderHi);
+        std::vector<SDL_FPoint> sh = {
+            { lx + 16.0f, ly + 6.0f },  { lx + 25.0f, ly + 9.0f },  { lx + 25.0f, ly + 16.0f },
+            { lx + 16.0f, ly + 26.0f }, { lx + 7.0f, ly + 16.0f },  { lx + 7.0f, ly + 9.0f },
+        };
+        p.FillPolygon(sh, kAccent);
+        p.Line(lx + 9.0f, ly + 17.0f, lx + 13.0f, ly + 17.0f, 2.0f, Hex(0xFFFFFF));
+        p.Line(lx + 13.0f, ly + 17.0f, lx + 15.0f, ly + 12.0f, 2.0f, Hex(0xFFFFFF));
+        p.Line(lx + 15.0f, ly + 12.0f, lx + 18.0f, ly + 21.0f, 2.0f, Hex(0xFFFFFF));
+        p.Line(lx + 18.0f, ly + 21.0f, lx + 20.0f, ly + 17.0f, 2.0f, Hex(0xFFFFFF));
+        p.Line(lx + 20.0f, ly + 17.0f, lx + 23.0f, ly + 17.0f, 2.0f, Hex(0xFFFFFF));
+    }
     p.DrawText(Font::Medium, "SimpleSnitch", 60.0f, 22.0f, kText);
     p.DrawText(Font::Small, p.Fit(Font::Small, TR("流量与连接监视器"), ui::kSidebarW - 68.0f), 60.0f, 42.0f, kFaint);
 
-    static const char* const kNav[7] = { "概览", "统计", "应用", "目标", "连接", "规则", "设置" };
-    for (int i = 0; i < 7; ++i) {
+    static const char* const kNav[8] = { "概览", "统计", "应用", "目标", "端口", "连接", "规则", "设置" };
+    for (int i = 0; i < 8; ++i) {
         const float y = 90.0f + i * 44.0f;
         const float x = 12.0f, ww = ui::kSidebarW - 24.0f, hh = 38.0f;
         // 先处理点击再取 active：点击当帧就切页并立即高亮，不等下一次重绘。
@@ -1748,6 +2013,7 @@ void App::RenderSidebar(Painter& p, float w, float h) {
                 detailBackKind_ = 0;
                 focusId_ = 0;
                 modeOpen_ = false;
+                ctxOpen_ = false;
                 pageEnterTick_ = now_;
             }
         }
@@ -1785,12 +2051,13 @@ void App::RenderSidebar(Painter& p, float w, float h) {
 
 void App::RenderHeader(Painter& p, float x, float w, float h) {
     (void)h;
-    static const char* const kTitle[7] = { "概览", "统计", "应用", "目标", "连接", "规则", "设置" };
-    static const char* const kSub[7] = {
+    static const char* const kTitle[8] = { "概览", "统计", "应用", "目标", "端口", "连接", "规则", "设置" };
+    static const char* const kSub[8] = {
         "实时流量、速率与连接概况",
         "协议、端口与流量构成分析",
-        "按程序统计的收发流量、端口与连接",
-        "按远程 IP / 域名统计的流量与端口",
+        "按应用统计的收发流量、端口与连接",
+        "按目标地址统计的流量与端口",
+        "按远端端口统计的流量、应用与服务用途",
         "系统当前活动 TCP 连接",
         "放行与拦截规则",
         "后台服务、流量解析、启动项与规则导入导出",
@@ -1886,6 +2153,7 @@ void App::Render(Painter* p, float w, float h) {
     h_ = h;
     hand_ = false;
     hoverId_ = 0;
+    hoverTarget_ = CtxTarget();
 
     p->Clear(kBg);
     RenderSidebar(*p, w, h);
@@ -1895,7 +2163,10 @@ void App::Render(Painter* p, float w, float h) {
 
     bannerShown_ = false;
     bannerGood_ = false;
-    if (remote_ && !client_.Connected()) {
+    if (serviceMismatch_) {
+        bannerShown_ = true;
+        bannerText_ = TR("后台服务版本与界面不一致：请在设置页重新点击「安装并启动服务」以更新服务");
+    } else if (remote_ && !client_.Connected()) {
         bannerShown_ = true;
         bannerText_ = TR("后台服务未连接，正在重试…（请确认 SimpleSnitch 服务已启动）");
     } else if (model_.backendState != 0) {
@@ -1939,13 +2210,15 @@ void App::Render(Painter* p, float w, float h) {
         if (detailKind_ == 2) RenderIpDetail(*p, x0, contentY_, cw - 16.0f, ch);
         else RenderTargets(*p, x0, contentY_, cw, ch);
         break;
-    case 4: RenderConnections(*p, x0, contentY_, cw, ch); break;
-    case 5: RenderRules(*p, x0, contentY_, cw, ch); break;
+    case 4: RenderPorts(*p, x0, contentY_, cw, ch); break;
+    case 5: RenderConnections(*p, x0, contentY_, cw, ch); break;
+    case 6: RenderRules(*p, x0, contentY_, cw, ch); break;
     default: RenderSettings(*p, x0, contentY_, cw, ch); break;
     }
 
     if (modeOpen_) RenderModePopup(*p, modeBtnX_, modeBtnY_ + modeBtnH_ + 6.0f, modeBtnW_);
     RenderLimitModal(*p, w, h);
+    RenderContextMenu(*p, w, h);
     RenderPromptModal(*p, w, h);
     RenderToast(*p, w, h);
     if (in_.released) pressId_ = 0;
@@ -1955,6 +2228,113 @@ void App::Render(Painter* p, float w, float h) {
 }
 
 // ---------------- 弹窗 / Toast ----------------
+
+void App::RenderContextMenu(Painter& p, float w, float h) {
+    if (!ctxOpen_ || ctxTarget_.kind == 0) return;
+    struct Item {
+        int action;
+        const char* label;
+        bool danger;
+    };
+    std::vector<Item> items;
+    if (ctxTarget_.kind == 1) items.push_back({ 0, "查看详情", false });
+    else if (ctxTarget_.kind == 2) items.push_back({ 0, "查看详情", false });
+    items.push_back({ 1, "限速设置…", false });
+    items.push_back({ 2, "禁止联网", true });
+    items.push_back({ -1, "", false });
+    items.push_back({ 3, "仅显示此项", false });
+    items.push_back({ 4, "排除此项", false });
+    bool hasFilter = !appFilterInc_.empty() || !appFilterExc_.empty() || !ipFilterInc_.empty() ||
+                     !ipFilterExc_.empty() || !portFilterInc_.empty() || !portFilterExc_.empty();
+    if (hasFilter) items.push_back({ 5, "清除筛选", false });
+
+    const float rowH = 32.0f;
+    const float mw = 190.0f;
+    const float mh = 12.0f;
+    int rows = 0;
+    for (const Item& it : items)
+        if (it.action != -1) ++rows;
+    const float totalH = static_cast<float>(rows) * rowH + mh;
+    float mx = ctxX_;
+    float my = ctxY_;
+    if (mx + mw > w - 8.0f) mx = w - mw - 8.0f;
+    if (my + totalH > h - 8.0f) my = h - totalH - 8.0f;
+    if (mx < 8.0f) mx = 8.0f;
+    if (my < 8.0f) my = 8.0f;
+    if (in_.pressed && !Hover(mx, my, mw, totalH)) {
+        ctxOpen_ = false;
+        return;
+    }
+    p.FillRoundRect(mx, my + 3.0f, mw, totalH, 10.0f, kShadow);
+    p.FillRoundRect(mx, my, mw, totalH, 10.0f, kCard);
+    p.StrokeRoundRect(mx, my, mw, totalH, 10.0f, 1.0f, kBorderHi);
+    float ry = my + 6.0f;
+    int idx = 0;
+    for (const Item& it : items) {
+        if (it.action == -1) {
+            p.FillRect(mx + 12.0f, ry + 4.0f, mw - 24.0f, 1.0f, WithA(kBorder, 170));
+            ry += 8.0f;
+            continue;
+        }
+        const bool hit = Hover(mx + 4.0f, ry, mw - 8.0f, rowH - 2.0f);
+        if (hit) p.FillRoundRect(mx + 4.0f, ry, mw - 8.0f, rowH - 2.0f, 7.0f, kSurface2);
+        if (Clickable(ui::kIdCtxMenu + idx, mx + 4.0f, ry, mw - 8.0f, rowH - 2.0f)) {
+            const CtxTarget t = ctxTarget_;
+            ctxOpen_ = false;
+            switch (it.action) {
+            case 0:
+                if (t.kind == 1) OpenAppDetail(t.key);
+                else if (t.kind == 2) OpenIpDetail(t.key);
+                break;
+            case 1: {
+                std::uint32_t rx = 0, tx = 0, hits = 0;
+                for (const LimitRow& lr : limitsList_) {
+                    if (lr.kind == (t.kind == 1 ? 0 : (t.kind == 2 ? 1 : 2)) && lr.key == t.key) {
+                        rx = lr.rx;
+                        tx = lr.tx;
+                        hits = lr.hits;
+                        break;
+                    }
+                }
+                OpenLimitDialog(t.kind == 1 ? 0 : (t.kind == 2 ? 1 : 2), t.key, t.label, rx, tx, hits);
+                break;
+            }
+            case 2: DoDenyRule(t); break;
+            case 3:
+                if (t.kind == 1) {
+                    appFilterInc_ = t.label;
+                    appFilterExc_.clear();
+                } else if (t.kind == 2) {
+                    ipFilterInc_ = t.label;
+                    ipFilterExc_.clear();
+                } else {
+                    portFilterInc_ = t.label;
+                    portFilterExc_.clear();
+                }
+                break;
+            case 4:
+                if (t.kind == 1) appFilterExc_ = t.label;
+                else if (t.kind == 2) ipFilterExc_ = t.label;
+                else portFilterExc_ = t.label;
+                break;
+            case 5:
+                appFilterInc_.clear();
+                appFilterExc_.clear();
+                ipFilterInc_.clear();
+                ipFilterExc_.clear();
+                portFilterInc_.clear();
+                portFilterExc_.clear();
+                break;
+            default: break;
+            }
+            return;
+        }
+        p.DrawText(Font::Body, TR(it.label), mx + 16.0f, ry + (rowH - 2.0f - p.TextHeight(Font::Body)) * 0.5f,
+                   it.danger ? kDeny : kText);
+        ry += rowH;
+        ++idx;
+    }
+}
 
 void App::RenderLimitModal(Painter& p, float w, float h) {
     if (!limitOpen_) return;

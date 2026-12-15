@@ -11,6 +11,7 @@
 #include <cstdio>
 #include <cstring>
 #include <deque>
+#include <filesystem>
 #include <memory>
 #include <string>
 #include <vector>
@@ -24,7 +25,8 @@ namespace ssn {
 std::string g_svcHomeOverride;
 namespace {
 
-constexpr wchar_t kSvcName[] = L"SimpleSnitch";constexpr DWORD kPipeOutBuf = 512 * 1024;
+constexpr wchar_t kSvcName[] = L"SimpleSnitch";
+constexpr DWORD kPipeOutBuf = 1024 * 1024;
 constexpr DWORD kPipeInBuf = 64 * 1024;
 constexpr std::uint64_t kSnapIntervalMs = 500ull;
 
@@ -222,6 +224,15 @@ private:
                 std::string msg;
                 const bool ok = rt->ExportHistoryCsv(j.value("dir", std::string()), &msg);
                 reply("history_export", ok, msg);
+            } else if (cmd == "compact_db") {
+                std::string msg;
+                const bool ok = rt->CompactHistoryDb(&msg);
+                reply("compact", ok, msg);
+            } else if (cmd == "get_limits") {
+                replyJson(rt->LimitsJson());
+            } else if (cmd == "set_db_compress") {
+                rt->SetDbAutoCompress(j.value("on", 1) != 0);
+                reply("dbcompress", true, "");
             } else if (cmd == "set_rules") {
                 std::string err;
                 if (!rt->ReplaceRulesJson(j.value("json", std::string()), &err))
@@ -408,6 +419,69 @@ int RunServiceHost(bool consoleMode, const std::string& homeOverride) {
     return 0;
 }
 
+// 把界面用户目录下的数据（配置/规则/历史库/数据目录指针）迁移到服务数据目录。
+// 只在服务目录还没有历史库时执行一次，避免覆盖服务已有数据。
+static void MigrateUserDataToServiceBase(const std::string& baseHome) {
+    namespace fs = std::filesystem;
+    const std::string userRoot = ResolveConfigRoot(std::string());
+    if (userRoot.empty()) return;
+    std::error_code ec;
+    const fs::path from(userRoot);
+    const fs::path to(baseHome);
+    if (from.lexically_normal() == to.lexically_normal()) return;
+    fs::create_directories(to, ec);
+    if (ec) return;
+    // 用户自定义数据目录指针优先迁移（服务据此使用与界面相同的数据目录）。
+    const std::string ptr = ReadDataDirPointer(userRoot);
+    const fs::path ptrDst = to / kDataDirPointerName;
+    if (!ptr.empty() && !fs::exists(ptrDst, ec)) {
+        WriteDataDirPointer(baseHome, ptr);
+    }
+    const fs::path dbDst = to / "history.db";
+    if (fs::exists(dbDst, ec)) return;  // 服务已有历史数据，不覆盖
+    const char* const files[] = { kConfigName, kRulesName, kDenyLogName, "history.db",
+                                  "history.db-wal", "history.db-shm" };
+    for (const char* name : files) {
+        const fs::path src = from / name;
+        const fs::path dst = to / name;
+        if (!fs::exists(src, ec) || ec) continue;
+        if (fs::exists(dst, ec) && !ec) continue;
+        ec.clear();
+        fs::copy_file(src, dst, fs::copy_options::none, ec);
+        if (ec) SSN_LOGW("migrate %s failed: %s", name, ec.message().c_str());
+    }
+    const fs::path pfrom = from / "profiles";
+    const fs::path pto = to / "profiles";
+    if (fs::exists(pfrom, ec) && !ec && fs::is_directory(pfrom, ec) && !fs::exists(pto, ec)) {
+        fs::copy(pfrom, pto, fs::copy_options::recursive, ec);
+    }
+}
+
+int QueryServiceState() {
+    SC_HANDLE scm = OpenSCManagerW(nullptr, nullptr, SC_MANAGER_CONNECT);
+    if (!scm) return 4;
+    SC_HANDLE svc = OpenServiceW(scm, kSvcName, SERVICE_QUERY_STATUS);
+    if (!svc) {
+        const DWORD e = GetLastError();
+        CloseServiceHandle(scm);
+        return (e == ERROR_SERVICE_DOES_NOT_EXIST) ? 0 : 4;
+    }
+    SERVICE_STATUS_PROCESS ssp{};
+    DWORD need = 0;
+    int state = 4;
+    if (QueryServiceStatusEx(svc, SC_STATUS_PROCESS_INFO, reinterpret_cast<LPBYTE>(&ssp),
+                             sizeof(ssp), &need)) {
+        if (ssp.dwCurrentState == SERVICE_RUNNING) state = 2;
+        else if (ssp.dwCurrentState == SERVICE_STOPPED) state = 1;
+        else if (ssp.dwCurrentState == SERVICE_START_PENDING || ssp.dwCurrentState == SERVICE_STOP_PENDING ||
+                 ssp.dwCurrentState == SERVICE_CONTINUE_PENDING || ssp.dwCurrentState == SERVICE_PAUSE_PENDING)
+            state = 3;
+    }
+    CloseServiceHandle(svc);
+    CloseServiceHandle(scm);
+    return state;
+}
+
 bool InstallService(std::string* err) {
     wchar_t exe[MAX_PATH] = { 0 };
     if (GetModuleFileNameW(nullptr, exe, MAX_PATH) == 0) {
@@ -431,10 +505,24 @@ bool InstallService(std::string* err) {
             CloseServiceHandle(scm);
             return false;
         }
+        // 已有旧服务在运行时先停掉，确保新版本 exe 生效。
+        SERVICE_STATUS st{};
+        if (ControlService(svc, SERVICE_CONTROL_STOP, &st)) {
+            for (int i = 0; i < 60; ++i) {
+                SERVICE_STATUS_PROCESS ssp{};
+                DWORD need = 0;
+                if (!QueryServiceStatusEx(svc, SC_STATUS_PROCESS_INFO, reinterpret_cast<LPBYTE>(&ssp),
+                                          sizeof(ssp), &need) ||
+                    ssp.dwCurrentState == SERVICE_STOPPED)
+                    break;
+                Sleep(100);
+            }
+        }
         ChangeServiceConfigW(svc, SERVICE_NO_CHANGE, SERVICE_AUTO_START, SERVICE_NO_CHANGE,
                              cmd.c_str(), nullptr, nullptr, nullptr, nullptr, nullptr,
                              L"SimpleSnitch 网络流量防护");
     }
+    MigrateUserDataToServiceBase(ServiceHome());
     const BOOL started = StartServiceW(svc, 0, nullptr);
     const DWORD se = GetLastError();
     CloseServiceHandle(svc);
@@ -529,9 +617,13 @@ int ServiceClient::Poll(UiSnapshot* snap, std::string* rules, std::string* reply
     if (n < sizeof(PipeHdr)) return 0;
     PipeHdr h;
     std::memcpy(&h, buf_.data(), sizeof(h));
-    if (h.kind == kPipeSnap && h.len == sizeof(UiSnapshot) && n >= sizeof(PipeHdr) + h.len) {
-        if (snap) std::memcpy(snap, buf_.data() + sizeof(PipeHdr), sizeof(UiSnapshot));
-        return kPipeSnap;
+    if (h.kind == kPipeSnap) {
+        if (h.len != sizeof(UiSnapshot)) return -2;  // 服务与界面版本不一致
+        if (n >= sizeof(PipeHdr) + h.len) {
+            if (snap) std::memcpy(snap, buf_.data() + sizeof(PipeHdr), sizeof(UiSnapshot));
+            return kPipeSnap;
+        }
+        return 0;
     }
     if (h.kind == kPipeRules && n >= sizeof(PipeHdr) + h.len) {
         if (rules) rules->assign(reinterpret_cast<const char*>(buf_.data()) + sizeof(PipeHdr), h.len);

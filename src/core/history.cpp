@@ -716,74 +716,74 @@ void HistoryDb::FlushMinute(bool /*force*/) {
 
 void HistoryDb::RollDay(std::int64_t newDay) {
     if (!db_ || !schemaOk_) return;
-    // 对刚结束的一天做 Top-N 裁剪，避免长尾实体无限累积。
-    Exec("BEGIN IMMEDIATE;");
-    auto trim = [&](const char* table, const char* idCol, int topN) {
-        char sql[512];
-        std::snprintf(sql, sizeof(sql),
-                      "DELETE FROM %s WHERE day=?1 AND %s NOT IN (SELECT %s FROM %s WHERE day=?1"
-                      " ORDER BY (rx+tx) DESC LIMIT %d);",
-                      table, idCol, idCol, table, topN);
-        Stmt q(db_, sql);
-        q.BindI64(1, curDay_);
-        q.Done();
-    };
-    trim("app_day", "app_id", kTopAppsPerDay);
-    trim("target_day", "target_id", kTopTargetsPerDay);
-    trim("port_day", "port", kTopPortsPerDay);
-    // 关联表按 (rx+tx) 裁剪：每天最多保留 Top 64 个 (应用,目标) 对与每应用 Top 8 端口。
-    {
-        Stmt q(db_, "DELETE FROM app_target_day WHERE day=?1 AND (SELECT COUNT(*) FROM app_target_day b"
-                    " WHERE b.day=?1 AND (b.rx+b.tx) > (app_target_day.rx+app_target_day.tx)) >= 64");
-        q.BindI64(1, curDay_);
-        q.Done();
-    }
-    {
-        Stmt q(db_, "DELETE FROM app_port_day WHERE day=?1 AND (SELECT COUNT(*) FROM app_port_day b"
-                    " WHERE b.day=?1 AND b.app_id=app_port_day.app_id AND"
-                    " (b.rx+b.tx) > (app_port_day.rx+app_port_day.tx)) >= 8");
-        q.BindI64(1, curDay_);
-        q.Done();
-    }
-    Exec("COMMIT;");
+    // 不自动删除或裁剪任何历史数据；仅在开启自动压缩时回收空闲页。
     curDay_ = newDay;
-    Prune();
+    if (autoCompress_) Exec("PRAGMA incremental_vacuum(200);");
 }
 
 void HistoryDb::Prune() {
     if (!db_ || !schemaOk_) return;
-    const std::int64_t sec = static_cast<std::int64_t>(std::time(nullptr));
-    const std::int64_t minuteCut = sec / 60 - static_cast<std::int64_t>(kMinuteKeepDays) * 1440;
-    const std::int64_t hourCut = sec / 3600 - static_cast<std::int64_t>(kHourKeepDays) * 24;
-    const std::int64_t dayCut20 = curDay_ - static_cast<std::int64_t>(kDayKeepYears) * 365;
-    const std::int64_t dayCut10 = curDay_ - static_cast<std::int64_t>(kTargetKeepYears) * 365;
-    Exec("BEGIN IMMEDIATE;");
-    auto del = [&](const char* sql, std::int64_t cut) {
-        Stmt q(db_, sql);
-        q.BindI64(1, cut);
-        q.Done();
-    };
-    del("DELETE FROM minute WHERE ts<?1;", minuteCut);
-    del("DELETE FROM hour WHERE ts<?1;", hourCut);
-    del("DELETE FROM day WHERE ts<?1;", dayCut20);
-    del("DELETE FROM app_day WHERE day<?1;", dayCut20);
-    del("DELETE FROM target_day WHERE day<?1;", dayCut10);
-    del("DELETE FROM port_day WHERE day<?1;", dayCut20);
-    del("DELETE FROM app_target_day WHERE day<?1;", dayCut10);
-    del("DELETE FROM app_port_day WHERE day<?1;", dayCut10);
-    del("DELETE FROM conn_log WHERE minute<?1;",
-        sec / 60 - static_cast<std::int64_t>(kConnKeepDays) * 1440);
-    // 清理已不再被引用的应用/目标登记项（保留仍被引用的）。
-    Exec("DELETE FROM app WHERE id NOT IN (SELECT DISTINCT app_id FROM app_day)"
-         " AND id NOT IN (SELECT DISTINCT app_id FROM app_target_day)"
-         " AND id NOT IN (SELECT DISTINCT app_id FROM conn_log);");
-    Exec("DELETE FROM target WHERE id NOT IN (SELECT DISTINCT target_id FROM target_day)"
-         " AND id NOT IN (SELECT DISTINCT target_id FROM app_target_day)"
-         " AND id NOT IN (SELECT DISTINCT target_id FROM conn_log);");
-    Exec("COMMIT;");
-    appIds_.clear();
-    targetIds_.clear();
-    Exec("PRAGMA incremental_vacuum(200);");
+    if (autoCompress_) Exec("PRAGMA incremental_vacuum(200);");
+}
+
+bool HistoryDb::Compact(std::string* msg) {
+    if (!db_ || !schemaOk_) {
+        if (msg) *msg = "历史数据库未就绪";
+        return false;
+    }
+    FlushMinute(false);
+    const std::uint64_t before = FileBytes();
+    Exec("PRAGMA incremental_vacuum;");
+    if (!Exec("VACUUM;")) {
+        if (msg) *msg = "压缩失败：" + err_;
+        return false;
+    }
+    Exec("PRAGMA wal_checkpoint(TRUNCATE);");
+    const std::uint64_t after = FileBytes();
+    if (msg) {
+        char buf[128];
+        const std::uint64_t freed = before > after ? before - after : 0;
+        std::snprintf(buf, sizeof(buf), "数据库已压缩，释放约 %llu KB（当前 %llu KB）",
+                      static_cast<unsigned long long>(freed / 1024ull),
+                      static_cast<unsigned long long>(after / 1024ull));
+        *msg = buf;
+    }
+    return true;
+}
+
+bool HistoryDb::RangeTotals(std::int64_t fromDay, std::int64_t toDayExclusive, std::uint64_t* rx,
+                            std::uint64_t* tx, std::uint64_t* denied) const {
+    if (rx) *rx = 0;
+    if (tx) *tx = 0;
+    if (denied) *denied = 0;
+    if (!db_ || !schemaOk_) return false;
+    std::uint64_t r = 0, t = 0, d = 0;
+    Stmt q(db_, "SELECT COALESCE(SUM(rx),0), COALESCE(SUM(tx),0), COALESCE(SUM(denied),0)"
+                " FROM day WHERE ts>=?1 AND ts<?2");
+    q.BindI64(1, fromDay);
+    q.BindI64(2, toDayExclusive);
+    if (q.Step()) {
+        r = static_cast<std::uint64_t>(q.ColI64(0));
+        t = static_cast<std::uint64_t>(q.ColI64(1));
+        d = static_cast<std::uint64_t>(q.ColI64(2));
+    }
+    if (started_ && curDay_ >= fromDay && curDay_ < toDayExclusive) {
+        r += minDelta_.rx;
+        t += minDelta_.tx;
+        d += minDelta_.denied;
+    }
+    if (rx) *rx = r;
+    if (tx) *tx = t;
+    if (denied) *denied = d;
+    return true;
+}
+
+void HistoryDb::UpdateTargetHost(const std::string& ip, const std::string& host) {
+    if (!db_ || !schemaOk_ || ip.empty() || host.empty()) return;
+    Stmt up(db_, "UPDATE target SET host=?1 WHERE ip=?2 AND host<>?1");
+    up.BindText(1, host);
+    up.BindText(2, ip);
+    up.Done();
 }
 
 void HistoryDb::Flush() {
