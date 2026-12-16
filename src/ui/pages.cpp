@@ -4368,7 +4368,7 @@ void App::RenderStatsV2(Painter& p, float x, float y, float w, float h) {
     p.PushClip(x - 4.0f, y, w + 4.0f, h);
     float cy = y - statsScroll_;
     const float chipW = PeriodChip(p, x, cy + 4.0f);
-    p.DrawText(Font::Small, PeriodSumText(), x + chipW + 12.0f, cy + 11.0f, kFaint);
+    p.DrawText(Font::Medium, PeriodSumText(), x + chipW + 12.0f, cy + 9.0f, kText);
     if (Button(p, 4100, x + cw - 96.0f, cy, 96.0f, 32.0f, TR("清空统计"), kDeny, kDeny, true)) DoReset();
     cy += barH;
 
@@ -4451,7 +4451,7 @@ void App::RenderStatsV2(Painter& p, float x, float y, float w, float h) {
     // ---- 周期对比 ----
     Card(p, x, cy, cmpW, cmpCardH);
     p.DrawText(Font::Medium, TR("周期对比"), x + pad, cy + 13.0f, kText);
-    p.DrawTextRight(Font::Small, TR("总流量 = 下载 + 上传 · 自然周以周一为起点"), x + cmpW - pad, cy + 16.0f,
+    p.DrawTextRight(Font::Small, TR("固定周期 · 不随所选日期变化"), x + cmpW - pad, cy + 16.0f,
                     kFaint);
     {
         struct CmpRow {
