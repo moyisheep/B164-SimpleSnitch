@@ -54,6 +54,8 @@ public:
     bool Answer(std::uint64_t token, FilterAction action, DecisionKind kind, std::uint64_t ttlSec,
                 bool narrow);
     // 统计周期（应用页/目标页/详情页）：默认全部。
+    // 仅作为「调用方未显式给周期」时的兜底默认值；快照 / 悬浮简报必须按请求方自己的周期取数，
+    // 否则多个界面客户端会互相覆盖统计周期。
     void SetPeriod(Period p) { period_ = p; }
     Period GetPeriod() const { return period_; }
     // 限速（KB/s，0=不限；两者都为 0 表示移除）。kind: 0=应用 1=目标 IP 2=远端端口。
@@ -110,7 +112,8 @@ public:
     bool ReplaceRulesJson(const std::string& json, std::string* err);
     std::string RulesJson() const;
 
-    void FillSnapshot(UiSnapshot* s, std::uint64_t now);
+    void FillSnapshot(UiSnapshot* s, std::uint64_t now);                    // 使用 period_
+    void FillSnapshot(UiSnapshot* s, std::uint64_t now, Period period);     // 按请求方周期
 
     // 备份 / 恢复全部数据（配置、规则、Profile、历史库）。
     bool BackupTo(const std::string& file, std::string* msg);
@@ -122,7 +125,8 @@ public:
     std::string IpDetailJson(const std::string& ip, Period period);
     std::string PortDetailJson(std::uint16_t port, Period period);
     // 悬浮明细（kind: 1 应用 2 IP 3 端口）：按需返回连接/IP/端口/应用的短列表。
-    std::string BriefJson(int kind, const std::string& key);
+    std::string BriefJson(int kind, const std::string& key);                 // 使用 period_
+    std::string BriefJson(int kind, const std::string& key, Period period);  // 按请求方周期
     std::string HistorySummaryJson();
 
     const Paths& PathsRef() const { return paths_; }

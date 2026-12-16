@@ -298,7 +298,7 @@ void App::Tick() {
         runtime_->Tick(now_);
         if (lastModelTick_ == 0 || now_ - lastModelTick_ >= 250ull) {
             lastModelTick_ = now_;
-            runtime_->FillSnapshot(snap_.get(), now_);
+            runtime_->FillSnapshot(snap_.get(), now_, static_cast<Period>(period_));
             FromSnapshot(*snap_);
         }
     }
@@ -1197,6 +1197,7 @@ void App::DoSetPeriod(int p) {
     if (p == period_) return;
     period_ = p;
     appsScroll_ = ipsScroll_ = statsScroll_ = portsScroll_ = 0.0f;
+    briefCache_.clear();  // 悬浮简报按周期取数，换周期后旧缓存立即作废
     if (remote_) {
         nlohmann::json j;
         j["cmd"] = "period";
@@ -4142,6 +4143,7 @@ void App::RequestBrief(int kind, const std::string& key) {
         j["cmd"] = "brief";
         j["kind"] = kind;
         j["key"] = key;
+        j["period"] = period_;
         j["req"] = ++reqSeq_;
         briefReq_ = reqSeq_;
         briefPendingKey_ = ck;
@@ -4149,7 +4151,7 @@ void App::RequestBrief(int kind, const std::string& key) {
         SendCmd(j.dump());
     } else if (runtime_) {
         bc.loading = true;
-        ApplyBriefJson(runtime_->BriefJson(kind, key));
+        ApplyBriefJson(runtime_->BriefJson(kind, key, static_cast<Period>(period_)));
     }
 }
 

@@ -311,6 +311,7 @@ private:
             return;
         }
         connected_ = true;
+        clientPeriod_ = static_cast<int>(Period::All);  // 新连接从默认周期开始，等客户端自己的 period 命令
         SSN_LOGI("pipe client connected pid=%u", static_cast<unsigned>(clientPid_));
         ArmRead(rt);
     }
@@ -411,7 +412,8 @@ private:
                 rt->SetObserveOnly(on);
             } else if (cmd == "period") {
                 const int pv = j.value("period", 4);
-                rt->SetPeriod(static_cast<Period>(pv >= 0 && pv < kPeriodCount ? pv : 4));
+                clientPeriod_ = (pv >= 0 && pv < kPeriodCount) ? pv : 4;
+                rt->SetPeriod(static_cast<Period>(clientPeriod_));
             } else if (cmd == "set_limit") {
                 std::string msg;
                 const int kind = j.value("kind", 0);
@@ -510,7 +512,9 @@ private:
                 replyJson(rt->PortDetailJson(
                     static_cast<std::uint16_t>(port > 0 && port <= 65535 ? port : 0), p));
             } else if (cmd == "brief") {
-                replyJson(rt->BriefJson(j.value("kind", 0), j.value("key", std::string())));
+                const int pv = j.value("period", clientPeriod_);
+                const Period p = (pv >= 0 && pv < kPeriodCount) ? static_cast<Period>(pv) : Period::All;
+                replyJson(rt->BriefJson(j.value("kind", 0), j.value("key", std::string()), p));
             } else if (cmd == "history") {
                 replyJson(rt->HistorySummaryJson());
             } else if (cmd == "set_data_dir") {
@@ -564,7 +568,8 @@ private:
 
     void SendSnap(Runtime* rt, std::uint64_t now) {
         if (!snap_) snap_.reset(new UiSnapshot());
-        rt->FillSnapshot(snap_.get(), now);
+        // 按当前连接自己的统计周期取数：不再用 Runtime 全局周期，避免多客户端互相覆盖。
+        rt->FillSnapshot(snap_.get(), now, static_cast<Period>(clientPeriod_));
         snap_->serviceMode = 1;
         SendRaw(kPipeSnap, snap_.get(), sizeof(UiSnapshot));
     }
@@ -587,6 +592,7 @@ private:
     SECURITY_ATTRIBUTES sa_{};
     std::unique_ptr<UiSnapshot> snap_;
     std::uint32_t clientPid_ = 0;
+    int clientPeriod_ = static_cast<int>(Period::All);  // 当前连接请求的统计周期（连接级，不写回全局）
     std::string clientSid_;
     std::string pendingRules_;
     std::deque<std::string> pendingReplies_;

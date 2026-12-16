@@ -1871,7 +1871,9 @@ void Runtime::ApplyPacing(std::uint64_t now) {
     }
 }
 
-void Runtime::FillSnapshot(UiSnapshot* s, std::uint64_t now) {
+void Runtime::FillSnapshot(UiSnapshot* s, std::uint64_t now) { FillSnapshot(s, now, period_); }
+
+void Runtime::FillSnapshot(UiSnapshot* s, std::uint64_t now, Period period) {
     if (!s) return;
     const std::uint64_t tSnap = SteadyUs();
     std::memset(s, 0, sizeof(*s));
@@ -1954,7 +1956,7 @@ void Runtime::FillSnapshot(UiSnapshot* s, std::uint64_t now) {
 
     // 当前统计周期的应用 / 目标 / 端口：以历史库按周期聚合为主（含未落盘增量），
     // 再用本次会话的实时字段（PID/速率/趋势/连接数）补齐；历史库不可用时退回会话数据。
-    s->period = static_cast<std::uint32_t>(period_);
+    s->period = static_cast<std::uint32_t>(period);
     // 限速配置键可能是完整路径，也可能是纯 exe 名（与 ApplyPacing 的匹配口径一致）：
     // 查找时先按 path 再按 name，两条都命中时以 path 为准。
     std::unordered_map<std::string, const AppLimit*> limMap;
@@ -1969,7 +1971,7 @@ void Runtime::FillSnapshot(UiSnapshot* s, std::uint64_t now) {
     const std::vector<HistoryAppTotal>* histApps = nullptr;
     if (history_.Ready()) {
         const std::uint64_t t0 = SteadyUs();
-        histApps = &history_.AppTotalsView(1024, period_, &histAppsOk);
+        histApps = &history_.AppTotalsView(1024, period, &histAppsOk);
         perfQApp_.Add(SteadyUs() - t0);
     }
     std::vector<TrafficAppRow> apps;
@@ -2131,7 +2133,7 @@ void Runtime::FillSnapshot(UiSnapshot* s, std::uint64_t now) {
     const std::vector<HistoryTargetTotal>* histTargets = nullptr;
     if (history_.Ready()) {
         const std::uint64_t t0 = SteadyUs();
-        histTargets = &history_.TargetTotalsView(1024, period_, &histIpsOk);
+        histTargets = &history_.TargetTotalsView(1024, period, &histIpsOk);
         perfQTarget_.Add(SteadyUs() - t0);
     }
     std::vector<TrafficIpRow> ips;
@@ -2238,7 +2240,7 @@ void Runtime::FillSnapshot(UiSnapshot* s, std::uint64_t now) {
     const std::vector<HistoryPortTotal>* histPorts = nullptr;
     if (history_.Ready()) {
         const std::uint64_t t0 = SteadyUs();
-        histPorts = &history_.PortTotalsView(256, period_, &histPortsOk);
+        histPorts = &history_.PortTotalsView(256, period, &histPortsOk);
         perfQPort_.Add(SteadyUs() - t0);
     }
     std::vector<TrafficPortRow> ports;
@@ -2356,7 +2358,7 @@ void Runtime::FillSnapshot(UiSnapshot* s, std::uint64_t now) {
             CopyStr(s->dnsError, sizeof(s->dnsError), dnsErr);
         }
         std::uint64_t prx = 0, ptx = 0, pden = 0;
-        if (!hs.ready || !history_.PeriodTotals(period_, &prx, &ptx, &pden)) {
+        if (!hs.ready || !history_.PeriodTotals(period, &prx, &ptx, &pden)) {
             prx = traffic_.TotalRx();
             ptx = traffic_.TotalTx();
             pden = traffic_.DeniedFlows();
@@ -2366,7 +2368,7 @@ void Runtime::FillSnapshot(UiSnapshot* s, std::uint64_t now) {
         s->periodDenied = pden;
         if (hs.ready) {
             const std::uint64_t t0 = SteadyUs();
-            history_.QueryHourly(period_, s->hourRx, s->hourTx);
+            history_.QueryHourly(period, s->hourRx, s->hourTx);
             perfQHour_.Add(SteadyUs() - t0);
         }
         // 本周 vs 上周（自然周，周一起点）
@@ -3044,7 +3046,9 @@ std::string Runtime::IpDetailJson(const std::string& ip, Period period) {
     return j.dump();
 }
 
-std::string Runtime::BriefJson(int kind, const std::string& key) {
+std::string Runtime::BriefJson(int kind, const std::string& key) { return BriefJson(kind, key, period_); }
+
+std::string Runtime::BriefJson(int kind, const std::string& key, Period period) {
     nlohmann::json j;
     j["kind"] = "brief";
     j["hoverKind"] = kind;
@@ -3073,13 +3077,13 @@ std::string Runtime::BriefJson(int kind, const std::string& key) {
         }
         if (history_.Ready()) {
             std::vector<HistoryPairTotal> ht;
-            if (history_.QueryAppTargets(key, 12, period_, &ht)) {
+            if (history_.QueryAppTargets(key, 12, period, &ht)) {
                 for (const HistoryPairTotal& t : ht) {
                     addUnique(ips, t.host.empty() ? t.ip : (t.host + "  " + t.ip), 12);
                 }
             }
             std::vector<HistoryPortBytes> hp;
-            if (history_.QueryAppPorts(key, 64, period_, &hp)) {
+            if (history_.QueryAppPorts(key, 64, period, &hp)) {
                 for (const HistoryPortBytes& t : hp) addUnique(ports, std::to_string(t.port), 24);
             }
         }
@@ -3102,11 +3106,11 @@ std::string Runtime::BriefJson(int kind, const std::string& key) {
         }
         if (history_.Ready()) {
             std::vector<HistoryAppRefTotal> ha;
-            if (history_.QueryTargetApps(key, 12, period_, &ha)) {
+            if (history_.QueryTargetApps(key, 12, period, &ha)) {
                 for (const HistoryAppRefTotal& a : ha) addUnique(apps, a.name, 12);
             }
             std::vector<HistoryPortBytes> hp;
-            if (history_.QueryTargetPorts(key, 64, period_, &hp)) {
+            if (history_.QueryTargetPorts(key, 64, period, &hp)) {
                 for (const HistoryPortBytes& t : hp) addUnique(ports, std::to_string(t.port), 24);
             }
         }
@@ -3123,7 +3127,7 @@ std::string Runtime::BriefJson(int kind, const std::string& key) {
         if (port != 0) {
             if (history_.Ready()) {
                 std::vector<HistoryAppRefTotal> ha;
-                if (history_.QueryPortApps(port, 12, period_, &ha)) {
+                if (history_.QueryPortApps(port, 12, period, &ha)) {
                     for (const HistoryAppRefTotal& a : ha) addUnique(apps, a.name, 12);
                 }
             }
