@@ -69,6 +69,11 @@ public:
                    float maxV, Color cRx, Color cTx);
     void Sparkline(float x, float y, float w, float h, const float* v, int n, Color c);
 
+    // 外部图片纹理（程序图标等）：纹理由调用方持有，须在渲染器销毁前用 DestroyImage 释放。
+    SDL_Texture* CreateImage(const std::uint8_t* rgba, int w, int h);
+    void DrawImage(SDL_Texture* tex, float x, float y, float w, float h, int alpha = 255);
+    void DestroyImage(SDL_Texture* tex);
+
     void PushClip(float x, float y, float w, float h);
     void PopClip();
 

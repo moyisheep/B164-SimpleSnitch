@@ -18,6 +18,7 @@
 #include "store.h"
 #include "style.h"
 #include "transfer.h"
+#include "win_appicon.h"
 #include "win_autostart.h"
 
 namespace ssn {
@@ -77,6 +78,7 @@ bool App::Init(const std::string& cliHome, bool demo, bool minimized) {
     }
     now_ = NowMs();
     LoadUiPrefs();
+    ReopenMetaCache();
     // 首次使用（含已有用户升级后首次启动）自动弹出三步引导；演示模式不弹，避免干扰演示/自动化。
     if (!onboarded_ && !demo_) {
         onboardOpen_ = true;
@@ -133,6 +135,11 @@ bool App::Init(const std::string& cliHome, bool demo, bool minimized) {
 
 void App::Shutdown() {
     if (!cliHome_.empty()) SaveUiPrefs();  // 退出前保存筛选与排序等界面状态
+    for (auto& kv : icons_) {
+        if (kv.second.tex != nullptr && p_ != nullptr) p_->DestroyImage(kv.second.tex);
+    }
+    icons_.clear();
+    meta_.Close();
     if (trayOk_) {
         tray_.Destroy();
         trayOk_ = false;
@@ -492,6 +499,73 @@ void App::CheckNotifications() {
     }
 }
 
+void App::ReopenMetaCache() {
+    for (auto& kv : icons_) {
+        if (kv.second.tex != nullptr && p_ != nullptr) p_->DestroyImage(kv.second.tex);
+    }
+    icons_.clear();
+    iconQueue_.clear();
+    metaSynced_.clear();
+    meta_.Close();
+    std::string err;
+    const std::string file = (std::filesystem::path(uiPaths_.root) / "meta.db").string();
+    if (!meta_.Open(file, &err)) SSN_LOGW("meta cache unavailable: %s", err.c_str());
+}
+
+void App::PumpIcons() {
+    if (p_ == nullptr || iconQueue_.empty()) return;
+    // 单次抽取约几毫秒：每帧限量处理，避免一次抽几十个图标造成掉帧。
+    int budget = 3;
+    while (budget-- > 0 && !iconQueue_.empty()) {
+        const std::string key = iconQueue_.back();
+        iconQueue_.pop_back();
+        auto it = icons_.find(key);
+        if (it == icons_.end() || it->second.ready) continue;
+        it->second.ready = true;
+        std::vector<std::uint8_t> rgba;
+        int w = 0, h = 0;
+        if (!meta_.GetIcon(key, &rgba, &w, &h)) {
+            // 文件还在才抽取；已卸载的程序沿用旧缓存（没有就只显示字母图标）。
+            std::error_code ec;
+            if (std::filesystem::exists(it->second.path, ec) && !ec &&
+                ExtractAppIconRgba(it->second.path, 48, &rgba, &w, &h)) {
+                AppMeta m;
+                m.path = it->second.path;
+                m.icon = rgba;
+                m.iconW = w;
+                m.iconH = h;
+                m.lastSeen = static_cast<std::int64_t>(now_ / 1000);
+                meta_.Upsert(m);
+            } else {
+                rgba.clear();
+            }
+        }
+        if (!rgba.empty() && w > 0 && h > 0) it->second.tex = p_->CreateImage(rgba.data(), w, h);
+    }
+}
+
+void App::SyncAppMeta(AppRow& r) {
+    if (r.path.empty() || !meta_.Ready()) return;
+    const std::string key = MetaCache::KeyOf(r.path);
+    if (metaSynced_.count(key) != 0) return;
+    metaSynced_.insert(key);
+    AppMeta m;
+    const bool have = meta_.Get(r.path, &m, false);
+    if (have && r.friendly.empty() && !m.friendly.empty()) r.friendly = m.friendly;
+    const std::int64_t nowSec = static_cast<std::int64_t>(now_ / 1000);
+    if (!have || m.name != r.name || m.friendly != r.friendly) {
+        AppMeta up;
+        up.path = r.path;
+        up.name = r.name;
+        up.friendly = r.friendly;
+        up.firstSeen = have && m.firstSeen > 0 ? m.firstSeen : nowSec;
+        up.lastSeen = nowSec;
+        meta_.Upsert(up);
+    } else {
+        meta_.Touch(r.path, nowSec);
+    }
+}
+
 void App::FromSnapshot(const UiSnapshot& s) {
     if (s.magic != kSnapMagic || s.version != kSnapVersion) return;
     Model m;
@@ -610,6 +684,7 @@ void App::FromSnapshot(const UiSnapshot& s) {
             r.sparkRx[k] = a.sparkRx[k];
             r.sparkTx[k] = a.sparkTx[k];
         }
+        SyncAppMeta(r);
         m.apps.push_back(std::move(r));
     }
     m.ips.reserve(s.ipCount);
@@ -1327,6 +1402,7 @@ void App::OnDataDirChanged(const std::string& newRoot, bool ok, const std::strin
     const bool isDefault = (newRoot == defaultRoot_);
     WriteDataDirPointer(defaultRoot_, isDefault ? std::string() : newRoot);
     uiPaths_ = BuildPaths(newRoot);
+    ReopenMetaCache();  // 元数据缓存跟着数据目录走
     auto repath = [&](std::string& p) {
         if (p.empty() || oldRoot.empty()) return;
         if (p.rfind(oldRoot, 0) == 0) p = newRoot + p.substr(oldRoot.size());
@@ -2541,6 +2617,16 @@ void App::ApplyDetailReply(const std::string& json) {
                 }
             }
             appDetail_ = std::move(d);
+            // 发布者与签名状态随详情回包拿到，顺手写进元数据缓存（卸载后详情页仍可显示）。
+            if (!appDetail_.path.empty() && !appDetail_.publisher.empty() && meta_.Ready()) {
+                AppMeta m;
+                m.path = appDetail_.path;
+                m.name = appDetail_.name;
+                m.publisher = appDetail_.publisher;
+                m.sigState = appDetail_.sigState;
+                m.lastSeen = static_cast<std::int64_t>(now_ / 1000);
+                meta_.Upsert(m);
+            }
         } else if (kind == "ip_detail") {
             IpDetailData d;
             d.ok = j.value("ok", false);
@@ -3697,6 +3783,7 @@ void App::Render(Painter* p, float w, float h) {
     p_ = p;
     w_ = w;
     h_ = h;
+    PumpIcons();
     hand_ = false;
     hoverId_ = 0;
     hoverTarget_ = CtxTarget();

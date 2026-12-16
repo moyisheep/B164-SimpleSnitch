@@ -517,6 +517,30 @@ int Painter::TextWidthPx(Font f, const std::string& s) {
     return w;
 }
 
+SDL_Texture* Painter::CreateImage(const std::uint8_t* rgba, int w, int h) {
+    if (r_ == nullptr || rgba == nullptr || w <= 0 || h <= 0) return nullptr;
+    SDL_Texture* tex = SDL_CreateTexture(r_, SDL_PIXELFORMAT_RGBA32, SDL_TEXTUREACCESS_STATIC, w, h);
+    if (tex == nullptr) return nullptr;
+    if (!SDL_UpdateTexture(tex, nullptr, rgba, w * 4)) {
+        SDL_DestroyTexture(tex);
+        return nullptr;
+    }
+    SDL_SetTextureBlendMode(tex, SDL_BLENDMODE_BLEND);
+    SDL_SetTextureScaleMode(tex, SDL_SCALEMODE_LINEAR);
+    return tex;
+}
+
+void Painter::DrawImage(SDL_Texture* tex, float x, float y, float w, float h, int alpha) {
+    if (r_ == nullptr || tex == nullptr || w <= 0.0f || h <= 0.0f) return;
+    SDL_SetTextureAlphaMod(tex, static_cast<Uint8>(alpha < 0 ? 0 : (alpha > 255 ? 255 : alpha)));
+    const SDL_FRect dst{ x, y, w, h };
+    SDL_RenderTexture(r_, tex, nullptr, &dst);
+}
+
+void Painter::DestroyImage(SDL_Texture* tex) {
+    if (tex != nullptr) SDL_DestroyTexture(tex);
+}
+
 void Painter::DrawTexPx(const TexEnt& e, int xPx, int yPx) {
     if (!e.tex) return;
     const SDL_FRect dst{ static_cast<float>(xPx) / dpi_, static_cast<float>(yPx) / dpi_,

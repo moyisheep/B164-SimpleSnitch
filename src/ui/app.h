@@ -10,6 +10,7 @@
 #include "config.h"
 #include "dns_index.h"
 #include "gfx.h"
+#include "meta_cache.h"
 #include "rules.h"
 #include "runtime.h"
 #include "service.h"
@@ -520,6 +521,14 @@ private:
     void RunPaletteItem(const PaletteItem& it);
     void RenderPalette(Painter& p, float w, float h);
     void DrawIcon(Painter& p, int which, float cx, float cy, Color c);
+    // 程序图标：优先画缓存的真实图标（程序卸载后仍可显示），没有时回退到字母图标；
+    // 首次见到的路径排入抽取队列，由 PumpIcons 每帧限量处理。
+    void DrawAppIcon(Painter& p, float x, float y, const std::string& path, const std::string& name,
+                     float size = 28.0f);
+    void PumpIcons();
+    // 把快照里的应用元数据（名称/友好名/最后见到时间）同步进缓存库，并回填缓存里的友好名。
+    void SyncAppMeta(AppRow& r);
+    void ReopenMetaCache();
 
     // ---- 小部件 ----
     bool Hover(float x, float y, float w, float h) const;
@@ -583,6 +592,16 @@ private:
     RuleSet uiRules_;
     Paths uiPaths_;
     TrayIcon tray_;
+    // 程序图标与元数据缓存（meta.db）：图标纹理按路径懒加载，程序卸载后仍能显示图标与名称。
+    struct IconSlot {
+        SDL_Texture* tex = nullptr;
+        bool ready = false;  // 已尝试加载（成功或失败）
+        std::string path;    // 原始路径（抽取图标与写库用）
+    };
+    MetaCache meta_;
+    std::unordered_map<std::string, IconSlot> icons_;
+    std::vector<std::string> iconQueue_;
+    std::unordered_set<std::string> metaSynced_;
     std::string cliHome_;
     std::string defaultRoot_;
     DnsIndex uiDns_;  // 远程（服务）模式下由界面进程补充本机 DNS 缓存解析

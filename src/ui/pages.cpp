@@ -63,6 +63,30 @@ void AppIcon(Painter& p, float x, float y, const std::string& name, float size =
     p.DrawTextCenter(Font::Medium, g, x + size * 0.5f, y + (size - th) * 0.5f, Rgba(255, 255, 255));
 }
 
+}  // namespace
+
+void App::DrawAppIcon(Painter& p, float x, float y, const std::string& path, const std::string& name,
+                      float size) {
+    if (!path.empty()) {
+        const std::string key = MetaCache::KeyOf(path);
+        auto it = icons_.find(key);
+        if (it == icons_.end()) {
+            IconSlot s;
+            s.path = path;
+            icons_.emplace(key, std::move(s));
+            if (iconQueue_.size() < 512) iconQueue_.push_back(key);
+            it = icons_.find(key);
+        }
+        if (it->second.tex != nullptr) {
+            p.DrawImage(it->second.tex, x, y, size, size);
+            return;
+        }
+    }
+    AppIcon(p, x, y, name, size);
+}
+
+namespace {
+
 std::string TcpStateText(std::uint8_t s) { return TR(TcpStateName(s)); }
 
 std::string PortsLabel(std::uint16_t a, std::uint16_t b) {
@@ -1713,7 +1737,7 @@ void App::RenderApps(Painter& p, float x, float y, float w, float h) {
             const bool hasQuota = (a.quotaDayLimit > 0 || a.quotaMonthLimit > 0);
             const float qw = hasQuota ? std::min(150.0f, cw[1] * 0.42f) : 0.0f;
             const float textW = cw[1] - 46.0f - (qw > 0.0f ? qw + 12.0f : 0.0f);
-            AppIcon(p, colX[1], ry + 9.0f, a.name);
+            DrawAppIcon(p, colX[1], ry + 9.0f, a.path, a.name);
             // 主标题：优先程序友好名（PE 版本资源），取不到时回退到 exe 名。
             const std::string& title = a.friendly.empty() ? a.name : a.friendly;
             p.DrawText(Font::Medium, p.Fit(Font::Medium, title, textW), colX[1] + 38.0f, ry + 4.0f,
@@ -1873,7 +1897,7 @@ void App::RenderAppDetail(Painter& p, float x, float y, float w, float h) {
 
     // 头部
     Card(p, x, cy, w, hHead);
-    AppIcon(p, x + pad, cy + 22.0f, d.name.empty() ? detailKey_ : d.name, 46.0f);
+    DrawAppIcon(p, x + pad, cy + 22.0f, d.path, d.name.empty() ? detailKey_ : d.name, 46.0f);
     {
         const std::string titleStr =
             p.Fit(Font::Title, d.name.empty() ? detailKey_ : d.name, w - 330.0f);
@@ -2548,7 +2572,7 @@ void App::RenderIpDetail(Painter& p, float x, float y, float w, float h) {
             if (hit) p.FillRoundRect(x + 6.0f, ry, w - 12.0f, rowH - 2.0f, 8.0f, kCardHover);
             const float ty2 = ry + (rowH - p.TextHeight(Font::Body)) * 0.5f - 1.0f;
             DrawStateCell(p, colX[0], ry + rowH * 0.5f - 1.0f, a.active, "活动中", "历史");
-            AppIcon(p, colX[1] + 6.0f, ry + 6.0f, a.name.empty() ? a.path : a.name, 28.0f);
+            DrawAppIcon(p, colX[1] + 6.0f, ry + 6.0f, a.path, a.name.empty() ? a.path : a.name, 28.0f);
             const std::string nm = a.name.empty() ? a.path : a.name;
             p.DrawText(Font::Body, p.Fit(Font::Body, nm, cw[1] - 50.0f), colX[1] + 42.0f, ry + 2.0f, kText);
             if (!a.path.empty()) {
@@ -3027,7 +3051,7 @@ void App::RenderPortDetail(Painter& p, float x, float y, float w, float h) {
                 hand_ = true;
             }
             DrawStateCell(p, colX[0], ry + rowH * 0.5f - 1.0f, appActive(a.name), "活动中", "历史");
-            AppIcon(p, colX[1] + 6.0f, ry + 5.0f, a.name.empty() ? a.path : a.name, 28.0f);
+            DrawAppIcon(p, colX[1] + 6.0f, ry + 5.0f, a.path, a.name.empty() ? a.path : a.name, 28.0f);
             p.DrawText(Font::Body, p.Fit(Font::Body, a.name.empty() ? a.path : a.name, cw[1] - 50.0f),
                        colX[1] + 42.0f, ry + 1.0f, kText);
             if (!a.path.empty()) {
