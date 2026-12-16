@@ -20,6 +20,7 @@
 #include "transfer.h"
 #include "win_appicon.h"
 #include "win_autostart.h"
+#include "win_apps.h"
 
 namespace ssn {
 namespace {
@@ -37,8 +38,8 @@ constexpr std::uint64_t kBurstRate = 10ull * 1024 * 1024;
 constexpr std::uint64_t kBurstHoldMs = 3000;
 
 // 侧栏导航顺序：域名页（id 9）排在 IP 页之后，其余页面 id 保持不变（避免改动既有页面编号）。
-constexpr int kPageCount = 10;
-constexpr int kNavOrder[kPageCount] = { 0, 1, 2, 3, 9, 4, 5, 6, 7, 8 };
+constexpr int kPageCount = 12;
+constexpr int kNavOrder[kPageCount] = { 0, 1, 2, 3, 9, 4, 5, 10, 6, 11, 7, 8 };
 
 int NavStep(int page, int dir) {
     for (int i = 0; i < kPageCount; ++i) {
@@ -290,6 +291,20 @@ void App::Tick() {
                         } else if (kind == "quotas") {
                             quotasReq_ = 0;
                             ApplyQuotasJson(reply);
+                        } else if (kind == "netPolicies") {
+                            ApplyNetPoliciesJson(reply);
+                        } else if (kind == "netPolicy") {
+                            if (!msg.empty()) {
+                                netMsg_ = msg;
+                                Toast(msg);
+                            }
+                            netPoliciesTick_ = 0;
+                            netAppsTick_ = 0;
+                        } else if (kind == "apps") {
+                            if (req == 0 || req == netReq_) {
+                                netReq_ = 0;
+                                ApplyNetAppsJson(reply);
+                            }
                         } else if (kind == "quota") {
                             quotasReq_ = 0;
                             if (!msg.empty()) Toast(msg);
@@ -381,6 +396,15 @@ void App::Tick() {
     if (needScheds && now_ - schedsTick_ >= 2000ull) {
         schedsTick_ = now_;
         DoGetSchedules();
+    }
+    const bool needNet = (page_ == 10) || netModalOpen_;
+    if (needNet && now_ - netPoliciesTick_ >= 2000ull) {
+        netPoliciesTick_ = now_;
+        DoGetNetPolicies();
+    }
+    if (page_ == 10 && (netAppsTick_ == 0 || now_ - netAppsTick_ >= 30000ull)) {
+        netAppsTick_ = now_;
+        DoGetNetApps();
     }
     // 后台服务安装/运行状态（仅设置页或引导弹窗可见时，2 秒轮询一次）。
     if ((page_ == 7 || onboardOpen_) && now_ - svcTick_ >= 2000ull) {
@@ -1452,7 +1476,7 @@ void App::DoSetPeriod(int p) {
 
 void App::SwitchPage(int p) {
     if (p < 0) p = 0;
-    if (p > 9) p = 9;
+    if (p > 11) p = 11;
     if (p == page_ && detailKind_ == 0) return;
     page_ = p;
     detailKind_ = 0;
@@ -1464,6 +1488,7 @@ void App::SwitchPage(int p) {
     limitOpen_ = false;
     quotaOpen_ = false;
     schedOpen_ = false;
+    netModalOpen_ = false;
     ctxOpen_ = false;
     pageEnterTick_ = now_;
     dragTable_ = 0;
@@ -1477,6 +1502,13 @@ void App::SwitchPage(int p) {
     if (p == 8) {
         diagTick_ = 0;  // 进入诊断页立即刷新自检信息
     }
+    if (p == 10) {
+        netAppsTick_ = 0;
+        netPoliciesTick_ = 0;
+        netAppsLoaded_ = false;
+        netScroll_ = 0.0f;
+    }
+    if (p == 11) historyScroll_ = 0.0f;
 }
 
 void App::DoSetScale(int pref) {
@@ -1643,6 +1675,168 @@ void App::OpenQuotaDialog(int kind, const std::string& key, const std::string& n
     quotaDayBuf_ = toMb(dayBytes);
     quotaMonthBuf_ = toMb(monthBytes);
     focusId_ = quotaNew_ ? ui::kIdQuotaKey : ui::kIdQuotaDay;
+}
+
+// ---------------- 联网控制 ----------------
+
+void App::DoGetNetPolicies() {
+    if (remote_) {
+        if (client_.Connected()) {
+            nlohmann::json j;
+            j["cmd"] = "get_net_policies";
+            j["req"] = ++reqSeq_;
+            SendCmd(j.dump());
+        }
+        return;
+    }
+    if (!runtime_) return;
+    ApplyNetPoliciesJson(runtime_->NetPoliciesJson());
+}
+
+void App::ApplyNetPoliciesJson(const std::string& raw) {
+    netPolicies_.clear();
+    if (raw.empty()) return;
+    try {
+        const nlohmann::json j = nlohmann::json::parse(raw);
+        if (!j.contains("items") || !j.at("items").is_array()) return;
+        netPolicies_.reserve(j.at("items").size());
+        for (const auto& x : j.at("items")) {
+            NetPolicyRow p;
+            p.path = x.value("path", std::string());
+            p.enabled = x.value("enabled", true);
+            p.allowLan = x.value("allowLan", true);
+            p.allowInternet = x.value("allowInternet", true);
+            if (x.contains("ips") && x["ips"].is_array()) {
+                for (const auto& r : x["ips"]) {
+                    NetIpRow ir;
+                    ir.ip = r.value("ip", std::string());
+                    ir.allow = r.value("allow", true);
+                    if (!ir.ip.empty()) p.ips.push_back(std::move(ir));
+                }
+            }
+            if (!p.path.empty()) netPolicies_.push_back(std::move(p));
+        }
+    } catch (...) {
+    }
+}
+
+void App::DoGetNetApps() {
+    if (remote_) {
+        if (client_.Connected()) {
+            nlohmann::json j;
+            j["cmd"] = "list_apps";
+            j["req"] = ++reqSeq_;
+            netReq_ = reqSeq_;
+            SendCmd(j.dump());
+        }
+        return;
+    }
+    netApps_.clear();
+    for (const InstalledApp& a : EnumerateApps()) {
+        NetAppRow r;
+        r.name = a.name;
+        r.path = a.path;
+        r.publisher = a.publisher;
+        r.running = a.running;
+        netApps_.push_back(std::move(r));
+    }
+    netAppsLoaded_ = true;
+}
+
+void App::ApplyNetAppsJson(const std::string& raw) {
+    netApps_.clear();
+    netAppsLoaded_ = true;
+    if (raw.empty()) return;
+    try {
+        const nlohmann::json j = nlohmann::json::parse(raw);
+        if (!j.contains("items") || !j.at("items").is_array()) return;
+        netApps_.reserve(j.at("items").size());
+        for (const auto& x : j.at("items")) {
+            NetAppRow r;
+            r.name = x.value("name", std::string());
+            r.path = x.value("path", std::string());
+            r.publisher = x.value("publisher", std::string());
+            r.running = x.value("running", false);
+            if (!r.path.empty()) netApps_.push_back(std::move(r));
+        }
+    } catch (...) {
+    }
+}
+
+void App::DoSetNetPolicy(const std::string& path, bool enabled, bool allowLan, bool allowInternet,
+                         const std::vector<NetIpRow>& ips) {
+    if (path.empty()) {
+        Toast(TR("程序路径为空"));
+        return;
+    }
+    if (remote_ && !client_.Connected()) {
+        Toast(TR("后台服务未连接"));
+        return;
+    }
+    if (remote_) {
+        nlohmann::json j;
+        j["cmd"] = "set_net_policy";
+        j["req"] = ++reqSeq_;
+        j["path"] = path;
+        j["enabled"] = enabled;
+        j["allowLan"] = allowLan;
+        j["allowInternet"] = allowInternet;
+        nlohmann::json arr = nlohmann::json::array();
+        for (const NetIpRow& r : ips) arr.push_back(nlohmann::json({ { "ip", r.ip }, { "allow", r.allow } }));
+        j["ips"] = std::move(arr);
+        SendCmd(j.dump());
+    } else if (runtime_) {
+        std::vector<PolicyIpRule> rules;
+        rules.reserve(ips.size());
+        for (const NetIpRow& r : ips) {
+            PolicyIpRule pr;
+            pr.ip = r.ip;
+            pr.allow = r.allow;
+            rules.push_back(std::move(pr));
+        }
+        std::string msg;
+        const bool ok = runtime_->SetNetPolicy(path, enabled, allowLan, allowInternet, rules, &msg);
+        Toast(ok ? (std::string(TR("联网策略已保存")) + (msg.empty() ? std::string() : " · " + msg))
+                 : std::string(TR("联网策略保存失败：")) + msg);
+    }
+    netPoliciesTick_ = 0;
+    netAppsTick_ = 0;
+    lastModelTick_ = 0;
+}
+
+void App::DoRemoveNetPolicy(const std::string& path) {
+    if (remote_ && !client_.Connected()) {
+        Toast(TR("后台服务未连接"));
+        return;
+    }
+    if (remote_) {
+        nlohmann::json j;
+        j["cmd"] = "remove_net_policy";
+        j["req"] = ++reqSeq_;
+        j["path"] = path;
+        SendCmd(j.dump());
+    } else if (runtime_) {
+        std::string msg;
+        runtime_->RemoveNetPolicy(path, &msg);
+        Toast(TR("已恢复默认联网权限"));
+    }
+    netPoliciesTick_ = 0;
+    netAppsTick_ = 0;
+    lastModelTick_ = 0;
+}
+
+void App::OpenNetIpDialog(const std::string& path, const std::string& name, bool enabled, bool allowLan,
+                          bool allowInternet, const std::vector<NetIpRow>& ips) {
+    netModalOpen_ = true;
+    netModalPath_ = path;
+    netModalName_ = name.empty() ? path : name;
+    netModalEnabled_ = enabled;
+    netModalAllowLan_ = allowLan;
+    netModalAllowInternet_ = allowInternet;
+    netIps_ = ips;
+    netIpInput_.clear();
+    netIpAllow_ = true;
+    focusId_ = ui::kIdNetIpInput;
 }
 
 // ---------------- 定时 / 条件模式 ----------------
@@ -2464,7 +2658,8 @@ bool App::DrawDetailNav(Painter& p, float x, float y, float w, const std::string
         return true;
     }
     static const char* const kTitles[kPageCount] = { "概览", "统计", "应用", "IP",  "端口",
-                                                     "连接", "规则", "设置", "诊断", "域名" };
+                                                     "连接", "规则", "设置", "诊断", "域名",
+                                                     "联网控制", "历史" };
     const float ty = y + (32.0f - p.TextHeight(Font::Small)) * 0.5f;
     const float maxX = x + w - 190.0f;  // 右侧留给限速按钮
     float cx = x + bw + 12.0f;
@@ -2978,6 +3173,8 @@ std::string* App::FocusedText() {
     case ui::kIdSchedName: return &schedNameBuf_;
     case ui::kIdSchedStart: return &schedStartBuf_;
     case ui::kIdSchedEnd: return &schedEndBuf_;
+    case ui::kIdNetSearch: return &netSearch_;
+    case ui::kIdNetIpInput: return &netIpInput_;
     default: return nullptr;
     }
 }
@@ -3156,6 +3353,8 @@ void App::OnKey(int sdlKey, bool ctrl, bool shift) {
         else if (page_ == 7) sc = &setScroll_;
         else if (page_ == 8) sc = &diagScroll_;
         else if (page_ == 9) sc = &domainsScroll_;
+        else if (page_ == 10) sc = &netScroll_;
+        else if (page_ == 11) sc = &historyScroll_;
         if (sc) {
             if (sdlKey == SDLK_HOME) *sc = 0.0f;
             else if (sdlKey == SDLK_END) *sc = 1000000.0f;
@@ -3185,6 +3384,7 @@ void App::OnKey(int sdlKey, bool ctrl, bool shift) {
             if (limitOpen_) limitOpen_ = false;
             if (quotaOpen_) quotaOpen_ = false;
             if (schedOpen_) schedOpen_ = false;
+            if (netModalOpen_) netModalOpen_ = false;
         }
     }
 }
@@ -3578,6 +3778,21 @@ void App::DrawIcon(Painter& p, int which, float cx, float cy, Color c) {
         p.Line(cx - 5.2f, cy - 3.6f, cx + 5.2f, cy - 3.6f, 1.1f, c);
         p.Line(cx - 5.2f, cy + 3.6f, cx + 5.2f, cy + 3.6f, 1.1f, c);
         break;
+    case 10:
+        // 联网控制：盾牌内网络节点
+        p.StrokeRoundRect(cx - 6.5f, cy - 7.0f, 13.0f, 14.0f, 3.5f, 1.4f, c);
+        p.FillCircle(cx, cy, 1.8f, c);
+        p.Line(cx - 4.0f, cy, cx - 1.8f, cy, 1.1f, c);
+        p.Line(cx + 1.8f, cy, cx + 4.0f, cy, 1.1f, c);
+        p.Line(cx, cy - 4.0f, cx, cy - 1.8f, 1.1f, c);
+        p.Line(cx, cy + 1.8f, cx, cy + 4.0f, 1.1f, c);
+        break;
+    case 11:
+        // 历史：时钟 + 回环箭头
+        p.Ring(cx, cy, 7.2f, 1.4f, c);
+        p.Line(cx, cy - 4.2f, cx, cy, 1.4f, c);
+        p.Line(cx, cy, cx + 3.2f, cy + 1.8f, 1.4f, c);
+        break;
     default:
         for (int i = 0; i < 3; ++i) {
             const float y = cy - 5.0f + i * 5.0f;
@@ -3616,11 +3831,12 @@ void App::RenderSidebar(Painter& p, float w, float h) {
     p.DrawText(Font::Small, p.Fit(Font::Small, TR("流量与连接监视器"), ui::kSidebarW - 68.0f), 60.0f, 42.0f, kFaint);
 
     static const char* const kNav[kPageCount] = { "概览", "统计", "应用", "IP",  "端口",
-                                                  "连接", "规则", "设置", "诊断", "域名" };
+                                                  "连接", "规则", "设置", "诊断", "域名",
+                                                  "联网控制", "历史" };
     for (int i = 0; i < kPageCount; ++i) {
         const int pg = kNavOrder[i];
-        const float y = 90.0f + i * 44.0f;
-        const float x = 12.0f, ww = ui::kSidebarW - 24.0f, hh = 38.0f;
+        const float y = 84.0f + i * 38.0f;
+        const float x = 12.0f, ww = ui::kSidebarW - 24.0f, hh = 34.0f;
         // 先处理点击再取 active：点击当帧就切页并立即高亮，不等下一次重绘。
         if (Clickable(ui::kIdNav + i, x, y, ww, hh)) {
             SwitchPage(pg);
@@ -3660,9 +3876,10 @@ void App::RenderSidebar(Painter& p, float w, float h) {
 void App::RenderHeader(Painter& p, float x, float w, float h) {
     (void)h;
     static const char* const kTitle[kPageCount] = { "概览", "统计", "应用", "IP",  "端口",
-                                                    "连接", "规则", "设置", "诊断", "域名" };
+                                                    "连接", "规则", "设置", "诊断", "域名",
+                                                    "联网控制", "历史" };
     static const char* const kSub[kPageCount] = {
-        "实时流量、速率与连接概况",
+        "实时流量、速率与连接概览",
         "协议、端口与流量构成分析",
         "按应用统计的收发流量、端口与连接",
         "按目标地址统计的流量与端口",
@@ -3672,6 +3889,8 @@ void App::RenderHeader(Painter& p, float x, float w, float h) {
         "后台服务、流量解析、启动项与规则导入导出",
         "运行自检、后端/采集/历史库状态与数据路径",
         "按完整域名 / 主域名 / 顶级域名聚合的流量与 IP",
+        "按程序设置局域网、互联网与特定 IP 联网权限",
+        "长期历史趋势、每日明细与数据库治理",
     };
     const int tipPage = (page_ >= 0 && page_ < kPageCount) ? page_ : 7;
     p.DrawText(Font::Title, TR(kTitle[tipPage]), x, 20.0f, kText);
@@ -3852,7 +4071,7 @@ void App::Render(Painter* p, float w, float h) {
     tipKind_ = 0;  // 每帧由列表页的悬浮单元格重新设置
     switch (page_) {
     case 0: RenderOverview(*p, x0, contentY_, cw, ch); break;
-    case 1: RenderStats(*p, x0, contentY_, cw, ch); break;
+    case 1: RenderStatsV2(*p, x0, contentY_, cw, ch); break;
     case 2:
         if (detailKind_ == 1) RenderAppDetail(*p, x0, contentY_, cw - 16.0f, ch);
         else RenderApps(*p, x0, contentY_, cw, ch);
@@ -3870,6 +4089,8 @@ void App::Render(Painter* p, float w, float h) {
     case 7: RenderSettings(*p, x0, contentY_, cw, ch); break;
     case 8: RenderDiagnostics(*p, x0, contentY_, cw, ch); break;
     case 9: RenderDomains(*p, x0, contentY_, cw, ch); break;
+    case 10: RenderNetControl(*p, x0, contentY_, cw, ch); break;
+    case 11: RenderHistory(*p, x0, contentY_, cw, ch); break;
     default: RenderSettings(*p, x0, contentY_, cw, ch); break;
     }
 
@@ -3890,6 +4111,7 @@ void App::Render(Painter* p, float w, float h) {
     RenderLimitModal(*p, w, h);
     RenderQuotaModal(*p, w, h);
     RenderSchedModal(*p, w, h);
+    RenderNetModal(*p, w, h);
     RenderContextMenu(*p, w, h);
     RenderPromptModal(*p, w, h);
     RenderPalette(*p, w, h);

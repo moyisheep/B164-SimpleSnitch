@@ -26,6 +26,7 @@
 #include "ring.h"
 #include "runtime.h"
 #include "win_acl.h"
+#include "win_apps.h"
 #include "win_netenv.h"
 #include "win_pe.h"
 
@@ -452,6 +453,55 @@ private:
                 reply("quota", ok, msg);
             } else if (cmd == "get_quotas") {
                 replyJson(rt->QuotasJson());
+            } else if (cmd == "set_net_policy") {
+                std::string msg;
+                const std::string path = j.value("path", std::string());
+                const bool enabled = j.value("enabled", true);
+                const bool allowLan = j.value("allowLan", true);
+                const bool allowInternet = j.value("allowInternet", true);
+                std::vector<PolicyIpRule> ips;
+                if (j.contains("ips") && j["ips"].is_array()) {
+                    for (const auto& x : j["ips"]) {
+                        if (!x.is_object()) continue;
+                        PolicyIpRule r;
+                        r.ip = x.value("ip", std::string());
+                        r.allow = x.value("allow", true);
+                        ips.push_back(std::move(r));
+                    }
+                }
+                const bool ok = rt->SetNetPolicy(path, enabled, allowLan, allowInternet, ips, &msg);
+                audit("path=" + path + " enabled=" + (enabled ? "1" : "0") +
+                      " lan=" + (allowLan ? "1" : "0") + " inet=" + (allowInternet ? "1" : "0") +
+                      " ips=" + std::to_string(ips.size()) + (ok ? " ok" : " fail " + msg));
+                reply("netPolicy", ok, msg);
+            } else if (cmd == "remove_net_policy") {
+                std::string msg;
+                const std::string path = j.value("path", std::string());
+                const bool ok = rt->RemoveNetPolicy(path, &msg);
+                audit("path=" + path + (ok ? " ok" : " fail " + msg));
+                reply("netPolicy", ok, msg);
+            } else if (cmd == "get_net_policies") {
+                replyJson(rt->NetPoliciesJson());
+            } else if (cmd == "replace_net_policies") {
+                std::string err;
+                const std::string pj = j.value("json", std::string());
+                const bool ok = rt->ReplaceNetPoliciesJson(pj, &err);
+                audit(std::string("bytes=") + std::to_string(pj.size()) + (ok ? " ok" : " fail " + err));
+                reply("netPolicy", ok, err);
+            } else if (cmd == "list_apps") {
+                nlohmann::json r;
+                r["req"] = req;
+                r["kind"] = "apps";
+                r["ok"] = true;
+                nlohmann::json items = nlohmann::json::array();
+                for (const InstalledApp& a : EnumerateApps()) {
+                    items.push_back(nlohmann::json({ { "name", a.name },
+                                                     { "path", a.path },
+                                                     { "publisher", a.publisher },
+                                                     { "running", a.running } }));
+                }
+                r["items"] = std::move(items);
+                pendingReplies_.push_back(r.dump());
             } else if (cmd == "get_schedules") {
                 replyJson(rt->SchedulesJson());
             } else if (cmd == "set_schedules") {

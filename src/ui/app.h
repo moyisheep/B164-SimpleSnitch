@@ -288,6 +288,20 @@ private:
         int net = 0;                // 0=不限 1=有线 2=无线 3=VPN
         bool active = false;        // 当前是否命中
     };
+    // 联网控制页：已安装/运行程序 + 按程序联网策略
+    struct NetAppRow {
+        std::string name, path, publisher;
+        bool running = false;
+    };
+    struct NetIpRow {
+        std::string ip;
+        bool allow = true;
+    };
+    struct NetPolicyRow {
+        std::string path;
+        bool enabled = true, allowLan = true, allowInternet = true;
+        std::vector<NetIpRow> ips;
+    };
     // 列宽记忆：按「列排序键」记录用户拖拽后的宽度（0=未覆盖，用默认布局）。
     struct ColWidthTable {
         int key[12] = {};
@@ -407,6 +421,20 @@ private:
     void ApplySchedulesJson(const std::string& raw);
     void PushSchedules();
     void OpenSchedDialog(int index);
+    // 联网控制（远程 get_net_policies / set_net_policy / list_apps；本地 runtime_ + EnumerateApps）
+    void DoGetNetPolicies();
+    void ApplyNetPoliciesJson(const std::string& raw);
+    void DoGetNetApps();
+    void ApplyNetAppsJson(const std::string& raw);
+    void DoSetNetPolicy(const std::string& path, bool enabled, bool allowLan, bool allowInternet,
+                        const std::vector<NetIpRow>& ips);
+    void DoRemoveNetPolicy(const std::string& path);
+    void OpenNetIpDialog(const std::string& path, const std::string& name, bool enabled, bool allowLan,
+                         bool allowInternet, const std::vector<NetIpRow>& ips);
+    void RenderNetControl(Painter& p, float x, float y, float w, float h);
+    void RenderNetModal(Painter& p, float w, float h);
+    // 历史数据页：长期历史趋势、每日明细与数据库治理
+    void RenderHistory(Painter& p, float x, float y, float w, float h);
     // 列宽拖拽与记忆（四张表共用）
     void FitCols(ColWidthTable& t, int n, const int* keys, float* cw, float inner, int flex);
     bool DragCols(ColWidthTable& t, int tableId, int n, const int* keys, const float* colX, const float* cw,
@@ -480,6 +508,7 @@ private:
     void RenderModePopup(Painter& p, float x, float y, float w);
     void RenderOverview(Painter& p, float x, float y, float w, float h);
     void RenderStats(Painter& p, float x, float y, float w, float h);
+    void RenderStatsV2(Painter& p, float x, float y, float w, float h);
     void RenderApps(Painter& p, float x, float y, float w, float h);
     void RenderAppDetail(Painter& p, float x, float y, float w, float h);
     void RenderTargets(Painter& p, float x, float y, float w, float h);
@@ -727,6 +756,22 @@ private:
     int schedNet_ = 0;
     bool schedEnabled_ = true;
     std::string schedNameBuf_, schedStartBuf_, schedEndBuf_;
+    // 联网控制页状态
+    std::vector<NetAppRow> netApps_;
+    std::vector<NetPolicyRow> netPolicies_;
+    std::string netSearch_, netMsg_;
+    float netScroll_ = 0.0f;
+    std::uint64_t netAppsTick_ = 0, netPoliciesTick_ = 0;
+    int netReq_ = 0;
+    bool netAppsLoaded_ = false;
+    bool netModalOpen_ = false;
+    std::string netModalPath_, netModalName_;
+    bool netModalEnabled_ = true, netModalAllowLan_ = true, netModalAllowInternet_ = true;
+    std::vector<NetIpRow> netIps_;
+    std::string netIpInput_;
+    bool netIpAllow_ = true;
+    // 历史页状态
+    float historyScroll_ = 0.0f;
     // 列宽记忆 + 拖拽状态
     ColWidthTable colApps_, colIps_, colPorts_, colConns_, colDomains_;
     int dragTable_ = 0;

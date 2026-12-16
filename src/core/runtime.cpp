@@ -281,6 +281,7 @@ bool Runtime::StartBackend() {
     if (backendStarted_) {
         SyncBackendPolicy();
         PushDenyRules();
+        SyncNetPolicyFilters();
     }
     if (!backendStarted_) SSN_LOGW("backend unavailable state=%s", ToString(st));
     return backendStarted_;
@@ -326,6 +327,7 @@ void Runtime::ApplyConfig() {
     engine_.SetPendingCap(cfg_.pendingCap);
     Log::Get().SetLevel(static_cast<LogLevel>(cfg_.minLogLevel));
     SyncBackendPolicy();
+    SyncNetPolicyFilters();
 }
 
 void Runtime::PushDenyRules() {
@@ -915,6 +917,257 @@ std::string Runtime::QuotasJson() const {
     j["items"] = items;
     // 非法 UTF-8（客户端传来的坏字节）不能让它抛异常：否则 get_quotas 永远不回包。
     return j.dump(-1, ' ', false, nlohmann::json::error_handler_t::replace);
+}
+
+std::string Runtime::NetPoliciesJson() const {
+    nlohmann::json j;
+    j["ok"] = true;
+    j["kind"] = "netPolicies";
+    nlohmann::json items = nlohmann::json::array();
+    for (const AppNetPolicy& p : cfg_.netPolicies) {
+        nlohmann::json x;
+        x["path"] = p.path;
+        x["enabled"] = p.enabled;
+        x["allowLan"] = p.allowLan;
+        x["allowInternet"] = p.allowInternet;
+        x["updated"] = p.updated;
+        nlohmann::json ips = nlohmann::json::array();
+        for (const PolicyIpRule& r : p.ips)
+            ips.push_back(nlohmann::json({ { "ip", r.ip }, { "allow", r.allow } }));
+        x["ips"] = std::move(ips);
+        items.push_back(std::move(x));
+    }
+    j["items"] = items;
+    return j.dump(-1, ' ', false, nlohmann::json::error_handler_t::replace);
+}
+
+void Runtime::SyncNetPolicyFilters() {
+    if (!backend_) return;
+    std::vector<NetPolicyFilter> specs;
+    const std::int64_t nowSec = static_cast<std::int64_t>(std::time(nullptr));
+    for (std::size_t pi = 0; pi < cfg_.netPolicies.size(); ++pi) {
+        const AppNetPolicy& p = cfg_.netPolicies[pi];
+        if (p.path.empty()) continue;
+        const std::string low = LowerKey(p.path);
+        const std::string base = "n|" + std::to_string(pi) + "|" + low + "|";
+        auto addAny = [&](bool v6, bool allow, int priority) {
+            NetPolicyFilter f;
+            f.key = base + (v6 ? "v6" : "v4") + "|any|" + (allow ? "a" : "d") + "|" +
+                    std::to_string(priority);
+            f.appPath = p.path;
+            f.v6 = v6;
+            f.prefix = -1;
+            f.allow = allow;
+            f.priority = priority;
+            specs.push_back(std::move(f));
+        };
+        auto addAddr = [&](const PolicyAddr& a, bool allow, int priority, const std::string& tag) {
+            NetPolicyFilter f;
+            f.key = base + (a.v6 ? "v6" : "v4") + "|" + tag + "|" + (allow ? "a" : "d") + "|" +
+                    std::to_string(priority);
+            f.appPath = p.path;
+            f.v6 = a.v6;
+            std::memcpy(f.addr, a.b, 16);
+            f.prefix = a.prefix;
+            f.allow = allow;
+            f.priority = priority;
+            specs.push_back(std::move(f));
+        };
+        if (!p.enabled) {
+            // 总开关关闭：完全断网，忽略特定 IP 例外。
+            addAny(false, false, 0);
+            addAny(true, false, 0);
+            continue;
+        }
+        if (!p.allowLan && !p.allowInternet) {
+            addAny(false, false, 0);
+            addAny(true, false, 0);
+        } else if (!p.allowInternet && p.allowLan) {
+            addAny(false, false, 0);
+            addAny(true, false, 0);
+            std::size_t li = 0;
+            for (const PolicyAddr& a : LanRanges()) {
+                addAddr(a, true, 1, "lan" + std::to_string(li++));
+            }
+        } else if (p.allowInternet && !p.allowLan) {
+            std::size_t li = 0;
+            for (const PolicyAddr& a : LanRanges()) {
+                addAddr(a, false, 0, "lan" + std::to_string(li++));
+            }
+        }
+        std::size_t ii = 0;
+        for (const PolicyIpRule& r : p.ips) {
+            PolicyAddr a;
+            if (!ParsePolicyAddr(r.ip, &a)) continue;
+            addAddr(a, r.allow, r.allow ? 3 : 2, "ip" + std::to_string(ii++));
+        }
+    }
+    backend_->SyncNetPolicies(specs);
+}
+
+bool Runtime::SetNetPolicy(const std::string& pathIn, bool enabled, bool allowLan,
+                           bool allowInternet, const std::vector<PolicyIpRule>& ipsIn,
+                           std::string* msg) {
+    const std::string raw = TrimPathText(pathIn);
+    if (raw.empty()) {
+        if (msg) *msg = "程序路径为空";
+        return false;
+    }
+    if (ipsIn.size() > kMaxPolicyIps) {
+        if (msg) *msg = "特定 IP 规则过多（最多 32 条）";
+        return false;
+    }
+    std::vector<PolicyIpRule> ips;
+    ips.reserve(ipsIn.size());
+    for (const PolicyIpRule& r : ipsIn) {
+        const std::string t = TrimPathText(r.ip);
+        PolicyAddr a;
+        if (t.empty() || !ParsePolicyAddr(t, &a)) {
+            if (msg) *msg = "IP 或网段格式非法：" + t;
+            return false;
+        }
+        PolicyIpRule nr;
+        nr.ip = t;
+        nr.allow = r.allow;
+        ips.push_back(std::move(nr));
+    }
+    const std::string low = LowerKey(raw);
+    const bool isDefault = enabled && allowLan && allowInternet && ips.empty();
+    for (auto it = cfg_.netPolicies.begin(); it != cfg_.netPolicies.end(); ++it) {
+        if (LowerKey(it->path) != low) continue;
+        if (isDefault) {
+            cfg_.netPolicies.erase(it);
+            cfgDirty_ = true;
+            SyncNetPolicyFilters();
+            AppendAudit(paths_, "netPolicy", "remove path=" + raw);
+            if (msg) *msg = "已删除联网策略";
+            return true;
+        }
+        it->path = raw;
+        it->enabled = enabled;
+        it->allowLan = allowLan;
+        it->allowInternet = allowInternet;
+        it->ips = std::move(ips);
+        it->updated = static_cast<std::int64_t>(std::time(nullptr));
+        cfgDirty_ = true;
+        SyncNetPolicyFilters();
+        AppendAudit(paths_, "netPolicy", "update path=" + raw);
+        if (msg) *msg = "联网策略已保存";
+        return true;
+    }
+    if (isDefault) {
+        if (msg) *msg = "联网策略已恢复默认";
+        return true;
+    }
+    if (cfg_.netPolicies.size() >= kMaxNetPolicies) {
+        if (msg) *msg = "联网策略条目已满（最多 256 条）";
+        return false;
+    }
+    AppNetPolicy p;
+    p.path = raw;
+    p.enabled = enabled;
+    p.allowLan = allowLan;
+    p.allowInternet = allowInternet;
+    p.ips = std::move(ips);
+    p.updated = static_cast<std::int64_t>(std::time(nullptr));
+    cfg_.netPolicies.push_back(std::move(p));
+    cfgDirty_ = true;
+    SyncNetPolicyFilters();
+    AppendAudit(paths_, "netPolicy", "add path=" + raw);
+    SSN_LOGI("net policy set enabled=%d lan=%d internet=%d", enabled ? 1 : 0, allowLan ? 1 : 0,
+             allowInternet ? 1 : 0);
+    if (msg) *msg = "联网策略已保存";
+    return true;
+}
+
+bool Runtime::RemoveNetPolicy(const std::string& path, std::string* msg) {
+    const std::string low = LowerKey(TrimPathText(path));
+    if (low.empty()) {
+        if (msg) *msg = "程序路径为空";
+        return false;
+    }
+    for (auto it = cfg_.netPolicies.begin(); it != cfg_.netPolicies.end(); ++it) {
+        if (LowerKey(it->path) != low) continue;
+        cfg_.netPolicies.erase(it);
+        cfgDirty_ = true;
+        SyncNetPolicyFilters();
+        AppendAudit(paths_, "netPolicy", "remove path=" + path);
+        if (msg) *msg = "已删除联网策略";
+        return true;
+    }
+    if (msg) *msg = "未找到该程序的联网策略";
+    return true;
+}
+
+bool Runtime::ReplaceNetPoliciesJson(const std::string& json, std::string* err) {
+    nlohmann::json root;
+    try {
+        root = nlohmann::json::parse(json);
+    } catch (const std::exception& e) {
+        if (err) *err = std::string("json parse: ") + e.what();
+        return false;
+    }
+    const nlohmann::json* arr = nullptr;
+    if (root.is_array()) {
+        arr = &root;
+    } else if (root.is_object() && root.contains("items") && root["items"].is_array()) {
+        arr = &root["items"];
+    } else {
+        if (err) *err = "缺少 items 数组";
+        return false;
+    }
+    std::vector<AppNetPolicy> out;
+    std::size_t skipped = 0;
+    for (const auto& x : *arr) {
+        if (!x.is_object()) {
+            ++skipped;
+            continue;
+        }
+        if (out.size() >= kMaxNetPolicies) {
+            ++skipped;
+            continue;
+        }
+        AppNetPolicy p;
+        p.path = x.contains("path") && x["path"].is_string() ? x["path"].get<std::string>() : std::string();
+        p.enabled = x.contains("enabled") && x["enabled"].is_boolean() ? x["enabled"].get<bool>() : true;
+        p.allowLan = x.contains("allowLan") && x["allowLan"].is_boolean() ? x["allowLan"].get<bool>() : true;
+        p.allowInternet = x.contains("allowInternet") && x["allowInternet"].is_boolean()
+                              ? x["allowInternet"].get<bool>()
+                              : true;
+        p.updated = x.contains("updated") && x["updated"].is_number()
+                        ? x["updated"].get<std::int64_t>()
+                        : static_cast<std::int64_t>(std::time(nullptr));
+        if (x.contains("ips") && x["ips"].is_array()) {
+            for (const auto& rj : x["ips"]) {
+                if (!rj.is_object()) continue;
+                if (p.ips.size() >= kMaxPolicyIps) break;
+                PolicyIpRule r;
+                r.ip = rj.contains("ip") && rj["ip"].is_string() ? rj["ip"].get<std::string>() : std::string();
+                r.allow = rj.contains("allow") && rj["allow"].is_boolean() ? rj["allow"].get<bool>() : true;
+                PolicyAddr a;
+                if (r.ip.empty() || !ParsePolicyAddr(r.ip, &a)) continue;
+                p.ips.push_back(std::move(r));
+            }
+        }
+        if (p.path.empty()) {
+            ++skipped;
+            continue;
+        }
+        out.push_back(std::move(p));
+    }
+    cfg_.netPolicies = std::move(out);
+    cfg_.Clamp();
+    cfgDirty_ = true;
+    SyncNetPolicyFilters();
+    AppendAudit(paths_, "netPolicy",
+                "replace count=" + std::to_string(cfg_.netPolicies.size()) +
+                    " skipped=" + std::to_string(skipped));
+    SSN_LOGI("net policies replaced: %zu (skipped %zu)", cfg_.netPolicies.size(), skipped);
+    if (err) {
+        *err = "已保存 " + std::to_string(cfg_.netPolicies.size()) + " 条" +
+               (skipped ? "，跳过 " + std::to_string(skipped) + " 条" : std::string());
+    }
+    return true;
 }
 
 std::string Runtime::SchedulesJson() const {

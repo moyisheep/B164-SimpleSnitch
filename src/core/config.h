@@ -1,8 +1,10 @@
 #pragma once
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
+#include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <string>
@@ -71,6 +73,90 @@ struct Schedule {
     int netEnv = 0;                  // 0=不限 1=有线 2=无线 3=VPN（取 kNetEnv*）
 };
 
+// ---- 联网控制：按程序的联网权限策略 ----
+// 特定 IP / 网段例外：allow=true 放行，false 拒绝；优先级高于局域网/互联网开关。
+struct PolicyIpRule {
+    std::string ip;     // IP 或 CIDR 文本（1.2.3.4 / 10.0.0.0/8 / 2001:db8::/32）
+    bool allow = true;
+};
+
+// 一个程序的联网权限：总开关 + 局域网 + 互联网 + 特定 IP 例外。
+// 全默认（开 + 局域网 + 互联网 + 无例外）等于没有策略，不落库、不下发 filter。
+struct AppNetPolicy {
+    std::string path;          // 程序完整路径（保留原始大小写，用于生成 WFP appId）
+    bool enabled = true;       // 总开关：关 = 该程序完全断网
+    bool allowLan = true;      // 局域网（内网网段）
+    bool allowInternet = true; // 互联网
+    std::vector<PolicyIpRule> ips;  // 特定 IP 例外（最多 kMaxPolicyIps 条）
+    std::int64_t updated = 0;  // unix 秒
+};
+
+constexpr std::size_t kMaxNetPolicies = 256;
+constexpr std::size_t kMaxPolicyIps = 32;
+
+// 策略用的地址/网段：v4/v6 统一成 16 字节网络序 + 前缀长度（v4 为 0..32，v6 为 0..128）。
+// 主机位已按前缀清零，掩码比较不受写法影响。
+struct PolicyAddr {
+    bool v6 = false;
+    std::uint8_t b[16] = { 0 };
+    int prefix = 0;
+};
+
+// 解析 IP 或 CIDR 文本；非法返回 false（调用方据此拒绝用户输入）。
+inline bool ParsePolicyAddr(const std::string& text, PolicyAddr* out) {
+    if (out == nullptr) return false;
+    std::string s;
+    for (char c : text) {
+        if (c == ' ' || c == '\t' || c == '\r' || c == '\n') continue;
+        s.push_back(c);
+    }
+    if (s.empty() || s.size() > 64) return false;
+    int prefix = -1;
+    const std::size_t slash = s.find('/');
+    if (slash != std::string::npos) {
+        const std::string ps = s.substr(slash + 1);
+        if (ps.empty() || ps.size() > 3) return false;
+        int v = 0;
+        for (char c : ps) {
+            if (c < '0' || c > '9') return false;
+            v = v * 10 + (c - '0');
+        }
+        prefix = v;
+        s.erase(slash);
+    }
+    IpAddr a;
+    if (!ParseIp(s, &a)) return false;
+    const int maxPrefix = a.v6 ? 128 : 32;
+    if (prefix < 0) prefix = maxPrefix;
+    if (prefix > maxPrefix) return false;
+    PolicyAddr r;
+    r.v6 = a.v6 != 0;
+    std::memcpy(r.b, a.b, 16);
+    const int full = prefix / 8;
+    const int rem = prefix % 8;
+    for (int i = full + (rem != 0 ? 1 : 0); i < 16; ++i) r.b[i] = 0;
+    if (rem != 0) r.b[full] = static_cast<std::uint8_t>(r.b[full] & (0xFFu << (8 - rem)));
+    r.prefix = prefix;
+    *out = r;
+    return true;
+}
+
+// 「局域网」范围：私网 + 回环 + 链路本地（含 IPv6 对应段）。
+inline const std::vector<PolicyAddr>& LanRanges() {
+    static const std::vector<PolicyAddr> kRanges = [] {
+        std::vector<PolicyAddr> v;
+        const char* const texts[] = { "10.0.0.0/8",     "172.16.0.0/12",  "192.168.0.0/16",
+                                      "127.0.0.0/8",    "169.254.0.0/16", "::1/128",
+                                      "fc00::/7",       "fe80::/10" };
+        for (const char* t : texts) {
+            PolicyAddr a;
+            if (ParsePolicyAddr(t, &a)) v.push_back(a);
+        }
+        return v;
+    }();
+    return kRanges;
+}
+
 constexpr std::size_t kMaxQuotas = 64;
 constexpr std::size_t kMaxSchedules = 16;
 constexpr std::uint64_t kQuotaBytesMax = 1099511627776ull;  // 1 TiB
@@ -128,6 +214,7 @@ struct Config {
     std::vector<PortLimit> portLimits;      // 远端端口限速表（最多 64 条）
     std::vector<Quota> quotas;              // 流量配额表（最多 64 条）
     std::vector<Schedule> schedules;        // 定时/条件模式规则（最多 16 条）
+    std::vector<AppNetPolicy> netPolicies;  // 联网控制策略表（最多 kMaxNetPolicies 条）
     bool dbAutoCompress = true;             // 自动压缩历史数据库（只回收空闲页，不删除数据）
     bool perfLog = true;                    // 每 10 秒输出一条 perf[10s] 性能日志（日志已按大小轮转）
 
@@ -177,6 +264,45 @@ struct Config {
             if (s.startMin > 1439u) s.startMin = 1439u;
             if (s.endMin > 1439u) s.endMin = 1439u;
             if (s.netEnv < 0 || s.netEnv > 3) s.netEnv = 0;
+        }
+        if (netPolicies.size() > kMaxNetPolicies) netPolicies.resize(kMaxNetPolicies);
+        for (AppNetPolicy& p : netPolicies) {
+            SanitizeUtf8(p.path, 2048);
+            if (p.ips.size() > kMaxPolicyIps) p.ips.resize(kMaxPolicyIps);
+            std::vector<PolicyIpRule> keepIps;
+            keepIps.reserve(p.ips.size());
+            for (PolicyIpRule& r : p.ips) {
+                PolicyAddr a;
+                if (!ParsePolicyAddr(r.ip, &a)) continue;
+                keepIps.push_back(std::move(r));
+            }
+            p.ips.swap(keepIps);
+        }
+        {
+            std::vector<AppNetPolicy> keep;
+            keep.reserve(netPolicies.size());
+            for (AppNetPolicy& p : netPolicies) {
+                if (p.path.empty()) continue;
+                if (p.enabled && p.allowLan && p.allowInternet && p.ips.empty()) continue;
+                bool merged = false;
+                for (AppNetPolicy& q : keep) {
+                    if (q.path.size() != p.path.size()) continue;
+                    bool same = true;
+                    for (std::size_t i = 0; i < p.path.size(); ++i) {
+                        unsigned char a = static_cast<unsigned char>(p.path[i]);
+                        unsigned char b = static_cast<unsigned char>(q.path[i]);
+                        if (a >= 'A' && a <= 'Z') a = static_cast<unsigned char>(a - 'A' + 'a');
+                        if (b >= 'A' && b <= 'Z') b = static_cast<unsigned char>(b - 'A' + 'a');
+                        if (a != b) { same = false; break; }
+                    }
+                    if (!same) continue;
+                    if (p.updated >= q.updated) q = p;
+                    merged = true;
+                    break;
+                }
+                if (!merged) keep.push_back(std::move(p));
+            }
+            netPolicies.swap(keep);
         }
     }
 };

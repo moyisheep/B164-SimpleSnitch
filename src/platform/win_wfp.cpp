@@ -270,6 +270,8 @@ BackendState WfpBackend::Start(const RuleTable* table, Ring<FlowEvent>* flows,
     {
         std::lock_guard<std::mutex> lk(mu_);
         apps_.clear();
+        netPolicies_.clear();
+        policyByFilter_.clear();
         procCache_.Clear();
         err_.clear();
         g4_ = g6_ = 0;
@@ -303,6 +305,7 @@ void WfpBackend::Stop() {
     if (engine_ != nullptr) {
         PurgeFiltersLocked();  // 删兜底块 + 逐程序 filter、释放 blob，双保险防泄漏
         ClearPacingLocked();
+        ClearNetPoliciesLocked();
         FnEngineClose engClose = reinterpret_cast<FnEngineClose>(Fn(kFnEngineClose));
         engClose(static_cast<HANDLE>(engine_));
         engine_ = nullptr;

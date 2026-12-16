@@ -95,7 +95,9 @@ public:
     void OnRulesChanged() override;
     // 应用 / 目标 / 端口限速节流：按条件集合增量挂/摘 BLOCK filter（事件只丢弃不记账）。
     void SyncPacing(const std::vector<PaceSpec>& specs) override;
+    void SyncNetPolicies(const std::vector<NetPolicyFilter>& filters) override;
     void ClearPacingLocked();
+    void ClearNetPoliciesLocked();
     // 严格模式（Ask/Deny 全拦）才挂无条件兜底块；默认关，否则默认拒绝会直接断网。
     void SetObserveOnly(bool on) { observeOnly_.store(on ? 1 : 0, std::memory_order_relaxed); }
     bool IsAvailable() const { return available_.load(std::memory_order_relaxed); }
@@ -129,6 +131,8 @@ private:
     // 限速节流专用：PERMIT sublayer + 高权重 BLOCK，可按远端端口/远端地址附加条件。
     bool AddPaceFilterLocked(AppEnt& e, bool v4, std::uint16_t rport, const IpAddr& raddr,
                              std::uint64_t* idOut);
+    bool AddPolicyFilterLocked(AppEnt& e, bool v4, int prefix, const std::uint8_t* addr, bool allow,
+                               int priority, std::uint64_t* idOut);
     void DelFilterLocked(std::uint64_t id);
     bool InstallDefaultBlockLocked();
     void RemoveDefaultBlockLocked();
@@ -139,6 +143,8 @@ private:
     std::unordered_map<std::string, AppEnt> denies_;  // 黑名单条目（按路径字符串）
     std::unordered_map<std::string, AppEnt> pacing_;  // 限速节流条目（按路径字符串）
     std::unordered_map<std::uint64_t, std::string> paceByFilter_;  // filterId -> 节流程序路径
+    std::unordered_map<std::string, AppEnt> netPolicies_;  // 联网控制策略条目（按过滤条件 key）
+    std::unordered_map<std::uint64_t, std::string> policyByFilter_;  // filterId -> 策略 key
     // 黑名单 BLOCK filter 的命中记账：此前只认兜底块的 filterId，黑名单模式（默认）下
     // 被拦连接完全不进统计。按 filterId 反查程序路径，短窗口聚合后入环（denied=true）。
     // mutable：Info() 是 const 接口，顺带把聚合窗口内剩余次数补记进统计。

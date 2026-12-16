@@ -45,6 +45,8 @@ ss_add_test(test_rules
   "${SS_ROOT}/src/core/engine.cpp"
   "${SS_ROOT}/src/core/transfer.cpp"
   "${SS_ROOT}/src/core/store.cpp"
+  "${SS_ROOT}/src/core/traffic.cpp"
+  "${SS_ROOT}/src/net/etw_net.cpp"
   ${SS_TEST_CORE})
 
 ss_add_test(test_procinfo
@@ -56,3 +58,11 @@ target_link_libraries(test_procinfo PRIVATE iphlpapi wintrust crypt32 version)
 ss_add_test(test_pe
   "${CMAKE_CURRENT_SOURCE_DIR}/test_pe.cpp"
   "${SS_ROOT}/src/platform/win_pe.cpp")
+
+ss_add_test(test_netpolicy
+  "${CMAKE_CURRENT_SOURCE_DIR}/test_netpolicy.cpp"
+  "${SS_ROOT}/src/core/store.cpp"
+  "${SS_ROOT}/src/core/rules.cpp"
+  "${SS_ROOT}/src/core/traffic.cpp"
+  "${SS_ROOT}/src/net/etw_net.cpp"
+  ${SS_TEST_CORE})

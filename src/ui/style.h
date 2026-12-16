@@ -104,6 +104,20 @@ enum : int {
     kIdColDrag = 4699,
     // 详情页面包屑（+0 起点列表页，+1..8 各层详情）
     kIdCrumb = 4720,
+    // 联网控制页
+    kIdNetSearch = 5100,
+    kIdNetRefresh = 5101,
+    kIdNetModal = 5110,
+    kIdNetIpInput = 5111,
+    kIdNetIpAllow = 5112,   // +0 拒绝 +1 放行
+    kIdNetIpAdd = 5114,
+    kIdNetSave = 5115,
+    kIdNetCancel = 5116,
+    kIdNetRow = 5200,       // + row*8 + 0 总开关 1 局域网 2 互联网 3 特定IP 4 删除
+    kIdNetIpRow = 10000,    // + idx*2 + 0 放行/拒绝切换 + 1 删除
+    // 历史页
+    kIdHistCompact = 5600,
+    kIdHistExport = 5601,
 };
 
 }  // namespace ui

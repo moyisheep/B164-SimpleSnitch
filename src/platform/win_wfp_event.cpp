@@ -388,6 +388,70 @@ void WfpBackend::SyncDenies(const std::vector<std::string>& paths) {
     SyncDenyFilters(specs);
 }
 
+void WfpBackend::ClearNetPoliciesLocked() {
+    for (auto& kv : netPolicies_) {
+        DelFilterLocked(kv.second.id4);
+        DelFilterLocked(kv.second.id6);
+        FreeBlobLocked(kv.second);
+    }
+    netPolicies_.clear();
+    policyByFilter_.clear();
+}
+
+void WfpBackend::SyncNetPolicies(const std::vector<NetPolicyFilter>& filters) {
+    std::lock_guard<std::mutex> lk(mu_);
+    if (engine_ == nullptr) return;
+    std::unordered_map<std::string, int> want;
+    for (const NetPolicyFilter& f : filters) {
+        if (!f.key.empty()) want[f.key] = 1;
+    }
+    int removed = 0;
+    for (auto it = netPolicies_.begin(); it != netPolicies_.end();) {
+        if (want.count(it->first) != 0) {
+            ++it;
+            continue;
+        }
+        DelFilterLocked(it->second.id4);
+        DelFilterLocked(it->second.id6);
+        policyByFilter_.erase(it->second.id4);
+        policyByFilter_.erase(it->second.id6);
+        FreeBlobLocked(it->second);
+        it = netPolicies_.erase(it);
+        ++removed;
+    }
+    int added = 0;
+    for (const NetPolicyFilter& f : filters) {
+        if (f.key.empty() || netPolicies_.count(f.key) != 0) continue;
+        // 联网控制必须按程序下发；无条件拒绝会变成断网。
+        if (f.appPath.empty()) continue;
+        AppEnt e;
+        e.pathUtf8 = f.appPath;
+        e.wpath = Utf8ToWide(f.appPath);
+        if (!GetAppIdBlob(e)) continue;
+        const bool anyAddr = f.prefix < 0;
+        const bool want4 = anyAddr || !f.v6;
+        const bool want6 = anyAddr || f.v6;
+        bool ok4 = false, ok6 = false;
+        if (want4) ok4 = AddPolicyFilterLocked(e, true, anyAddr ? -1 : f.prefix, f.addr, f.allow,
+                                               f.priority, &e.id4);
+        if (want6) ok6 = AddPolicyFilterLocked(e, false, anyAddr ? -1 : f.prefix, f.addr, f.allow,
+                                               f.priority, &e.id6);
+        if (!ok4 && !ok6) {
+            FreeBlobLocked(e);
+            continue;
+        }
+        e.state = f.allow ? 1 : 2;
+        e.sinceMs = NowMs();
+        policyByFilter_[e.id4] = f.key;
+        if (e.id6 != 0) policyByFilter_[e.id6] = f.key;
+        netPolicies_.emplace(f.key, std::move(e));
+        ++added;
+    }
+    if (added > 0 || removed > 0)
+        SSN_LOGI("wfp net policies applied total=%zu added=%d removed=%d", netPolicies_.size(), added,
+                 removed);
+}
+
 void WfpBackend::ClearPacingLocked() {
     for (auto& kv : pacing_) {
         DelFilterLocked(kv.second.id4);

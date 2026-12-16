@@ -98,6 +98,13 @@ public:
     // {"ok":true,"kind":"quotas","items":[{kind,key,day,month,action,enabled,usedDay,usedMonth,state,hits}]}
     std::string QuotasJson() const;
 
+    // ---- 联网控制（按程序的局域网 / 互联网 / 特定 IP 权限）----
+    bool SetNetPolicy(const std::string& path, bool enabled, bool allowLan, bool allowInternet,
+                      const std::vector<PolicyIpRule>& ips, std::string* msg);
+    bool RemoveNetPolicy(const std::string& path, std::string* msg);
+    std::string NetPoliciesJson() const;
+    bool ReplaceNetPoliciesJson(const std::string& json, std::string* err);
+
     // ---- 定时 / 条件模式 ----
     // {"ok":true,"kind":"schedules","items":[{name,enabled,mode,days,start,end,net,active}]}
     std::string SchedulesJson() const;
@@ -144,6 +151,7 @@ private:
     void BindTokenToFlow(std::uint64_t token, const Flow& flow);
     void PublishRules();
     void PushDenyRules();
+    void SyncNetPolicyFilters();
     void MaybeSave(std::uint64_t now);
     void InjectDemo(std::uint64_t now);
     void ApplyPacing(std::uint64_t now);

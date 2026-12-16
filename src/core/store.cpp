@@ -272,6 +272,21 @@ std::string Store::ConfigJson(const Config& c) {
         sc.push_back(x);
     }
     j["schedules"] = sc;
+    json np = json::array();
+    for (const AppNetPolicy& p : c.netPolicies) {
+        json x;
+        x["path"] = p.path;
+        x["enabled"] = p.enabled;
+        x["allowLan"] = p.allowLan;
+        x["allowInternet"] = p.allowInternet;
+        x["updated"] = p.updated;
+        json ips = json::array();
+        for (const PolicyIpRule& r : p.ips)
+            ips.push_back(json({ { "ip", r.ip }, { "allow", r.allow } }));
+        x["ips"] = std::move(ips);
+        np.push_back(std::move(x));
+    }
+    j["netPolicies"] = std::move(np);
     j["dbAutoCompress"] = c.dbAutoCompress;
     return j.dump(2);
 }
@@ -364,6 +379,34 @@ bool Store::ConfigFromJson(const std::string& text, Config* c, std::string* err)
             s.endMin = static_cast<std::uint16_t>(en < 0 ? 0 : (en > 1439 ? 1439 : en));
             s.netEnv = JGet<int>(x, "net", 0);
             c->schedules.push_back(s);
+        }
+    }
+    c->netPolicies.clear();
+    if (j.contains("netPolicies") && j["netPolicies"].is_array()) {
+        for (const auto& x : j["netPolicies"]) {
+            if (!x.is_object()) continue;
+            if (c->netPolicies.size() >= kMaxNetPolicies) break;
+            AppNetPolicy p;
+            p.path = JStr(x, "path");
+            p.enabled = JGet<bool>(x, "enabled", true);
+            p.allowLan = JGet<bool>(x, "allowLan", true);
+            p.allowInternet = JGet<bool>(x, "allowInternet", true);
+            p.updated = JGet<std::int64_t>(x, "updated", 0);
+            if (x.contains("ips") && x["ips"].is_array()) {
+                for (const auto& rj : x["ips"]) {
+                    if (!rj.is_object()) continue;
+                    if (p.ips.size() >= kMaxPolicyIps) break;
+                    PolicyIpRule r;
+                    r.ip = JStr(rj, "ip");
+                    r.allow = JGet<bool>(rj, "allow", true);
+                    PolicyAddr a;
+                    if (r.ip.empty() || !ParsePolicyAddr(r.ip, &a)) continue;
+                    p.ips.push_back(std::move(r));
+                }
+            }
+            if (p.path.empty()) continue;
+            if (p.enabled && p.allowLan && p.allowInternet && p.ips.empty()) continue;
+            c->netPolicies.push_back(std::move(p));
         }
     }
     c->Clamp();

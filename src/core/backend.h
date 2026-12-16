@@ -48,6 +48,18 @@ struct PaceSpec {
     IpAddr raddr;             // 非零表示限定远端地址
 };
 
+// 联网控制策略：一条可下发的 WFP 过滤条件（程序 + 可选远端地址/网段）。
+// prefix < 0 表示不限定远端地址；priority 越大越优先（放行 > 拒绝 > 开关）。
+struct NetPolicyFilter {
+    std::string key;
+    std::string appPath;
+    bool v6 = false;
+    std::uint8_t addr[16] = { 0 };
+    int prefix = -1;  // <0 任意地址；v4 0..32；v6 0..128
+    bool allow = false;
+    int priority = 0;  // 0=开关基线 1=特定 IP 拒绝 2=特定 IP 放行
+};
+
 // 黑名单模式下的拒绝规则条件：应用（可选）+ 远端地址（可选）+ 远端端口（可选），三者可组合。
 // 三者全空表示无条件拒绝（不支持，调用方必须避免下发，否则会变成断网）。
 struct DenySpec {
@@ -87,6 +99,8 @@ public:
     virtual void OnRulesChanged() {}
     // 限速节流：暂时 BLOCK 指定条件（与黑名单独立，不记账），为空表示全部解除。
     virtual void SyncPacing(const std::vector<PaceSpec>& /*specs*/) {}
+    // 联网控制策略：按程序下发放行/拒绝 filter（优先级由 NetPolicyFilter::priority 决定）。
+    virtual void SyncNetPolicies(const std::vector<NetPolicyFilter>& /*filters*/) {}
 };
 
 // 后端不可用时的统一文案，UI 直接显示，不抛异常。
