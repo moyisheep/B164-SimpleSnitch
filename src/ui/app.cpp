@@ -975,7 +975,8 @@ void App::SortModel() {
         case 9: cmp = CmpNum(a.lastTick, b.lastTick); break;
         case 10: cmp = CmpNum(a.rxRate + a.txRate, b.rxRate + b.txRate); break;
         case 11: cmp = CmpNum(static_cast<int>(a.running), static_cast<int>(b.running)); break;
-        case 12: cmp = a.name.compare(b.name); break;
+        case 12: cmp = a.path.compare(b.path); break;
+        case 13: cmp = CmpNum(a.pid, b.pid); break;
         default: cmp = CmpNum(a.rx, b.rx); break;
         }
         return desc ? (cmp > 0) : (cmp < 0);
@@ -1275,16 +1276,34 @@ void App::LoadUiPrefs() {
             searchPorts_ = j.value("searchPorts", std::string());
             searchConns_ = j.value("searchConns", std::string());
             searchDomains_ = j.value("searchDomains", std::string());
-            appsSortCol_ = std::clamp(j.value("appsSortCol", appsSortCol_), 0, 12);
-            appsSortDesc_ = j.value("appsSortDesc", appsSortDesc_);
-            ipsSortCol_ = std::clamp(j.value("ipsSortCol", ipsSortCol_), 0, 12);
-            ipsSortDesc_ = j.value("ipsSortDesc", ipsSortDesc_);
-            connsSortCol_ = std::clamp(j.value("connsSortCol", connsSortCol_), 0, 7);
+            const int sortVer = j.value("sortVersion", 1);
+            if (sortVer >= 2) {
+                appsSortCol_ = std::clamp(j.value("appsSortCol", appsSortCol_), 0, 13);
+                appsSortDesc_ = j.value("appsSortDesc", appsSortDesc_);
+                ipsSortCol_ = std::clamp(j.value("ipsSortCol", ipsSortCol_), 0, 12);
+                ipsSortDesc_ = j.value("ipsSortDesc", ipsSortDesc_);
+                connsSortCol_ = std::clamp(j.value("connsSortCol", connsSortCol_), 0, 7);
+                connsSortDesc_ = j.value("connsSortDesc", connsSortDesc_);
+                portsSortCol_ = std::clamp(j.value("portsSortCol", portsSortCol_), 0, 9);
+                portsSortDesc_ = j.value("portsSortDesc", portsSortDesc_);
+            } else {
+                // 旧偏好迁移：默认改为按状态排序（活跃项在前），并清空旧列宽缓存。
+                appsSortCol_ = 11;
+                appsSortDesc_ = true;
+                ipsSortCol_ = 12;
+                ipsSortDesc_ = true;
+                connsSortCol_ = 7;
+                connsSortDesc_ = false;
+                portsSortCol_ = 9;
+                portsSortDesc_ = true;
+                colApps_.Clear();
+                colIps_.Clear();
+                colPorts_.Clear();
+                colConns_.Clear();
+                colDomains_.Clear();
+            }
             histCsvRange_ = j.value("histCsvRange", std::string());
             ipGroup_ = j.value("ipGroup", ipGroup_);
-            connsSortDesc_ = j.value("connsSortDesc", connsSortDesc_);
-            portsSortCol_ = std::clamp(j.value("portsSortCol", portsSortCol_), 0, 9);
-            portsSortDesc_ = j.value("portsSortDesc", portsSortDesc_);
             domMode_ = std::clamp(j.value("domMode", domMode_), 0, 2);
             domSortCol_ = std::clamp(j.value("domSortCol", domSortCol_), 0, 12);
             domSortDesc_ = j.value("domSortDesc", domSortDesc_);
@@ -1302,11 +1321,13 @@ void App::LoadUiPrefs() {
                     t.Set(k, w);
                 }
             };
-            loadCols(j, "colApps", colApps_);
-            loadCols(j, "colIps", colIps_);
-            loadCols(j, "colPorts", colPorts_);
-            loadCols(j, "colConns", colConns_);
-            loadCols(j, "colDomains", colDomains_);
+            if (sortVer >= 2) {
+                loadCols(j, "colApps", colApps_);
+                loadCols(j, "colIps", colIps_);
+                loadCols(j, "colPorts", colPorts_);
+                loadCols(j, "colConns", colConns_);
+                loadCols(j, "colDomains", colDomains_);
+            }
         } catch (...) {
         }
     }
@@ -1318,6 +1339,7 @@ void App::SaveUiPrefs() {
     nlohmann::json j;
     j["theme"] = theme_;
     j["lang"] = lang_ == 1 ? "en" : "zh";
+    j["sortVersion"] = 2;
     j["period"] = period_;
     j["scale"] = scalePref_;
     j["csvDir"] = csvDir_;
@@ -1633,7 +1655,7 @@ void App::DoSetQuota(int kind, const std::string& key, std::uint64_t dayBytes, s
         return;
     }
     if (remote_ && !client_.Connected()) {
-        Toast(TR("后台服务未连接"));  // 配额涉及拦截，不能在未下发时提示成功
+        Toast(TR("后台服务未连接"));
         return;
     }
     if (remote_) {
@@ -1773,6 +1795,38 @@ void App::DoSetNetPolicy(const std::string& path, bool enabled, bool allowLan, b
         Toast(TR("后台服务未连接"));
         return;
     }
+    // 乐观更新本地列表：旧版后台服务未实现该命令时开关也能立即反映界面状态。
+    {
+        const std::string low = Lower(path);
+        const bool isDefault = enabled && allowLan && allowInternet && ips.empty();
+        bool found = false;
+        for (auto it = netPolicies_.begin(); it != netPolicies_.end();) {
+            if (Lower(it->path) != low) {
+                ++it;
+                continue;
+            }
+            if (isDefault) {
+                it = netPolicies_.erase(it);
+            } else {
+                it->path = path;
+                it->enabled = enabled;
+                it->allowLan = allowLan;
+                it->allowInternet = allowInternet;
+                it->ips = ips;
+                ++it;
+            }
+            found = true;
+        }
+        if (!found && !isDefault) {
+            NetPolicyRow p;
+            p.path = path;
+            p.enabled = enabled;
+            p.allowLan = allowLan;
+            p.allowInternet = allowInternet;
+            p.ips = ips;
+            netPolicies_.push_back(std::move(p));
+        }
+    }
     if (remote_) {
         nlohmann::json j;
         j["cmd"] = "set_net_policy";
@@ -1808,6 +1862,12 @@ void App::DoRemoveNetPolicy(const std::string& path) {
     if (remote_ && !client_.Connected()) {
         Toast(TR("后台服务未连接"));
         return;
+    }
+    {
+        const std::string low = Lower(path);
+        netPolicies_.erase(std::remove_if(netPolicies_.begin(), netPolicies_.end(),
+                                          [&](const NetPolicyRow& p) { return Lower(p.path) == low; }),
+                           netPolicies_.end());
     }
     if (remote_) {
         nlohmann::json j;

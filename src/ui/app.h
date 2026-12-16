@@ -701,9 +701,9 @@ private:
     float appsScroll_ = 0.0f, ipsScroll_ = 0.0f, connsScroll_ = 0.0f, rulesScroll_ = 0.0f,
           setScroll_ = 0.0f, statsScroll_ = 0.0f, portsScroll_ = 0.0f, diagScroll_ = 0.0f;
     float appDetailScroll_ = 0.0f, ipDetailScroll_ = 0.0f;
-    int appsSortCol_ = 6;
+    int appsSortCol_ = 11;
     bool appsSortDesc_ = true;
-    int ipsSortCol_ = 6;
+    int ipsSortCol_ = 12;
     bool ipsSortDesc_ = true;
     bool ipGroup_ = false;  // IP 页按域名聚合
     std::vector<IpRow> ipGroups_;
@@ -716,7 +716,7 @@ private:
     int stTn_ = 0;
     int connsSortCol_ = 7;
     bool connsSortDesc_ = false;
-    int portsSortCol_ = 2;
+    int portsSortCol_ = 9;
     bool portsSortDesc_ = true;
     int period_ = 4;  // 周期筛选：0 今日 1 本周 2 本月 3 本年 4 全部（默认全部）
     // 行筛选（procmon 风格：仅显示 / 排除）

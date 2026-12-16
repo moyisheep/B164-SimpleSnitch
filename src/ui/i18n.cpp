@@ -898,6 +898,7 @@ const std::unordered_map<std::string, const char*>& Dict() {
         { "联网开关", "Network switches" },
         { "联网策略保存失败：", "Failed to save network policy: " },
         { "联网策略已保存", "Network policy saved" },
+        { "路径", "Path" },
     };
     return d;
 }
