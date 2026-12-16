@@ -368,7 +368,8 @@ std::string App::PeriodRangeText(int period) const {
 // 周期合计：列表页直接显示，切换周期后数值变化一目了然。
 std::string App::PeriodSumText() const {
     std::string s = std::string(TR("周期合计")) + " ↓" + FmtBytes(model_.periodRx) + " ↑" +
-                    FmtBytes(model_.periodTx);
+                    FmtBytes(model_.periodTx) + " · " + TR("总流量") + " " +
+                    FmtBytes(model_.periodRx + model_.periodTx);
     if (model_.periodDenied > 0) s += std::string(" · ") + TR("拒绝") + " " + FmtNum(model_.periodDenied);
     return s;
 }
@@ -542,6 +543,15 @@ void App::RenderCalPopup(Painter& p) {
         days = d;
     }
 
+    // 近 30 天有流量的日期（模型日表），日历里用底部小圆点标出，方便挑有数据的日子。
+    const auto hasData = [&](std::int64_t dayKey) {
+        for (std::size_t i = 0; i < model_.histDailyDay.size(); ++i)
+            if (model_.histDailyDay[i] == dayKey &&
+                model_.histDailyRx[i] + model_.histDailyTx[i] > 0)
+                return true;
+        return false;
+    };
+
     const float gy = wy + wkH;
     for (int i = 0; i < 42; ++i) {
         const int day = i - offset + 1;
@@ -563,6 +573,8 @@ void App::RenderCalPopup(Painter& p) {
         const std::string txt = std::to_string(day);
         p.DrawTextCenter(Font::Small, txt, cx + cellW * 0.5f, cy + (cellH - p.TextHeight(Font::Small)) * 0.5f,
                          chosen ? kOnAccent : (future ? kFaint : kText));
+        if (!chosen && !future && hasData(key))
+            p.FillCircle(cx + cellW * 0.5f, cy + cellH - 5.0f, 2.0f, kAccent);
         if (!future && Clickable(ui::kIdCalDay + i, cx + 2.0f, cy + 1.0f, cellW - 4.0f, cellH - 2.0f)) {
             DoSetPeriodDay(key);
             calOpen_ = false;
