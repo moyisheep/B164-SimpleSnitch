@@ -101,6 +101,14 @@ private:
     std::unordered_map<std::string, TexEnt> cache_;
     std::unordered_map<std::string, float> widthCache_;
     std::unordered_map<std::string, std::string> fitCache_;  // Fit() 结果缓存（每帧大量重复调用）
+    // 缓存键复用缓冲区：每帧数百次查询不再各自拼一个新 std::string（省掉同等次数的堆分配）。
+    // 两个独立缓冲：Fit() 会在持有自己的键期间调用 TextWidthPx()。
+    std::string keyBuf_;
+    std::string fitKeyBuf_;
+    // 淘汰节流：全表扫描 + 批量销毁纹理开销大，改成隔一段时间（按绘制调用数计）才执行一次。
+    std::uint64_t texEvictFrame_ = 0;
+    std::uint64_t widthEvictFrame_ = 0;
+    std::uint64_t fitEvictFrame_ = 0;
     std::uint64_t frame_ = 0;
     struct ClipState {
         bool enabled = false;

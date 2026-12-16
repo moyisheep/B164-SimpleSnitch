@@ -17,7 +17,9 @@
 #include <wincrypt.h>
 #include <wintrust.h>
 #include <softpub.h>
+#include <winver.h>
 
+#include <cstdio>
 #include <cstring>
 #include <mutex>
 #include <unordered_map>
@@ -29,6 +31,7 @@
 #pragma comment(lib, "advapi32.lib")
 #pragma comment(lib, "crypt32.lib")
 #pragma comment(lib, "wintrust.lib")
+#pragma comment(lib, "version.lib")
 
 namespace ssn {
 namespace {
@@ -617,6 +620,131 @@ bool QueryProcDetail(std::uint32_t pid, ProcDetail* out) {
     }
     *out = d;
     return d.ok;
+}
+
+// ---------------- 程序友好名（PE 版本资源） ----------------
+
+std::mutex g_friendlyMu;
+std::unordered_map<std::string, std::string> g_friendlyCache;
+
+// 读 \\StringFileInfo\\<lang><cp>\\ 下的某个键。版本资源可能带多个语言块，取第一个能命中的。
+std::string VersionString(const std::vector<unsigned char>& buf, const wchar_t* key) {
+    // VerQueryValueW 返回的是 WORD 数组：每组两个 WORD（语言 + 代码页）。
+    struct LangCp {
+        WORD lang;
+        WORD cp;
+    };
+    void* raw = nullptr;
+    UINT tlen = 0;
+    if (!VerQueryValueW(buf.data(), L"\\VarFileInfo\\Translation", &raw, &tlen) || raw == nullptr ||
+        tlen < sizeof(LangCp)) {
+        return std::string();
+    }
+    const LangCp* translations = static_cast<const LangCp*>(raw);
+    const UINT count = tlen / sizeof(LangCp);
+    for (UINT i = 0; i < count && i < 8u; ++i) {
+        // 用 wstring 拼接，避免 swprintf 在不同 CRT 安全设置下产生警告或行为差异。
+        std::wstring sub = L"\\StringFileInfo\\";
+        wchar_t hex[16];
+        swprintf(hex, sizeof(hex) / sizeof(hex[0]), L"%04x%04x", translations[i].lang, translations[i].cp);
+        sub += hex;
+        sub += L"\\";
+        sub += key;
+        wchar_t* val = nullptr;
+        UINT vlen = 0;
+        if (VerQueryValueW(buf.data(), sub.c_str(), reinterpret_cast<LPVOID*>(&val), &vlen) &&
+            val != nullptr && vlen > 1) {
+            return WToU8(val);
+        }
+    }
+    return std::string();
+}
+
+std::string QueryFriendlyNameForFile(const std::string& pathUtf8) {
+    if (pathUtf8.empty()) return std::string();
+    {
+        std::lock_guard<std::mutex> lk(g_friendlyMu);
+        const auto it = g_friendlyCache.find(pathUtf8);
+        if (it != g_friendlyCache.end()) return it->second;
+    }
+    std::string name;
+    const std::wstring wp = WidenPath(pathUtf8);
+    if (!wp.empty()) {
+        DWORD handle = 0;
+        const DWORD size = GetFileVersionInfoSizeW(wp.c_str(), &handle);
+        // 上限 4MB：正常 PE 的版本资源只有几 KB，超大值几乎必然是畸形文件。
+        if (size > 0 && size < (4u << 20)) {
+            std::vector<unsigned char> buf(size);
+            if (GetFileVersionInfoW(wp.c_str(), handle, size, buf.data())) {
+                name = VersionString(buf, L"FileDescription");
+                if (name.empty()) name = VersionString(buf, L"ProductName");
+            }
+        }
+    }
+    // 清理首尾空白与常见的多余后缀（部分厂商把 ".exe" / " Launcher" 写进描述）。
+    while (!name.empty() && (name.back() == ' ' || name.back() == '\t' || name.back() == '\r' ||
+                             name.back() == '\n'))
+        name.pop_back();
+    std::size_t b = 0;
+    while (b < name.size() && (name[b] == ' ' || name[b] == '\t')) ++b;
+    if (b > 0) name.erase(0, b);
+    {
+        std::lock_guard<std::mutex> lk(g_friendlyMu);
+        if (g_friendlyCache.size() > 512) g_friendlyCache.clear();
+        g_friendlyCache[pathUtf8] = name;
+    }
+    return name;
+}
+
+// ---------------- 进程存活检测 ----------------
+
+bool IsProcessAlive(std::uint32_t pid) {
+    if (pid == 0) return false;
+    HANDLE h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+    if (!h) return false;
+    DWORD code = 0;
+    // STILL_ACTIVE 表示进程尚未退出；退出码恰好等于 259 的极端情况无法区分，
+    // 展示级判断可接受。
+    const bool alive = GetExitCodeProcess(h, &code) && code == STILL_ACTIVE;
+    CloseHandle(h);
+    return alive;
+}
+
+std::mutex g_aliveMu;
+std::unordered_map<std::string, bool> g_alivePaths;
+std::uint64_t g_aliveStampMs = 0;
+
+bool IsPathRunning(const std::string& pathUtf8) {
+    if (pathUtf8.empty()) return false;
+    const std::uint64_t now = NowMs();
+    {
+        std::lock_guard<std::mutex> lk(g_aliveMu);
+        if (g_aliveStampMs != 0 && now - g_aliveStampMs < SSN_ALIVE_TTL_MS)
+            return g_alivePaths.find(pathUtf8) != g_alivePaths.end();
+    }
+    // 重新枚举：进程快照 + 逐个取镜像路径。系统进程通常几百个，2 秒一次可接受。
+    std::unordered_map<std::string, bool> fresh;
+    HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+    if (snap != INVALID_HANDLE_VALUE) {
+        PROCESSENTRY32W pe{};
+        pe.dwSize = sizeof(pe);
+        if (Process32FirstW(snap, &pe)) {
+            do {
+                HANDLE h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pe.th32ProcessID);
+                if (!h) continue;
+                wchar_t name[1024];
+                DWORD cn = static_cast<DWORD>(sizeof(name) / sizeof(name[0]));
+                name[0] = L'\0';
+                if (QueryFullProcessImageNameW(h, 0, name, &cn)) fresh[WToU8(name)] = true;
+                CloseHandle(h);
+            } while (Process32NextW(snap, &pe));
+        }
+        CloseHandle(snap);
+    }
+    std::lock_guard<std::mutex> lk(g_aliveMu);
+    g_alivePaths.swap(fresh);
+    g_aliveStampMs = now;
+    return g_alivePaths.find(pathUtf8) != g_alivePaths.end();
 }
 
 }  // namespace ssn

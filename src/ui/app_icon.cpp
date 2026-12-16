@@ -7,23 +7,12 @@
 namespace ssn {
 namespace {
 
+constexpr float kPi = 3.14159265358979f;
+
 float ClampByte(float v) {
     if (v < 0.0f) return 0.0f;
     if (v > 255.0f) return 255.0f;
     return v;
-}
-
-float SegDist(float px, float py, float ax, float ay, float bx, float by) {
-    const float vx = bx - ax, vy = by - ay;
-    const float wx = px - ax, wy = py - ay;
-    const float len2 = vx * vx + vy * vy;
-    float t = 0.0f;
-    if (len2 > 1e-6f) t = (wx * vx + wy * vy) / len2;
-    if (t < 0.0f) t = 0.0f;
-    if (t > 1.0f) t = 1.0f;
-    const float dx = px - (ax + vx * t);
-    const float dy = py - (ay + vy * t);
-    return std::sqrt(dx * dx + dy * dy);
 }
 
 bool InRoundedRect(float x, float y, float s, float r) {
@@ -34,68 +23,122 @@ bool InRoundedRect(float x, float y, float s, float r) {
     return dx * dx + dy * dy <= r * r + 0.0001f;
 }
 
+// 点到圆弧中心线的距离；角度为弧度，按「数学约定 + 屏幕 y 向下」：
+// P(a) = (cx + R cos a, cy - R sin a)。要求 a1 > a0 且 a1 - a0 < 2π。
+// 落在弧外时取到两端点的距离（配合圆头端点即为标准胶囊形描边）。
+// tOut 返回沿弧的归一化位置（0=起点 1=终点），用于沿线渐变。
+float ArcDist(float px, float py, float cx, float cy, float R, float a0, float a1, float* tOut) {
+    const float dx = px - cx, dy = py - cy;
+    const float twoPi = 2.0f * kPi;
+    float rel = std::fmod(std::atan2(-dy, dx) - a0, twoPi);
+    if (rel < 0.0f) rel += twoPi;
+    const float span = a1 - a0;
+    if (rel <= span) {
+        if (tOut) *tOut = rel / span;
+        return std::fabs(std::sqrt(dx * dx + dy * dy) - R);
+    }
+    const float e0x = cx + R * std::cos(a0), e0y = cy - R * std::sin(a0);
+    const float e1x = cx + R * std::cos(a1), e1y = cy - R * std::sin(a1);
+    const float d0x = px - e0x, d0y = py - e0y;
+    const float d1x = px - e1x, d1y = py - e1y;
+    const float d0 = std::sqrt(d0x * d0x + d0y * d0y);
+    const float d1 = std::sqrt(d1x * d1x + d1y * d1y);
+    if (tOut) *tOut = (d0 <= d1) ? 0.0f : 1.0f;
+    return (d0 <= d1) ? d0 : d1;
+}
+
+void Mix(float* out, float a, float b, float t) { *out = a + (b - a) * t; }
+
 // 在逻辑坐标（0..s）上采样图标颜色，输出预乘 RGBA（0..1）。
-// 设计：深灰圆角方块（与界面卡片同色系）+ 强调蓝盾牌 + 白色流量脉冲线，简洁且有辨识度。
+//
+// 设计：「S 形脉冲」——两个相切的圆弧（上弧开口向右、下弧开口向左）拼成字母 S，
+// 中间断开处嵌一颗白点。隐喻：
+//   · S = SimpleSnitch / Snitch 的首字母；
+//   · 上弧用强调蓝（界面里 = 下行）、下弧用青色（界面里 = 上行），两段弧即一条上下游走的流量曲线；
+//   · 中间的白点 = 被监视的那个连接 / 数据包；两段弧像眼睑一样合围它，形成「注视」的负空间，
+//     但不画眼镜、不画盾牌，纯粹由几何构成。
+// 配色全部取自深色主题：底 kSurface2(#25272B)→#141518，描边 kBorderHi(#36393F)，
+// 蓝 kAccent(#4C8DF6)，青 kTeal(#2FB3A3)，白 kText(#ECEDEF)。
 void SampleIcon(float x, float y, float s, float* pr, float* pg, float* pb, float* pa) {
     *pr = *pg = *pb = *pa = 0.0f;
     const float radius = s * 0.235f;
     if (!InRoundedRect(x, y, s, radius)) return;
-    // 背景：中性深灰竖向渐变（#2B3038 -> #191C21）
-    const float t = y / s;
-    float r = 0x2B + (0x19 - 0x2B) * t;
-    float g = 0x30 + (0x1C - 0x30) * t;
-    float b = 0x38 + (0x21 - 0x38) * t;
-    // 细描边：贴近边缘的一圈提亮，与界面卡片边框一致
+
+    // 背景：kSurface2 竖向渐变到接近 bg(#0D0E10) 的深色，中性无色相，与界面卡片一致。
+    const float ty = y / s;
+    float r = 0x25 + (0x14 - 0x25) * ty;
+    float g = 0x27 + (0x15 - 0x27) * ty;
+    float b = 0x2B + (0x18 - 0x2B) * ty;
+    // 中心极淡的强调色辉光，让 S 从底上「浮」起来（小尺寸下不可见，256 下增加层次）。
+    {
+        const float gx = x / s - 0.5f, gy = y / s - 0.5f;
+        float gl = 1.0f - std::sqrt(gx * gx + gy * gy) / 0.52f;
+        if (gl > 0.0f) {
+            r += 9.0f * gl;
+            g += 15.0f * gl;
+            b += 26.0f * gl;
+        }
+    }
+    // 细描边：贴近边缘的一圈提亮（kBorderHi）。
     const float edge = s * 0.032f;
     if (!InRoundedRect(x + edge, y + edge, s - edge * 2.0f, radius - edge * 0.8f)) {
-        r = 0x45;
-        g = 0x4D;
-        b = 0x5B;
+        r = 0x36;
+        g = 0x39;
+        b = 0x3F;
     }
     *pr = r / 255.0f;
     *pg = g / 255.0f;
     *pb = b / 255.0f;
     *pa = 1.0f;
 
-    // 蓝色盾牌（强调色渐变 #6AA5FF -> #3D7BE6）
-    const float cx = s * 0.5f;
-    const float top = s * 0.19f;
-    const float shoulder = s * 0.55f;
-    const float bottom = s * 0.83f;
-    const float half = s * 0.25f;
-    bool inShield = false;
-    if (y >= top && y <= bottom) {
-        float hw = half;
-        if (y > shoulder) {
-            const float u = (y - shoulder) / (bottom - shoulder);
-            hw = half * (1.0f - u * 0.96f);
-        }
-        inShield = std::fabs(x - cx) <= hw;
-    }
-    if (!inShield) return;
-    {
-        const float st = (y - top) / (bottom - top);
-        *pr = (0x6A + (0x3D - 0x6A) * st) / 255.0f;
-        *pg = (0xA5 + (0x7B - 0xA5) * st) / 255.0f;
-        *pb = (0xFF + (0xE6 - 0xFF) * st) / 255.0f;
+    // ---- S 形：两段圆弧在图标中心相接，构成一个连贯的 S ----
+    // 角度约定：P(a) = (cx + R cos a, cy - R sin a)，即 0°=右 90°=上 180°=左 270°=下。
+    // 上弧：右上端子 → 绕顶 → 左侧 → 270°（上圆最低点 = 图标中心）。
+    // 下弧：把上弧绕图标中心旋转 180°，即左下端子 → 绕底 → 右侧 → 90°（下圆最高点 = 图标中心）。
+    // 两弧都收在中心，S 的中段斜向穿越中心，笔画连贯不断开。
+    const float mid = s * 0.5f;
+    const float R = s * 0.185f;   // 中心线半径
+    const float hw = s * 0.052f;  // 半线宽（16px 时整线宽 ≈ 1.7px，仍可辨）
+    const float cTop = mid - R;   // 上圆圆心
+    const float cBot = mid + R;   // 下圆圆心（与上圆相切于中心）
+    const float a0 = 28.0f * kPi / 180.0f;   // 端子角度：留出右上/左下的开口
+    const float a1 = 270.0f * kPi / 180.0f;  // 收到中心
+    float tt = 0.0f;
+    const float dTop = ArcDist(x, y, mid, cTop, R, a0, a1, &tt);
+    if (dTop <= hw) {
+        // 上弧 = 下行：kAccent 亮端 #7DB0FF → #4C8DF6
+        float cr, cg, cb;
+        Mix(&cr, 0x7D, 0x4C, tt);
+        Mix(&cg, 0xB0, 0x8D, tt);
+        Mix(&cb, 0xFF, 0xF6, tt);
+        *pr = cr / 255.0f;
+        *pg = cg / 255.0f;
+        *pb = cb / 255.0f;
         *pa = 1.0f;
+    } else {
+        float tb = 0.0f;
+        const float dBot = ArcDist(x, y, mid, cBot, R, a0 + kPi, a1 + kPi, &tb);
+        if (dBot <= hw) {
+            // 下弧 = 上行：kTeal 亮端 #58D6C3 → #2FB3A3
+            float cr, cg, cb;
+            Mix(&cr, 0x58, 0x2F, tb);
+            Mix(&cg, 0xD6, 0xB3, tb);
+            Mix(&cb, 0xC3, 0xA3, tb);
+            *pr = cr / 255.0f;
+            *pg = cg / 255.0f;
+            *pb = cb / 255.0f;
+            *pa = 1.0f;
+        }
     }
 
-    // 白色流量脉冲线（折线胶囊）
-    const float th = s * 0.062f;
-    static const float kPts[][2] = {
-        { 0.310f, 0.525f }, { 0.405f, 0.525f }, { 0.458f, 0.395f }, { 0.522f, 0.645f },
-        { 0.575f, 0.525f }, { 0.690f, 0.525f },
-    };
-    const int n = static_cast<int>(sizeof(kPts) / sizeof(kPts[0]));
-    float best = 1e9f;
-    for (int i = 0; i + 1 < n; ++i) {
-        const float d = SegDist(x, y, kPts[i][0] * s, kPts[i][1] * s, kPts[i + 1][0] * s,
-                                kPts[i + 1][1] * s);
-        if (d < best) best = d;
-    }
-    if (best <= th * 0.5f) {
-        *pr = *pg = *pb = 1.0f;
+    // ---- 中心白点：被监视的那个连接 ----
+    // 画在两弧交汇处之上（覆盖蓝/青接缝），既是「节点」也是视觉上的关节。
+    const float pdx = x - mid, pdy = y - mid;
+    const float dotR = hw * 1.45f;
+    if (pdx * pdx + pdy * pdy <= dotR * dotR) {
+        *pr = 0xEC / 255.0f;
+        *pg = 0xED / 255.0f;
+        *pb = 0xEF / 255.0f;
         *pa = 1.0f;
     }
 }

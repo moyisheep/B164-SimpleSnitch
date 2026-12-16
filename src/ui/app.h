@@ -4,6 +4,7 @@
 #include <memory>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 #include "config.h"
@@ -64,7 +65,9 @@ public:
 private:
     struct AppRow {
         std::string name, path;
+        std::string friendly;  // 程序友好名（PE 版本资源），空=取不到，界面回退到 exe 名
         std::uint32_t pid = 0, live = 0, ips = 0, flows = 0, ports = 0;
+        bool running = false;  // 进程是否仍在运行（无 PID 的历史行按镜像路径判定）
         std::uint16_t topPort = 0, topPort2 = 0;
         std::uint64_t tx = 0, rx = 0, txRate = 0, rxRate = 0, denied = 0, lastTick = 0;
         std::uint32_t limitRx = 0, limitTx = 0, limitHits = 0;  // KB/s（0 不限）与触发次数
@@ -73,9 +76,11 @@ private:
     };
     struct IpRow {
         std::string ip, host;
+        std::string liveApp;  // 当前与该 IP 有活动连接的应用名（空=无活动连接）
         std::uint32_t apps = 0;
         std::uint32_t limitHits = 0;
         std::uint32_t live = 0, portCount = 0;
+        bool running = false;  // 当前是否有活动连接
         std::uint32_t groupIps = 0;  // 按域名聚合时该组包含的 IP 数
         std::vector<std::string> members;  // 按域名聚合时组内全部 IP（搜索/筛选次级 IP 用）
         std::uint16_t topPort = 0, topPort2 = 0;
@@ -83,8 +88,10 @@ private:
     };
     struct PortRow {
         std::uint16_t port = 0;
+        std::string liveApp;  // 当前在该端口上有活动连接的应用名（空=无活动连接）
         std::uint32_t apps = 0;
         std::uint32_t ips = 0, live = 0;
+        bool running = false;  // 当前是否有活动连接
         std::uint64_t tx = 0, rx = 0, tcpBytes = 0, udpBytes = 0, denied = 0, lastTick = 0;
     };
     struct ConnItem {
@@ -388,6 +395,15 @@ private:
     static std::string BackendHint(int state);
     static const char* PortService(std::uint16_t port);
 
+    // ---- 视图缓存 ----
+    // 过滤/排序后的行指针列表按「model 版本 + 搜索词 + 筛选词 + 排序列/方向」缓存，
+    // 只有键变化才重算；渲染时直接复用，避免每帧对 512/128 行做全量过滤、排序与字符串构造。
+    void EnsureAppsView();
+    void EnsureIpsView();
+    void EnsurePortsView();
+    void EnsureConnsView();
+    void EnsureRuleConflicts();
+
     // ---- 状态 ----
     bool remote_ = false;
     bool localInit_ = false;
@@ -432,6 +448,42 @@ private:
     bool bannerGood_ = false;
 
     std::string searchApps_, searchIps_, searchConns_, searchPorts_;
+    // 视图缓存：modelVersion_ 在 FromSnapshot / SortModel / RebuildIpGroups 等改变行数据或顺序时自增，
+    // fadingVersion_ 在 fadingConns_ 增删时自增，rulesVersion_ 在 uiRules_ 变更时自增。
+    std::uint64_t modelVersion_ = 0;
+    std::uint64_t fadingVersion_ = 0;
+    std::uint64_t rulesVersion_ = 0;
+    // 应用页：过滤后的行指针 + 汇总（条数 / 当前连接合计）
+    std::vector<const AppRow*> appView_;
+    std::uint64_t appViewVer_ = ~0ull;
+    std::string appViewSearch_, appViewInc_, appViewExc_;
+    std::uint64_t appViewLive_ = 0;
+    // 目标（IP）页
+    std::vector<const IpRow*> ipView_;
+    std::uint64_t ipViewVer_ = ~0ull;
+    std::string ipViewSearch_, ipViewInc_, ipViewExc_;
+    bool ipViewGroup_ = false;
+    std::size_t ipViewResolved_ = 0;
+    // 端口页（过滤 + 排序都在视图上做）
+    std::vector<const PortRow*> portView_;
+    std::uint64_t portViewVer_ = ~0ull;
+    std::string portViewSearch_, portViewInc_, portViewExc_;
+    int portViewSortCol_ = -1;
+    bool portViewSortDesc_ = false;
+    // 连接页（含淡出行）
+    std::vector<const ConnItem*> connView_;
+    std::vector<const FadingConn*> connFadingView_;
+    std::uint64_t connViewVer_ = ~0ull;
+    std::uint64_t connViewFadingVer_ = ~0ull;
+    std::string connViewSearch_;
+    std::string connFadingSearch_;
+    std::size_t connViewEst_ = 0;
+    // 规则页冲突扫描结果（O(n²)，按规则集版本缓存）
+    std::uint64_t ruleViewVer_ = ~0ull;
+    bool ruleConflictSkipped_ = false;
+    std::vector<RuleConflict> ruleConflicts_;
+    std::unordered_map<std::uint64_t, std::string> ruleNames_;
+    std::unordered_set<std::uint64_t> ruleConflictIds_;
     float appsScroll_ = 0.0f, ipsScroll_ = 0.0f, connsScroll_ = 0.0f, rulesScroll_ = 0.0f,
           setScroll_ = 0.0f, statsScroll_ = 0.0f, portsScroll_ = 0.0f, diagScroll_ = 0.0f;
     float appDetailScroll_ = 0.0f, ipDetailScroll_ = 0.0f;

@@ -112,6 +112,7 @@ bool App::Init(const std::string& cliHome, bool demo, bool minimized) {
         uiRules_.ResetAll();
         const LoadReport rep = Store::RulesFromJson(runtime_->RulesJson(), &uiRules_);
         rulesSynced_ = rep.ok;
+        ++rulesVersion_;  // 规则集变化：规则页冲突扫描缓存失效
     }
     trayOk_ = tray_.Create(GetModuleHandleW(nullptr), "SimpleSnitch", &err);
     if (!trayOk_) SSN_LOGW("tray unavailable: %s", err.c_str());
@@ -174,6 +175,10 @@ void App::Tick() {
                 if (client_.Connect(0)) {
                     rulesSynced_ = false;
                     diagPending_ = false;
+                    // 服务重启后旧请求号永远等不到回包：清掉 detailReq_ 让详情页重新发请求，
+                    // 否则 RequestDetail 只在 detailReq_ == 0 时发送，详情页会永久停更。
+                    detailReq_ = 0;
+                    detailTick_ = 0;
                     nlohmann::json hj;
                     hj["cmd"] = "hello";
                     hj["proto"] = kSnapVersion;
@@ -279,7 +284,9 @@ void App::Tick() {
         }
     }
     // 详情页数据刷新（本地直接查询，远程走管道）。
-    if (detailKind_ != 0 && (now_ - detailTick_ >= 600ull || detailTick_ == 0)) {
+    // 每次刷新服务端要跑 5~6 条未缓存 SQL + 线性扫 4096 pairs，间隔放宽到 2.5s；
+    // 切换详情对象 / 改周期 / 改限速时 detailTick_ 归零，仍会立即刷新一次。
+    if (detailKind_ != 0 && (detailTick_ == 0 || now_ - detailTick_ >= 2500ull)) {
         detailTick_ = now_;
         if (remote_) {
             if (detailReq_ == 0 && client_.Connected()) {
@@ -336,6 +343,7 @@ void App::Tick() {
         fadingConns_.erase(std::remove_if(fadingConns_.begin(), fadingConns_.end(),
                                           [this](const FadingConn& f) { return now_ - f.goneAt >= 900ull; }),
                            fadingConns_.end());
+        ++fadingVersion_;  // 连接页淡出行视图失效
     }
     HandleTray();
     // 托盘气泡告警：model_ 本帧已更新，内部按 500ms 节流判定，同一时刻最多弹一条。
@@ -526,8 +534,10 @@ void App::FromSnapshot(const UiSnapshot& s) {
         AppRow r;
         r.name = a.name;
         r.path = a.path;
+        r.friendly = a.friendly;
         r.pid = a.pid;
         r.live = a.live;
+        r.running = a.running != 0;
         r.ips = a.ips;
         r.flows = a.flows;
         r.ports = a.ports;
@@ -554,8 +564,10 @@ void App::FromSnapshot(const UiSnapshot& s) {
         IpRow r;
         r.ip = a.ip;
         r.host = a.host;
+        r.liveApp = a.liveApp;
         r.apps = a.apps;
         r.live = a.live;
+        r.running = a.running != 0;
         r.portCount = a.portCount;
         r.topPort = a.topPort;
         r.topPort2 = a.topPort2;
@@ -588,9 +600,11 @@ void App::FromSnapshot(const UiSnapshot& s) {
         const SnapPort& a = s.ports[i];
         PortRow r;
         r.port = a.port;
+        r.liveApp = a.liveApp;
         r.apps = a.apps;
         r.ips = a.ips;
         r.live = a.live;
+        r.running = a.running != 0;
         r.tx = a.tx;
         r.rx = a.rx;
         r.tcpBytes = a.tcpBytes;
@@ -656,6 +670,7 @@ void App::FromSnapshot(const UiSnapshot& s) {
                                                      now_ - f.goneAt >= 900ull;
                                           }),
                            fadingConns_.end());
+        ++fadingVersion_;  // 连接页淡出行视图失效
     }
     model_ = std::move(m);
     SortModel();
@@ -663,6 +678,7 @@ void App::FromSnapshot(const UiSnapshot& s) {
 
 void App::RebuildIpGroups() {
     ipGroups_.clear();
+    ++modelVersion_;  // 聚合行内容与顺序变化：目标页视图缓存失效
     if (!ipGroup_) return;
     std::unordered_map<std::string, std::size_t> idx;
     idx.reserve(model_.ips.size() * 2 + 8);
@@ -826,6 +842,7 @@ void App::SortModel() {
         if (cmp == 0 && cc != 0) cmp = a.name.compare(b.name);
         return cdesc ? (cmp > 0) : (cmp < 0);
     });
+    ++modelVersion_;  // 行顺序变化：各页视图缓存失效
     if (ipGroup_) RebuildIpGroups();
 }
 
@@ -838,6 +855,7 @@ void App::ApplyRulesText(const std::string& json) {
     }
     uiRules_ = tmp;
     rulesSynced_ = true;
+    ++rulesVersion_;  // 规则集变化：规则页冲突扫描缓存失效
 }
 
 void App::PushRules() {
@@ -1244,6 +1262,7 @@ void App::DoDenyRule(const CtxTarget& t) {
         return;
     }
     uiRules_.AddRule(r);
+    ++rulesVersion_;  // 规则集变化：规则页冲突扫描缓存失效
     PushRules();
     Toast(std::string(TR("已添加禁止规则：")) + r.name);
 }

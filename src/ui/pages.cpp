@@ -1008,6 +1008,206 @@ void App::RenderStats(Painter& p, float x, float y, float w, float h) {
     Scrollbar(p, x + w - 9.0f, y, h, total, h, statsScroll_);
 }
 
+// ================= 视图缓存（过滤 / 排序结果按脏键复用） =================
+// 键 = model 版本号（FromSnapshot / SortModel / RebuildIpGroups 自增）+ 搜索词 + 筛选词 + 排序列与方向。
+// 只有键变化才重算；否则直接复用上一次的结果，避免每帧对 512/128 行做全量过滤、排序与字符串构造。
+// 匹配语义与 App::Contains 完全一致（大小写不敏感子串），但不做 Lower() 的堆分配。
+
+void App::EnsureAppsView() {
+    if (appViewVer_ == modelVersion_ && appViewSearch_ == searchApps_ && appViewInc_ == appFilterInc_ &&
+        appViewExc_ == appFilterExc_) {
+        return;
+    }
+    appViewVer_ = modelVersion_;
+    appViewSearch_ = searchApps_;
+    appViewInc_ = appFilterInc_;
+    appViewExc_ = appFilterExc_;
+    const bool filterOn = !appFilterInc_.empty() || !appFilterExc_.empty();
+    const bool noSearch = searchApps_.empty();
+    appView_.clear();
+    appView_.reserve(model_.apps.size());
+    std::uint64_t live = 0;
+    for (const AppRow& a : model_.apps) {
+        // 搜索词为空时三项 Contains 必然为真，直接跳过（省掉每行一次 PortsLabel 构造）。
+        const bool base = noSearch || TermContains(a.name, searchApps_) || TermContains(a.path, searchApps_) ||
+                          TermContains(PortsLabel(a.topPort, a.topPort2), searchApps_);
+        if (!base) continue;
+        if (filterOn && !TermsMatch(a.name, a.path, appFilterInc_, appFilterExc_)) continue;
+        appView_.push_back(&a);
+        live += a.live;
+    }
+    appViewLive_ = live;
+}
+
+void App::EnsureIpsView() {
+    if (ipViewVer_ == modelVersion_ && ipViewSearch_ == searchIps_ && ipViewInc_ == ipFilterInc_ &&
+        ipViewExc_ == ipFilterExc_ && ipViewGroup_ == ipGroup_) {
+        return;
+    }
+    ipViewVer_ = modelVersion_;
+    ipViewSearch_ = searchIps_;
+    ipViewInc_ = ipFilterInc_;
+    ipViewExc_ = ipFilterExc_;
+    ipViewGroup_ = ipGroup_;
+    const bool filterOn = !ipFilterInc_.empty() || !ipFilterExc_.empty();
+    const bool noSearch = searchIps_.empty();
+    const std::vector<IpRow>& baseRows = ipGroup_ ? ipGroups_ : model_.ips;
+    ipView_.clear();
+    ipView_.reserve(baseRows.size());
+    std::size_t resolved = 0;
+    for (const IpRow& a : baseRows) {
+        bool base = noSearch || TermContains(a.host, searchIps_) || TermContains(a.ip, searchIps_) ||
+                    TermContains(PortsLabel(a.topPort, a.topPort2), searchIps_);
+        if (!base) {
+            for (const std::string& m : a.members) {
+                if (TermContains(m, searchIps_)) {
+                    base = true;
+                    break;
+                }
+            }
+        }
+        if (!base) continue;
+        if (filterOn) {
+            // 排除条件对整组生效；包含条件命中组内任一 IP 即可（支持聚合视图下按次级 IP 筛选）。
+            if (!ipFilterExc_.empty()) {
+                if (!TermsMatch(a.host, a.ip, std::string(), ipFilterExc_)) continue;
+                bool allOk = true;
+                for (const std::string& m : a.members) {
+                    if (!TermsMatch(a.host, m, std::string(), ipFilterExc_)) {
+                        allOk = false;
+                        break;
+                    }
+                }
+                if (!allOk) continue;
+            }
+            if (!ipFilterInc_.empty()) {
+                bool inc = TermsMatch(a.host, a.ip, ipFilterInc_, std::string());
+                for (const std::string& m : a.members) {
+                    if (!inc && TermsMatch(a.host, m, ipFilterInc_, std::string())) inc = true;
+                }
+                if (!inc) continue;
+            }
+        }
+        ipView_.push_back(&a);
+        if (!a.host.empty()) ++resolved;
+    }
+    ipViewResolved_ = resolved;
+}
+
+void App::EnsurePortsView() {
+    if (portViewVer_ == modelVersion_ && portViewSearch_ == searchPorts_ && portViewInc_ == portFilterInc_ &&
+        portViewExc_ == portFilterExc_ && portViewSortCol_ == portsSortCol_ &&
+        portViewSortDesc_ == portsSortDesc_) {
+        return;
+    }
+    portViewVer_ = modelVersion_;
+    portViewSearch_ = searchPorts_;
+    portViewInc_ = portFilterInc_;
+    portViewExc_ = portFilterExc_;
+    portViewSortCol_ = portsSortCol_;
+    portViewSortDesc_ = portsSortDesc_;
+    const bool filterOn = !portFilterInc_.empty() || !portFilterExc_.empty();
+    const bool needText = !searchPorts_.empty() || filterOn;
+    portView_.clear();
+    portView_.reserve(model_.ports.size());
+    for (const PortRow& r : model_.ports) {
+        if (needText) {
+            const char* svc = PortService(r.port);
+            const std::string svcName = svc ? svc : "";
+            const std::string pnum = std::to_string(r.port);
+            if (!TermContains(pnum, searchPorts_) && !TermContains(svcName, searchPorts_)) continue;
+            if (filterOn && !TermsMatch(pnum, svcName, portFilterInc_, portFilterExc_)) continue;
+        }
+        portView_.push_back(&r);
+    }
+    // 排序（与原实现语义一致；服务名列改用 strcmp 比较，不再每次比较构造两个临时 std::string）
+    const int sc = portsSortCol_;
+    const bool sdesc = portsSortDesc_;
+    std::sort(portView_.begin(), portView_.end(), [sc, sdesc](const PortRow* a, const PortRow* b) {
+        int cmp = 0;
+        switch (sc) {
+        case 0: cmp = CmpVal(a->port, b->port); break;
+        case 1: {
+            const char* sa = PortService(a->port);
+            const char* sb = PortService(b->port);
+            cmp = std::strcmp(sa ? sa : "", sb ? sb : "");
+            break;
+        }
+        case 2: cmp = CmpVal(a->apps, b->apps); break;
+        case 3: cmp = CmpVal(a->rx, b->rx); break;
+        case 4: cmp = CmpVal(a->tx, b->tx); break;
+        case 5: cmp = CmpVal(a->denied, b->denied); break;
+        case 7: cmp = CmpVal(a->live, b->live); break;
+        case 8: cmp = CmpVal(a->ips, b->ips); break;
+        default: cmp = CmpVal(a->lastTick, b->lastTick); break;
+        }
+        if (cmp == 0) cmp = CmpVal(a->port, b->port);
+        return sdesc ? (cmp > 0) : (cmp < 0);
+    });
+}
+
+void App::EnsureConnsView() {
+    if (connViewVer_ != modelVersion_ || connViewSearch_ != searchConns_) {
+        connViewVer_ = modelVersion_;
+        connViewSearch_ = searchConns_;
+        const bool noSearch = searchConns_.empty();
+        connView_.clear();
+        connView_.reserve(model_.conns.size());
+        std::size_t est = 0;
+        for (const ConnItem& c : model_.conns) {
+            if (!noSearch && !TermContains(c.name, searchConns_) && !TermContains(c.raddr, searchConns_) &&
+                !TermContains(c.laddr, searchConns_) &&
+                !TermContains(std::to_string(c.rport), searchConns_)) {
+                continue;
+            }
+            connView_.push_back(&c);
+            if (c.state == 5u) ++est;
+        }
+        connViewEst_ = est;
+    }
+    if (connViewFadingVer_ != fadingVersion_ || connFadingSearch_ != searchConns_) {
+        connViewFadingVer_ = fadingVersion_;
+        connFadingSearch_ = searchConns_;
+        connFadingView_.clear();
+        if (!fadingConns_.empty()) {
+            const bool noSearch = searchConns_.empty();
+            connFadingView_.reserve(fadingConns_.size());
+            for (const FadingConn& f : fadingConns_) {
+                const ConnItem& c = f.item;
+                if (!noSearch && !TermContains(c.name, searchConns_) && !TermContains(c.raddr, searchConns_) &&
+                    !TermContains(c.laddr, searchConns_) &&
+                    !TermContains(std::to_string(c.rport), searchConns_)) {
+                    continue;
+                }
+                connFadingView_.push_back(&f);
+            }
+        }
+    }
+}
+
+void App::EnsureRuleConflicts() {
+    if (ruleViewVer_ == rulesVersion_) return;
+    ruleViewVer_ = rulesVersion_;
+    // 冲突/重复检测：按当前规则集计算并缓存（O(n²)，≤256 条 → 3.2 万次比较），编辑后下一帧自动刷新。
+    // 与服务端诊断口径一致：只扫描自身启用且所属组启用的规则，按启用数限流。
+    std::vector<Rule> activeRules;
+    activeRules.reserve(uiRules_.Rules().size());
+    for (const Rule& r : uiRules_.Rules())
+        if (r.enabled && uiRules_.GroupIsEnabled(r.groupId)) activeRules.push_back(r);
+    ruleConflictSkipped_ = activeRules.size() > kRuleConflictScanLimit;
+    ruleConflicts_.clear();
+    if (!ruleConflictSkipped_) ruleConflicts_ = DetectRuleConflicts(activeRules);
+    ruleNames_.clear();
+    ruleConflictIds_.clear();
+    if (!ruleConflicts_.empty()) {
+        for (const Rule& r : uiRules_.Rules()) ruleNames_[r.id] = r.name;
+        for (const RuleConflict& c : ruleConflicts_) {
+            ruleConflictIds_.insert(c.ruleA);
+            ruleConflictIds_.insert(c.ruleB);
+        }
+    }
+}
+
 // ================= 应用 =================
 
 void App::RenderApps(Painter& p, float x, float y, float w, float h) {
@@ -1015,21 +1215,9 @@ void App::RenderApps(Painter& p, float x, float y, float w, float h) {
     TextField(p, ui::kIdSearchApps, x, y, fieldW, fieldH, &searchApps_, TR("搜索应用名称、路径或端口"), true);
     PeriodBar(p, ui::kIdPeriodApps, x + fieldW + 12.0f, y + 3.0f);
     const bool filterOn = !appFilterInc_.empty() || !appFilterExc_.empty();
-    auto appMatch = [&](const AppRow& a) -> bool {
-        const bool base = Contains(a.name, searchApps_) || Contains(a.path, searchApps_) ||
-                          Contains(PortsLabel(a.topPort, a.topPort2), searchApps_);
-        if (!base) return false;
-        if (filterOn && !TermsMatch(a.name, a.path, appFilterInc_, appFilterExc_)) return false;
-        return true;
-    };
-    std::size_t shown = 0;
-    std::uint64_t liveSum = 0;
-    for (const AppRow& a : model_.apps) {
-        if (appMatch(a)) {
-            ++shown;
-            liveSum += a.live;
-        }
-    }
+    EnsureAppsView();
+    const std::size_t shown = appView_.size();
+    const std::uint64_t liveSum = appViewLive_;
     const std::string sumTxt = std::to_string(shown) + TR(" 个应用 · 当前连接 ") + FmtNum(liveSum) +
                                TR(" · 点击行查看详情 · 右键更多操作");
     p.DrawTextRight(Font::Small,
@@ -1132,11 +1320,9 @@ void App::RenderApps(Painter& p, float x, float y, float w, float h) {
     const float rh = th - headerH - 6.0f;
     const float rowH = 46.0f;
 
-    std::vector<const AppRow*> rows;
-    rows.reserve(model_.apps.size());
-    for (const AppRow& a : model_.apps) {
-        if (appMatch(a)) rows.push_back(&a);
-    }
+    // 表头点击可能刚改了排序（SortModel 自增 modelVersion_），筛选清除也可能改了筛选词：按新键重算一次。
+    EnsureAppsView();
+    const std::vector<const AppRow*>& rows = appView_;
     const float contentH = static_cast<float>(rows.size()) * rowH;
     if (Hover(x, ty, w, th)) appsScroll_ -= in_.wheel * 48.0f;
     const float maxScroll = std::max(0.0f, contentH - rh);
@@ -1165,9 +1351,14 @@ void App::RenderApps(Painter& p, float x, float y, float w, float h) {
                 hoverTarget_.port = 0;
             }
             AppIcon(p, colX[0], ry + 9.0f, a.name);
-            p.DrawText(Font::Medium, p.Fit(Font::Medium, a.name, nameW - 46.0f), colX[0] + 38.0f, ry + 4.0f,
+            // 主标题：优先程序友好名（PE 版本资源），取不到时回退到 exe 名。
+            const std::string& title = a.friendly.empty() ? a.name : a.friendly;
+            p.DrawText(Font::Medium, p.Fit(Font::Medium, title, nameW - 46.0f), colX[0] + 38.0f, ry + 4.0f,
                        kText);
-            std::string sub = a.pid != 0 ? ("PID " + std::to_string(a.pid)) : TR("历史累计");
+            // 副标题：运行状态 + exe 名（友好名与 exe 名不同时才补 exe 名）+ PID/限速 + 路径。
+            std::string sub = a.running ? TR("运行中") : TR("已退出");
+            if (!a.friendly.empty() && a.friendly != a.name && !a.name.empty()) sub += " · " + a.name;
+            if (a.pid != 0) sub += " · PID " + std::to_string(a.pid);
             if (a.limitRx > 0 || a.limitTx > 0) {
                 sub += std::string(" · ") + TR("限速") + " ↓" +
                        (a.limitRx > 0 ? std::to_string(a.limitRx) : std::string("∞")) + " ↑" +
@@ -1176,7 +1367,7 @@ void App::RenderApps(Painter& p, float x, float y, float w, float h) {
             }
             if (!a.path.empty()) sub += " · " + a.path;
             p.DrawText(Font::Small, p.Fit(Font::Small, sub, nameW - 46.0f), colX[0] + 38.0f, ry + 25.0f,
-                       kFaint);
+                       a.running ? kDim : kFaint);
             const float nty = ry + (rowH - p.TextHeight(Font::Body)) * 0.5f - 1.0f;
             for (int c = 0; c < nc; ++c) {
                 const float rx = colX[c + 2] - 10.0f;
@@ -1691,40 +1882,9 @@ void App::RenderTargets(Painter& p, float x, float y, float w, float h) {
                          ipGroup_ ? kOnAccent : kDim);
     }
     const bool filterOn = !ipFilterInc_.empty() || !ipFilterExc_.empty();
-    auto ipMatch = [&](const IpRow& a) -> bool {
-        auto anySearch = [&](const std::string& s) { return Contains(s, searchIps_); };
-        bool base = anySearch(a.host) || anySearch(a.ip) ||
-                    anySearch(PortsLabel(a.topPort, a.topPort2));
-        if (!base) {
-            for (const std::string& m : a.members)
-                if (anySearch(m)) { base = true; break; }
-        }
-        if (!base) return false;
-        if (filterOn) {
-            // 排除条件对整组生效；包含条件命中组内任一 IP 即可（支持聚合视图下按次级 IP 筛选）。
-            if (!ipFilterExc_.empty()) {
-                if (!TermsMatch(a.host, a.ip, std::string(), ipFilterExc_)) return false;
-                for (const std::string& m : a.members)
-                    if (!TermsMatch(a.host, m, std::string(), ipFilterExc_)) return false;
-            }
-            if (!ipFilterInc_.empty()) {
-                bool inc = TermsMatch(a.host, a.ip, ipFilterInc_, std::string());
-                for (const std::string& m : a.members)
-                    if (!inc && TermsMatch(a.host, m, ipFilterInc_, std::string())) inc = true;
-                if (!inc) return false;
-            }
-        }
-        return true;
-    };
-    const std::vector<IpRow>& baseRows = ipGroup_ ? ipGroups_ : model_.ips;
-    std::size_t shown = 0;
-    std::size_t resolved = 0;
-    for (const IpRow& a : baseRows) {
-        if (ipMatch(a)) {
-            ++shown;
-            if (!a.host.empty()) ++resolved;
-        }
-    }
+    EnsureIpsView();
+    const std::size_t shown = ipView_.size();
+    const std::size_t resolved = ipViewResolved_;
     std::string summary = std::to_string(shown) + (ipGroup_ ? TR(" 个域名") : TR(" 个目标"));
     if (model_.resolveHostnames) summary += std::string(TR(" · 已解析域名 ")) + std::to_string(resolved);
     else summary += TR(" · 域名解析已关闭");
@@ -1827,11 +1987,9 @@ void App::RenderTargets(Painter& p, float x, float y, float w, float h) {
     const float ry0 = ty + headerH + 2.0f;
     const float rh = th - headerH - 6.0f;
     const float rowH = 44.0f;
-    std::vector<const IpRow*> rows;
-    rows.reserve(baseRows.size());
-    for (const IpRow& a : baseRows) {
-        if (ipMatch(a)) rows.push_back(&a);
-    }
+    // 表头点击可能刚改了排序、聚合开关也可能刚切换：按新键重算一次。
+    EnsureIpsView();
+    const std::vector<const IpRow*>& rows = ipView_;
     const float contentH = static_cast<float>(rows.size()) * rowH;
     if (Hover(x, ty, w, th)) ipsScroll_ -= in_.wheel * 48.0f;
     const float maxScroll = std::max(0.0f, contentH - rh);
@@ -1863,13 +2021,20 @@ void App::RenderTargets(Painter& p, float x, float y, float w, float h) {
             p.FillCircle(colX[0] + 8.0f, ry + rowH * 0.5f - 1.0f, 4.0f, dot);
             const std::string main = a.host.empty() ? a.ip : a.host;
             p.DrawText(Font::Medium, p.Fit(Font::Medium, main, nameW - 30.0f), colX[0] + 22.0f, ry + 4.0f, kText);
-            std::string sub = a.host.empty() ? (model_.resolveHostnames ? TR("未解析域名") : std::string()) : a.ip;
+            // 副标题：域名解析不到时不再只写「未解析域名」，改为显示当前有活动的程序名；
+            // 有域名时补 IP，聚合模式下显示组内 IP 数。
+            std::string sub;
             if (ipGroup_ && a.groupIps > 1) {
                 sub = std::to_string(a.groupIps) + TR(" 个 IP · 主 IP ") + a.ip;
+            } else if (a.host.empty()) {
+                sub = a.liveApp.empty() ? (model_.resolveHostnames ? TR("未解析域名") : std::string()) : a.liveApp;
+            } else {
+                sub = a.ip;
             }
+            if (a.running) sub += std::string(sub.empty() ? "" : " · ") + TR("有活动连接");
             if (!sub.empty()) {
                 p.DrawText(Font::Small, p.Fit(Font::Small, sub, nameW - 30.0f), colX[0] + 22.0f, ry + 24.0f,
-                           kFaint);
+                           a.running ? kDim : kFaint);
             }
             const float nty = ry + (rowH - p.TextHeight(Font::Body)) * 0.5f - 1.0f;
             for (int c = 0; c < nc; ++c) {
@@ -2294,44 +2459,9 @@ void App::RenderPorts(Painter& p, float x, float y, float w, float h) {
     TextField(p, ui::kIdSearchPorts, x, y, fieldW, fieldH, &searchPorts_, TR("搜索端口号或服务名称"), true);
     PeriodBar(p, ui::kIdPeriodPorts, x + fieldW + 12.0f, y + 3.0f);
     const bool filterOn = !portFilterInc_.empty() || !portFilterExc_.empty();
-    auto portMatch = [&](const PortRow& r) -> bool {
-        const char* svc = PortService(r.port);
-        const std::string svcName = svc ? svc : "";
-        const std::string pnum = std::to_string(r.port);
-        const bool base = Contains(pnum, searchPorts_) || Contains(svcName, searchPorts_);
-        if (!base) return false;
-        if (filterOn && !TermsMatch(pnum, svcName, portFilterInc_, portFilterExc_)) return false;
-        return true;
-    };
-    std::vector<const PortRow*> rows;
-    rows.reserve(model_.ports.size());
-    for (const PortRow& r : model_.ports) {
-        if (portMatch(r)) rows.push_back(&r);
-    }
-    // 排序
-    const int sc = portsSortCol_;
-    const bool sdesc = portsSortDesc_;
-    std::sort(rows.begin(), rows.end(), [sc, sdesc](const PortRow* a, const PortRow* b) {
-        int cmp = 0;
-        switch (sc) {
-        case 0: cmp = CmpVal(a->port, b->port); break;
-        case 1: {
-            const char* sa = PortService(a->port);
-            const char* sb = PortService(b->port);
-            cmp = std::string(sa ? sa : "").compare(sb ? sb : "");
-            break;
-        }
-        case 2: cmp = CmpVal(a->apps, b->apps); break;
-        case 3: cmp = CmpVal(a->rx, b->rx); break;
-        case 4: cmp = CmpVal(a->tx, b->tx); break;
-        case 5: cmp = CmpVal(a->denied, b->denied); break;
-        case 7: cmp = CmpVal(a->live, b->live); break;
-        case 8: cmp = CmpVal(a->ips, b->ips); break;
-        default: cmp = CmpVal(a->lastTick, b->lastTick); break;
-        }
-        if (cmp == 0) cmp = CmpVal(a->port, b->port);
-        return sdesc ? (cmp > 0) : (cmp < 0);
-    });
+    // 过滤 + 排序结果按「model 版本 + 搜索词 + 筛选词 + 排序列/方向」缓存（表头点击下一帧生效，与原实现一致）。
+    EnsurePortsView();
+    const std::vector<const PortRow*>& rows = portView_;
 
     const std::string sumTxt = std::to_string(rows.size()) + TR(" 个端口 · 点击行查看详情 · 右键设置限速");
     p.DrawTextRight(Font::Small, p.Fit(Font::Small, sumTxt, w - fieldW - 12.0f - 5.0f * 56.0f - 16.0f),
@@ -2434,6 +2564,13 @@ void App::RenderPorts(Painter& p, float x, float y, float w, float h) {
             const char* svc = PortService(r.port);
             p.DrawText(Font::Body, p.Fit(Font::Body, svc && *svc ? svc : "-", cw[1] - 12.0f), colX[1] + 4.0f, nty,
                        svc && *svc ? kText : kFaint);
+            // 端口页补「当前程序名 + 运行状态」：服务名右侧跟一个状态点，程序名在端口号下方一行。
+            if (!r.liveApp.empty() || r.running) {
+                std::string st = r.running ? TR("有活动连接") : TR("无活动连接");
+                if (!r.liveApp.empty()) st = r.liveApp + " · " + st;
+                p.DrawText(Font::Small, p.Fit(Font::Small, st, cw[1] - 12.0f), colX[1] + 4.0f, nty + 17.0f,
+                           r.running ? kAllow : kFaint);
+            }
             for (int c = 2; c < kCols; ++c) {
                 const float rxr = colX[c] + cw[c] - 10.0f;
                 switch (cols[c].key) {
@@ -2756,21 +2893,9 @@ void App::RenderPortDetail(Painter& p, float x, float y, float w, float h) {
 void App::RenderConnections(Painter& p, float x, float y, float w, float h) {
     const float fieldW = 280.0f, fieldH = 36.0f;
     TextField(p, ui::kIdSearchConns, x, y, fieldW, fieldH, &searchConns_, TR("搜索应用、地址或端口"), true);
-    auto connMatch = [&](const ConnItem& c) {
-        return Contains(c.name, searchConns_) || Contains(c.raddr, searchConns_) ||
-               Contains(c.laddr, searchConns_) || Contains(std::to_string(c.rport), searchConns_);
-    };
-    std::size_t shown = 0, est = 0;
-    for (const ConnItem& c : model_.conns) {
-        if (connMatch(c)) {
-            ++shown;
-            if (c.state == 5u) ++est;
-        }
-    }
-    std::size_t fadingCount = 0;
-    for (const FadingConn& f : fadingConns_) {
-        if (connMatch(f.item)) ++fadingCount;
-    }
+    EnsureConnsView();
+    const std::size_t shown = connView_.size();
+    const std::size_t est = connViewEst_;
     p.DrawTextRight(Font::Small,
                     std::to_string(shown) + TR(" 条连接 · 已建立 ") + std::to_string(est) +
                         TR(" · 每秒刷新 · 点击应用或地址查看详情"),
@@ -2812,18 +2937,10 @@ void App::RenderConnections(Painter& p, float x, float y, float w, float h) {
     const float ry0 = ty + headerH + 2.0f;
     const float rh = th - headerH - 6.0f;
     const float rowH = 42.0f;
-    std::vector<const ConnItem*> rows;
-    rows.reserve(model_.conns.size());
-    for (const ConnItem& c : model_.conns) {
-        if (connMatch(c)) rows.push_back(&c);
-    }
-    std::vector<const FadingConn*> fading;
-    if (fadingCount > 0) {
-        fading.reserve(fadingCount);
-        for (const FadingConn& f : fadingConns_) {
-            if (connMatch(f.item)) fading.push_back(&f);
-        }
-    }
+    // 表头点击可能刚改了排序（SortModel 自增 modelVersion_）：按新键重算一次。
+    EnsureConnsView();
+    const std::vector<const ConnItem*>& rows = connView_;
+    const std::vector<const FadingConn*>& fading = connFadingView_;
     const std::size_t totalRows = rows.size() + fading.size();
     const float contentH = static_cast<float>(totalRows) * rowH;
     if (Hover(x, ty, w, th)) connsScroll_ -= in_.wheel * 48.0f;
@@ -2950,6 +3067,7 @@ void App::RenderRules(Painter& p, float x, float y, float w, float h) {
     Toggle(p, 3010, ox, y + 6.0f, ob, &obChanged);
     if (obChanged) {
         uiRules_.SetObserveOnly(!ob);
+        ++rulesVersion_;  // 规则集变化：下一帧重算冲突
         DoSetObserve(!ob);
     }
     p.DrawText(Font::Small, TR("只观察（拒绝降级为放行）"), ox + 44.0f, y + 8.0f, kDim);
@@ -2958,6 +3076,7 @@ void App::RenderRules(Painter& p, float x, float y, float w, float h) {
         r.name = TR("新规则");
         r.filter = uiRules_.DefaultFilter();
         uiRules_.AddRule(r);
+        ++rulesVersion_;  // 规则集变化：下一帧重算冲突
         PushRules();
     }
 
@@ -2965,25 +3084,14 @@ void App::RenderRules(Painter& p, float x, float y, float w, float h) {
     p.DrawText(Font::Small,
                p.Fit(Font::Small, TR("绿点：拒绝规则已直接下发拦截（进程路径 / 精确 IP / 单端口）；未命中规则的流量按上方默认动作处理，命中规则的按规则执行。"), w),
                x, y + 37.0f, kFaint);
-    // 冲突/重复检测：每次绘制按当前规则即时计算，编辑后下一帧自动刷新。
+    // 冲突/重复检测：按规则集版本缓存（O(n²)，≤256 条 → 3.2 万次比较），编辑后下一帧自动刷新。
     // 与服务端诊断口径一致：只扫描自身启用且所属组启用的规则，按启用数限流，
     // 避免「总规则数超限但实际启用很少」时误跳过，或禁用组规则被误报冲突。
-    std::vector<Rule> activeRules;
-    activeRules.reserve(uiRules_.Rules().size());
-    for (const Rule& r : uiRules_.Rules())
-        if (r.enabled && uiRules_.GroupIsEnabled(r.groupId)) activeRules.push_back(r);
-    const bool conflictScanSkipped = activeRules.size() > kRuleConflictScanLimit;
-    const std::vector<RuleConflict> conflicts =
-        conflictScanSkipped ? std::vector<RuleConflict>() : DetectRuleConflicts(activeRules);
-    std::unordered_map<std::uint64_t, std::string> ruleNames;
-    std::unordered_set<std::uint64_t> conflictIds;
-    if (!conflicts.empty()) {
-        for (const Rule& r : uiRules_.Rules()) ruleNames[r.id] = r.name;
-        for (const RuleConflict& c : conflicts) {
-            conflictIds.insert(c.ruleA);
-            conflictIds.insert(c.ruleB);
-        }
-    }
+    EnsureRuleConflicts();
+    const bool conflictScanSkipped = ruleConflictSkipped_;
+    const std::vector<RuleConflict>& conflicts = ruleConflicts_;
+    const std::unordered_map<std::uint64_t, std::string>& ruleNames = ruleNames_;
+    const std::unordered_set<std::uint64_t>& conflictIds = ruleConflictIds_;
     float ty = y + 62.0f;
     if (!conflicts.empty()) {
         const int totalC = static_cast<int>(conflicts.size());
@@ -3091,6 +3199,7 @@ void App::RenderRules(Painter& p, float x, float y, float w, float h) {
         Toggle(p, 3100 + i * 8 + 0, colX[0] + 4.0f, ry + 11.0f, en, &enChanged);
         if (enChanged) {
             r.enabled = !en;
+            ++rulesVersion_;  // 规则集变化：下一帧重算冲突
             changed = true;
         }
         // 动作 chip（点击循环）
@@ -3099,6 +3208,7 @@ void App::RenderRules(Painter& p, float x, float y, float w, float h) {
         const float chipW = 44.0f;
         if (Clickable(3100 + i * 8 + 1, colX[1], ry + 9.0f, chipW, 24.0f)) {
             r.filter = static_cast<FilterAction>((act + 1) % 3);
+            ++rulesVersion_;  // 规则集变化：下一帧重算冲突
             changed = true;
         }
         const bool chit = Hover(colX[1], ry + 9.0f, chipW, 24.0f);
@@ -3153,13 +3263,22 @@ void App::RenderRules(Painter& p, float x, float y, float w, float h) {
     Scrollbar(p, x + w - 9.0f, ry0, rh, contentH, rh, rulesScroll_);
 
     if (delId != SSN_INVALID_ID) {
-        if (uiRules_.RemoveRule(delId)) changed = true;
+        if (uiRules_.RemoveRule(delId)) {
+            ++rulesVersion_;  // 规则集变化：下一帧重算冲突
+            changed = true;
+        }
     }
     if (upId != SSN_INVALID_ID) {
-        if (uiRules_.MoveRule(upId, -1)) changed = true;
+        if (uiRules_.MoveRule(upId, -1)) {
+            ++rulesVersion_;
+            changed = true;
+        }
     }
     if (dnId != SSN_INVALID_ID) {
-        if (uiRules_.MoveRule(dnId, 1)) changed = true;
+        if (uiRules_.MoveRule(dnId, 1)) {
+            ++rulesVersion_;
+            changed = true;
+        }
     }
     if (changed) PushRules();
 }
@@ -3617,6 +3736,7 @@ void App::RenderSettings(Painter& p, float x, float y, float wOut, float h) {
         else {
             const ImportStat st = Transfer::ImportRules(&uiRules_, ioPath_, false);
             if (st.ok) {
+                ++rulesVersion_;  // 规则集变化：规则页冲突扫描缓存失效
                 PushRules();
                 Toast(std::string(TR("导入 +")) + std::to_string(st.added) + TR(" 条，跳过重复 ") +
                       std::to_string(st.skippedDup));

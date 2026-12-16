@@ -7,9 +7,11 @@
 #include <cstdlib>
 #include <cstring>
 #include <ctime>
+#include <deque>
 #include <filesystem>
 #include <fstream>
 #include <memory>
+#include <string_view>
 
 #include "backup.h"
 #include "log.h"
@@ -292,8 +294,13 @@ void Runtime::SyncBackendPolicy() {
     // — SilentDeny：默认拒绝，必须兜底（否则未命中规则的流量会被放行）；
     // — SilentAllow：默认放行，只有存在“询问”规则时才需要兜底（让询问规则能真正弹窗）；
     // — Observe/Off：只观察，不挂。
-    const AppMode m = cfg_.mode;
-    const bool needBlock = !ObserveMode() &&
+    // 用引擎的“当前生效模式”而不是 cfg_.mode：紧急放行期间引擎模式是 SilentAllow，
+    // 若仍按 cfg_.mode 折算，兜底块与拒绝 filter 会继续生效，紧急放行形同虚设。
+    const AppMode m = engine_.Mode();
+    const bool observe = cfg_.observeOnly || m == AppMode::Observe || m == AppMode::Off;
+    // 紧急放行期间不挂兜底块：连“询问规则需要兜底”这一条也一并取消，否则流量仍会被扣住。
+    const bool emergency = emergencyUntil_ != 0;
+    const bool needBlock = !observe && !emergency &&
                            (m == AppMode::Alert || m == AppMode::SilentDeny ||
                             (m == AppMode::SilentAllow && HasAskRules()));
     backend_->SetMode(m);
@@ -311,8 +318,9 @@ void Runtime::ApplyConfig() {
 
 void Runtime::PushDenyRules() {
     if (!backend_) return;
-    if (ObserveMode()) {
+    if (ObserveMode() || emergencyUntil_ != 0) {
         // 只观察/关闭：拒绝规则只记录不生效，撤回所有拒绝 filter。
+        // 紧急放行期间同理：必须真的全部放行，否则“紧急放行”只剩模式切换、拦截照旧。
         backend_->SyncDenyFilters(std::vector<DenySpec>());
         return;
     }
@@ -443,7 +451,12 @@ void Runtime::Tick(std::uint64_t now) {
                 std::string appName = c.name;
                 if (appName.empty() && c.pid == 0) continue;
                 if (appName.empty()) appName = "pid " + std::to_string(c.pid);
-                history_.NoteConnection(sec, appName, std::string(), ip, std::string(), c.rport,
+                // 必须带真实 exe 路径写历史：空路径会让 AppId("", name) 生成「按名」的 app 行，
+                // 与流量侧「按路径」的行 id 不同 → 详情页「最近连接」恒空、app 表堆积孤儿行。
+                // 拿不到路径（进程已退出/无权限）时宁可跳过，也不错写孤儿行。
+                std::string appPath;
+                if (!traffic_.ProcPath(c.pid, now, &appPath) || appPath.empty()) continue;
+                history_.NoteConnection(sec, appName, appPath, ip, ResolveHostText(ip), c.rport,
                                         static_cast<std::uint8_t>(c.proto));
             }
             connFirstSeen_.swap(cur);
@@ -459,7 +472,9 @@ void Runtime::Tick(std::uint64_t now) {
     if (emergencyUntil_ != 0 && now >= emergencyUntil_) {
         emergencyUntil_ = 0;
         engine_.SetMode(preEmergencyMode_);
-        if (backend_) backend_->SetMode(preEmergencyMode_);
+        // 到期恢复：同普通 SetMode 一样同步后端策略与拒绝 filter，否则会停留在“全部放行”。
+        SyncBackendPolicy();
+        PushDenyRules();
         SSN_LOGI("emergency allow expired, mode=%s", ToString(preEmergencyMode_));
     }
     MaybeSave(now);
@@ -558,6 +573,11 @@ void AppendAudit(const Paths& paths, const char* action, const std::string& deta
 }
 
 void Runtime::SetMode(AppMode m) {
+    // 用户在紧急放行期间主动改模式：直接结束紧急状态，避免到期后被 preEmergencyMode_ 静默回滚。
+    if (emergencyUntil_ != 0) {
+        emergencyUntil_ = 0;
+        SSN_LOGI("emergency allow cancelled by explicit mode change");
+    }
     cfg_.mode = m;
     cfgDirty_ = true;
     engine_.SetMode(m);
@@ -589,14 +609,23 @@ void Runtime::ToggleEmergency(std::uint64_t now) {
     if (emergencyUntil_ != 0) {
         emergencyUntil_ = 0;
         engine_.SetMode(preEmergencyMode_);
-        if (backend_) backend_->SetMode(preEmergencyMode_);
+        // 退出紧急：必须把兜底块与拒绝 filter 按恢复后的模式重新下发，否则会继续放行。
+        SyncBackendPolicy();
+        PushDenyRules();
         SSN_LOGI("emergency allow off, mode=%s", ToString(preEmergencyMode_));
         return;
     }
     preEmergencyMode_ = engine_.Mode();
     engine_.SetMode(AppMode::SilentAllow);
-    if (backend_) backend_->SetMode(AppMode::SilentAllow);
     emergencyUntil_ = now + kEmergencyMs;
+    // 进入紧急：同步撤回兜底块、拒绝 filter 与限速 filter，保证“真的全部放行”。
+    SyncBackendPolicy();
+    PushDenyRules();
+    if (!paceApplied_.empty()) {
+        paceApplied_.clear();
+        paceState_.clear();
+        if (backend_) backend_->SyncPacing(std::vector<PaceSpec>());
+    }
     SSN_LOGW("emergency allow ON, prev mode=%s", ToString(preEmergencyMode_));
 }
 
@@ -619,7 +648,12 @@ bool Runtime::Answer(std::uint64_t token, FilterAction action, DecisionKind kind
     d.ttlSeconds = (kind == DecisionKind::Temp && ttlSec) ? ttlSec : 0ull;
     d.narrowToPort = narrow;
     const bool ok = engine_.Answer(token, d, NowMs());
-    if (ok && kind == DecisionKind::Permanent) rulesDirty_ = true;
+    if (ok && kind == DecisionKind::Permanent) {
+        rulesDirty_ = true;
+        // 永久规则已写进规则集：拒绝 filter 与兜底块必须重新下发（引擎只负责通知 OnRulesChanged）。
+        SyncBackendPolicy();
+        PushDenyRules();
+    }
     return ok;
 }
 
@@ -705,14 +739,14 @@ void Runtime::InjectDemo(std::uint64_t now) {
 std::uint32_t Runtime::AppLimitRxKBps(const std::string& path) const {
     const std::string key = LowerKey(path);
     for (const AppLimit& l : cfg_.limits)
-        if (LowerKey(l.path) == key) return l.rxKBps;
+        if (LowerKey(l.path) == key) return l.rxKBps > 65535u ? 65535u : l.rxKBps;
     return 0;
 }
 
 std::uint32_t Runtime::AppLimitTxKBps(const std::string& path) const {
     const std::string key = LowerKey(path);
     for (const AppLimit& l : cfg_.limits)
-        if (LowerKey(l.path) == key) return l.txKBps;
+        if (LowerKey(l.path) == key) return l.txKBps > 65535u ? 65535u : l.txKBps;
     return 0;
 }
 
@@ -1223,8 +1257,13 @@ bool Runtime::SetAppLimit(const std::string& path, std::uint32_t rxKBps, std::ui
         if (msg) *msg = "路径为空";
         return false;
     }
-    if (rxKBps > 1048576u) rxKBps = 1048576u;
-    if (txKBps > 1048576u) txKBps = 1048576u;
+    // 上限收敛到 65535 KB/s：快照里的 SnapApp.limitRx/limitTx 是 uint16，超过会被截断，
+    // 导致应用列表与详情页 JSON 的限速值不一致。
+    if (rxKBps > 65535u || txKBps > 65535u) {
+        SSN_LOGW("app rate limit clamped to 65535 KB/s (rx=%u tx=%u)", rxKBps, txKBps);
+        if (rxKBps > 65535u) rxKBps = 65535u;
+        if (txKBps > 65535u) txKBps = 65535u;
+    }
     for (auto it = cfg_.limits.begin(); it != cfg_.limits.end(); ++it) {
         if (LowerKey(it->path) != key) continue;
         if (rxKBps == 0 && txKBps == 0) {
@@ -1262,13 +1301,31 @@ bool Runtime::SetAppLimit(const std::string& path, std::uint32_t rxKBps, std::ui
 // 约 180ms 后再放开（bang-bang 节流），把平均速率压到设定值附近。
 void Runtime::ApplyPacing(std::uint64_t now) {
     if (!backend_) return;
-    if (ObserveMode() || (cfg_.limits.empty() && cfg_.targetLimits.empty() && cfg_.portLimits.empty())) {
+    if (ObserveMode() || emergencyUntil_ != 0 ||
+        (cfg_.limits.empty() && cfg_.targetLimits.empty() && cfg_.portLimits.empty())) {
         if (!paceApplied_.empty()) {
             paceApplied_.clear();
             paceState_.clear();
             backend_->SyncPacing(std::vector<PaceSpec>());
         }
         return;
+    }
+    // 快速通道：当前没有任何节流在进行（paceState_/paceApplied_ 皆空）时，
+    // 只要全局速率不超过「所有限速项里最小的那个阈值」，任何单项都不可能超限
+    // （单项速率 ≤ 全局速率），check() 必然全部 no-op —— 直接跳过 3 次全量 Collect。
+    if (paceState_.empty() && paceApplied_.empty()) {
+        std::uint64_t minRx = ~0ull, minTx = ~0ull;  // 字节/秒；~0 表示该项无限制
+        auto scan = [&minRx, &minTx](std::uint32_t rxKBps, std::uint32_t txKBps) {
+            if (rxKBps != 0) minRx = std::min<std::uint64_t>(minRx, static_cast<std::uint64_t>(rxKBps) * 1024ull);
+            if (txKBps != 0) minTx = std::min<std::uint64_t>(minTx, static_cast<std::uint64_t>(txKBps) * 1024ull);
+        };
+        for (const AppLimit& l : cfg_.limits) scan(l.rxKBps, l.txKBps);
+        for (const TargetLimit& l : cfg_.targetLimits) scan(l.rxKBps, l.txKBps);
+        for (const PortLimit& l : cfg_.portLimits) scan(l.rxKBps, l.txKBps);
+        if ((minRx == ~0ull || traffic_.RxRate() <= minRx) &&
+            (minTx == ~0ull || traffic_.TxRate() <= minTx)) {
+            return;
+        }
     }
     constexpr std::uint64_t kCycleMs = 1000ull;
     std::vector<TrafficAppRow> apps;
@@ -1471,31 +1528,47 @@ void Runtime::FillSnapshot(UiSnapshot* s, std::uint64_t now) {
     std::unordered_map<std::uint32_t, std::uint32_t> live;
     std::unordered_map<std::string, std::uint32_t> liveByIp;
     std::unordered_map<std::uint16_t, std::uint32_t> liveByPort;
+    // 每个 IP / 端口上「当前有活动连接」的应用名，用于在 IP 页/端口页直接显示程序名。
+    // 只记第一个遇到的（连接表顺序稳定），避免同一 IP 上多应用时来回跳变。
+    std::unordered_map<std::string, std::string> liveAppByIp;
+    std::unordered_map<std::uint16_t, std::string> liveAppByPort;
     for (const ConnRow& c : conns_) {
         if (c.pid != 0) ++live[c.pid];
-        if (!c.raddr.IsZero()) ++liveByIp[FormatIp(c.raddr)];
-        if (c.rport != 0) ++liveByPort[c.rport];
+        if (!c.raddr.IsZero()) {
+            const std::string ip = FormatIp(c.raddr);
+            ++liveByIp[ip];
+            if (!c.name.empty()) liveAppByIp.emplace(ip, c.name);
+        }
+        if (c.rport != 0) {
+            ++liveByPort[c.rport];
+            if (!c.name.empty()) liveAppByPort.emplace(c.rport, c.name);
+        }
     }
 
     // 当前统计周期的应用 / 目标 / 端口：以历史库按周期聚合为主（含未落盘增量），
     // 再用本次会话的实时字段（PID/速率/趋势/连接数）补齐；历史库不可用时退回会话数据。
     s->period = static_cast<std::uint32_t>(period_);
+    // 限速配置键可能是完整路径，也可能是纯 exe 名（与 ApplyPacing 的匹配口径一致）：
+    // 查找时先按 path 再按 name，两条都命中时以 path 为准。
     std::unordered_map<std::string, const AppLimit*> limMap;
+    limMap.reserve(cfg_.limits.size() * 2 + 8);
     for (const AppLimit& l : cfg_.limits) limMap[LowerKey(l.path)] = &l;
+    // 待回写的目标域名：循环结束后一次性批量提交，避免每解析一条就失效一次 30s 聚合缓存。
+    std::vector<std::pair<std::string, std::string>> hostFixes;
 
     std::vector<TrafficAppRow> sessApps;
     traffic_.CollectApps(&sessApps);
-    std::vector<HistoryAppTotal> histApps;
     bool histAppsOk = false;
+    const std::vector<HistoryAppTotal>* histApps = nullptr;
     if (history_.Ready()) {
         const std::uint64_t t0 = SteadyUs();
-        histAppsOk = history_.QueryAppTotals(1024, period_, &histApps);
+        histApps = &history_.AppTotalsView(1024, period_, &histAppsOk);
         perfQApp_.Add(SteadyUs() - t0);
     }
     std::vector<TrafficAppRow> apps;
-    if (histAppsOk) {
-        apps.reserve(histApps.size() + 4);
-        for (const HistoryAppTotal& h : histApps) {
+    if (histAppsOk && histApps) {
+        apps.reserve(histApps->size() + 4);
+        for (const HistoryAppTotal& h : *histApps) {
             TrafficAppRow r;
             r.name = h.name.empty() ? BaseName(h.path) : h.name;
             r.path = h.path;
@@ -1505,15 +1578,20 @@ void Runtime::FillSnapshot(UiSnapshot* s, std::uint64_t now) {
             r.topPort = h.topPort;
             apps.push_back(std::move(r));
         }
-        std::unordered_map<std::string, std::size_t> idx;
+        // 索引键直接用历史库算好的小写身份键（string_view 指向其内部缓冲，不再每行重新拼串）。
+        const std::vector<std::string>& histKeys = history_.AppTotalsKeys();
+        std::unordered_map<std::string_view, std::size_t> idx;
         idx.reserve(apps.size() * 2 + 8);
-        for (std::size_t i = 0; i < apps.size(); ++i)
-            idx[LowerKey(AppIdentityKey(apps[i].name, apps[i].path))] = i;
+        for (std::size_t i = 0; i < apps.size() && i < histKeys.size(); ++i)
+            idx.emplace(std::string_view(histKeys[i]), i);
+        // 会话侧新增行的键必须落在稳定存储里（deque 的元素引用在 push_back 后仍有效）。
+        std::deque<std::string> sessKeys;
         for (const TrafficAppRow& a : sessApps) {
-            const std::string key = LowerKey(AppIdentityKey(a.name, a.path));
-            auto it = idx.find(key);
+            std::string key = LowerKey(AppIdentityKey(a.name, a.path));
+            auto it = idx.find(std::string_view(key));
             if (it == idx.end()) {
-                idx[key] = apps.size();
+                sessKeys.push_back(std::move(key));
+                idx.emplace(std::string_view(sessKeys.back()), apps.size());
                 apps.push_back(a);
                 continue;
             }
@@ -1547,29 +1625,65 @@ void Runtime::FillSnapshot(UiSnapshot* s, std::uint64_t now) {
         SnapApp& o = s->apps[i];
         CopyStr(o.name, sizeof(o.name), a.name);
         CopyStr(o.path, sizeof(o.path), a.path);
+#ifdef _WIN32
+        // 程序友好名（PE 版本资源 FileDescription）：有路径才查，内部按路径缓存，不会每帧重复读文件。
+        CopyStr(o.friendly, sizeof(o.friendly), a.path.empty() ? std::string()
+                                                               : QueryFriendlyNameForFile(a.path));
+#else
+        o.friendly[0] = '\0';
+#endif
         o.pid = a.pid;
         auto it = live.find(a.pid);
         o.live = (it == live.end()) ? 0u : it->second;
         if (demo_ && a.pid >= kDemoPidBase && a.pid < kDemoPidBase + 8) o.live = 1u + (a.pid % 4u);
+#ifdef _WIN32
+        // 运行状态：有 PID 直接判存活；历史行没有 PID 时按镜像路径判（内部 2s 快照缓存）。
+        // demo 模式没有真实进程，按「有连接即运行」处理，避免界面显示成全部已退出。
+        if (demo_) {
+            o.running = o.live > 0 ? 1u : 0u;
+        } else if (a.pid != 0) {
+            o.running = IsProcessAlive(a.pid) ? 1u : 0u;
+        } else {
+            o.running = IsPathRunning(a.path) ? 1u : 0u;
+        }
+#else
+        o.running = o.live > 0 ? 1u : 0u;
+#endif
         o.ips = a.ips;
         o.flows = a.flows;
         o.ports = a.ports;
         o.topPort = a.topPort;
         o.topPort2 = a.topPort2;
-        // 限速配置键始终是真实 exe 路径（svchost 服务拆分行共用该路径，不按服务单独限速）。
-        const auto lm = limMap.find(LowerKey(a.path.empty() ? a.name : a.path));
-        if (lm != limMap.end()) {
-            o.limitRx = static_cast<std::uint16_t>(
-                lm->second->rxKBps > 65535u ? 65535u : lm->second->rxKBps);
-            o.limitTx = static_cast<std::uint16_t>(
-                lm->second->txKBps > 65535u ? 65535u : lm->second->txKBps);
+        // 限速配置键可能是完整路径或纯 exe 名：先按路径查，再按名称查（与 ApplyPacing 口径一致，
+        // 否则按名配置的限速在应用列表里永远不显示）。svchost 服务拆分行共用 exe 路径，不按服务单独限速。
+        const AppLimit* lm = nullptr;
+        if (!a.path.empty()) {
+            const auto lit = limMap.find(LowerKey(a.path));
+            if (lit != limMap.end()) lm = lit->second;
+        }
+        if (!lm && !a.name.empty()) {
+            const auto lit = limMap.find(LowerKey(a.name));
+            if (lit != limMap.end()) lm = lit->second;
+        }
+        if (lm) {
+            o.limitRx = static_cast<std::uint16_t>(lm->rxKBps > 65535u ? 65535u : lm->rxKBps);
+            o.limitTx = static_cast<std::uint16_t>(lm->txKBps > 65535u ? 65535u : lm->txKBps);
         } else {
             o.limitRx = 0;
             o.limitTx = 0;
         }
         {
-            const auto hit = paceHits_.find(AppPaceKey(a.path.empty() ? a.name : a.path));
-            o.limitHits = hit == paceHits_.end() ? 0u : hit->second;
+            // 限速命中次数同样先按路径、再按名称查（ApplyPacing 用配置键记命中）。
+            std::uint32_t hits = 0;
+            if (!a.path.empty()) {
+                const auto hit = paceHits_.find(AppPaceKey(a.path));
+                if (hit != paceHits_.end()) hits = hit->second;
+            }
+            if (hits == 0 && !a.name.empty()) {
+                const auto hit = paceHits_.find(AppPaceKey(a.name));
+                if (hit != paceHits_.end()) hits = hit->second;
+            }
+            o.limitHits = hits;
         }
         o.tx = a.tx;
         o.rx = a.rx;
@@ -1585,24 +1699,26 @@ void Runtime::FillSnapshot(UiSnapshot* s, std::uint64_t now) {
 
     std::vector<TrafficIpRow> sessIps;
     traffic_.CollectIps(&sessIps);
-    std::vector<HistoryTargetTotal> histTargets;
     bool histIpsOk = false;
+    const std::vector<HistoryTargetTotal>* histTargets = nullptr;
     if (history_.Ready()) {
         const std::uint64_t t0 = SteadyUs();
-        histIpsOk = history_.QueryTargetTotals(1024, period_, &histTargets);
+        histTargets = &history_.TargetTotalsView(1024, period_, &histIpsOk);
         perfQTarget_.Add(SteadyUs() - t0);
     }
     std::vector<TrafficIpRow> ips;
-    if (histIpsOk) {
-        ips.reserve(histTargets.size() + 4);
-        for (const HistoryTargetTotal& h : histTargets) {
+    if (histIpsOk && histTargets) {
+        // 预留到「历史 + 会话」容量：idx 的键是 ips 元素的 string_view，扩容会让它们悬空。
+        ips.reserve(histTargets->size() + sessIps.size() + 8);
+        for (const HistoryTargetTotal& h : *histTargets) {
             TrafficIpRow r;
             r.ip = h.ip;
             r.host = h.host;
             // 旧历史行没存域名：用当前本机 DNS 缓存补全并回填历史库，目标页即可显示域名。
+            // 回写先攒在 hostFixes 里，循环结束后批量提交（只失效一次聚合缓存）。
             if (r.host.empty()) {
                 r.host = ResolveHostText(h.ip);
-                if (!r.host.empty()) history_.UpdateTargetHost(h.ip, r.host);
+                if (!r.host.empty()) hostFixes.emplace_back(h.ip, r.host);
             }
             r.rx = h.rx;
             r.tx = h.tx;
@@ -1610,14 +1726,15 @@ void Runtime::FillSnapshot(UiSnapshot* s, std::uint64_t now) {
             r.topPort = h.topPort;
             ips.push_back(std::move(r));
         }
-        std::unordered_map<std::string, std::size_t> idx;
+        std::unordered_map<std::string_view, std::size_t> idx;
         idx.reserve(ips.size() * 2 + 8);
-        for (std::size_t i = 0; i < ips.size(); ++i) idx[ips[i].ip] = i;
+        for (std::size_t i = 0; i < ips.size(); ++i) idx.emplace(std::string_view(ips[i].ip), i);
         for (const TrafficIpRow& a : sessIps) {
-            auto it = idx.find(a.ip);
+            auto it = idx.find(std::string_view(a.ip));
             if (it == idx.end()) {
-                idx[a.ip] = ips.size();
+                // 新行的 ip 字符串在 ips 里，先扩容再取视图，避免悬空。
                 ips.push_back(a);
+                idx.emplace(std::string_view(ips.back().ip), ips.size() - 1);
                 continue;
             }
             TrafficIpRow& r = ips[it->second];
@@ -1640,6 +1757,7 @@ void Runtime::FillSnapshot(UiSnapshot* s, std::uint64_t now) {
     } else {
         ips = sessIps;
     }
+    if (!hostFixes.empty()) history_.UpdateTargetHosts(hostFixes);
     const std::size_t ni = ips.size() < SNAP_IPS ? ips.size() : SNAP_IPS;
     s->ipCount = static_cast<std::uint32_t>(ni);
     for (std::size_t i = 0; i < ni; ++i) {
@@ -1651,6 +1769,11 @@ void Runtime::FillSnapshot(UiSnapshot* s, std::uint64_t now) {
         {
             const auto li = liveByIp.find(r.ip);
             o.live = (li == liveByIp.end()) ? 0u : li->second;
+        }
+        o.running = o.live > 0 ? 1u : 0u;
+        {
+            const auto ai = liveAppByIp.find(r.ip);
+            CopyStr(o.liveApp, sizeof(o.liveApp), ai == liveAppByIp.end() ? std::string() : ai->second);
         }
         o.portCount = r.portCount;
         o.topPort = r.topPort;
@@ -1669,24 +1792,26 @@ void Runtime::FillSnapshot(UiSnapshot* s, std::uint64_t now) {
 
     std::vector<TrafficPortRow> sessPorts;
     traffic_.CollectPorts(&sessPorts);
-    std::vector<HistoryPortTotal> histPorts;
     bool histPortsOk = false;
+    const std::vector<HistoryPortTotal>* histPorts = nullptr;
     if (history_.Ready()) {
         const std::uint64_t t0 = SteadyUs();
-        histPortsOk = history_.QueryPortTotals(256, period_, &histPorts);
+        histPorts = &history_.PortTotalsView(256, period_, &histPortsOk);
         perfQPort_.Add(SteadyUs() - t0);
     }
     std::vector<TrafficPortRow> ports;
-    if (histPortsOk) {
-        ports.reserve(histPorts.size() + 4);
-        for (const HistoryPortTotal& h : histPorts) {
+    if (histPortsOk && histPorts) {
+        ports.reserve(histPorts->size() + 4);
+        for (const HistoryPortTotal& h : *histPorts) {
             TrafficPortRow r;
             r.port = h.port;
             r.apps = h.apps;
             r.rx = h.rx;
             r.tx = h.tx;
             r.denied = h.denied;
-            r.lastTick = h.lastDay;
+            // 不填 lastTick：h.lastDay 是日键（如 20261216），而 UI 按单调毫秒渲染「最近」
+            // 并与其他行混排，填进去会显示成「开机时长前」并打乱排序。会话命中时再覆盖。
+            r.lastTick = 0;
             ports.push_back(r);
         }
         std::unordered_map<std::uint16_t, std::size_t> idx;
@@ -1723,6 +1848,11 @@ void Runtime::FillSnapshot(UiSnapshot* s, std::uint64_t now) {
         {
             const auto li = liveByPort.find(r.port);
             o.live = (li == liveByPort.end()) ? 0u : li->second;
+        }
+        o.running = o.live > 0 ? 1u : 0u;
+        {
+            const auto ai = liveAppByPort.find(r.port);
+            CopyStr(o.liveApp, sizeof(o.liveApp), ai == liveAppByPort.end() ? std::string() : ai->second);
         }
         o.tx = r.tx;
         o.rx = r.rx;
@@ -2088,6 +2218,7 @@ std::string Runtime::AppDetailJson(const std::string& ident, Period period) {
     std::vector<IpOut> ipRows;
     std::unordered_map<std::string, std::size_t> ipIdx;
     ipRows.reserve(hp.size() + d.ips.size());
+    std::vector<std::pair<std::string, std::string>> hostFixes;  // 批量回填，结束后一次提交
     for (const HistoryPairTotal& p : hp) {
         ipIdx[p.ip] = ipRows.size();
         IpOut o;
@@ -2095,7 +2226,7 @@ std::string Runtime::AppDetailJson(const std::string& ident, Period period) {
         o.host = p.host;
         if (o.host.empty()) {
             o.host = ResolveHostText(p.ip);
-            if (!o.host.empty()) history_.UpdateTargetHost(p.ip, o.host);
+            if (!o.host.empty()) hostFixes.emplace_back(p.ip, o.host);
         }
         o.rx = p.rx;
         o.tx = p.tx;
@@ -2148,6 +2279,7 @@ std::string Runtime::AppDetailJson(const std::string& ident, Period period) {
         if (std::find(liveIps.begin(), liveIps.end(), o.ip) != liveIps.end()) o.active = true;
         if (o.host.empty()) o.host = ResolveHostText(o.ip);
     }
+    if (!hostFixes.empty()) history_.UpdateTargetHosts(hostFixes);
     std::sort(ipRows.begin(), ipRows.end(), [](const IpOut& a, const IpOut& b) {
         return (a.rx + a.tx) > (b.rx + b.tx);
     });
@@ -2582,9 +2714,18 @@ std::string Runtime::PortDetailJson(std::uint16_t port, Period period) {
     }
     const std::uint64_t now = NowMs();
     j["ok"] = true;
-    j["rx"] = h.rx;
-    j["tx"] = h.tx;
-    j["denied"] = h.denied;
+    // 周期总量以历史库为准；历史库没有该端口（或全为 0）时退回会话累计，避免恒 ok=true 却流量全 0。
+    std::uint64_t rx = inHist ? h.rx : 0ull;
+    std::uint64_t tx = inHist ? h.tx : 0ull;
+    std::uint64_t denied = inHist ? h.denied : 0ull;
+    if (hasLive && rx == 0 && tx == 0 && denied == 0) {
+        rx = live.rx;
+        tx = live.tx;
+        denied = live.denied;
+    }
+    j["rx"] = rx;
+    j["tx"] = tx;
+    j["denied"] = denied;
     j["rxRate"] = hasLive ? live.rxRate : 0ull;
     j["txRate"] = hasLive ? live.txRate : 0ull;
     j["period"] = PeriodName(period);

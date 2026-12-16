@@ -18,6 +18,7 @@
 #include <cstdint>
 #include <string>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 struct sqlite3;
@@ -156,6 +157,14 @@ public:
     bool QueryAppTotals(int limit, Period period, std::vector<HistoryAppTotal>* out);
     bool QueryTargetTotals(int limit, Period period, std::vector<HistoryTargetTotal>* out);
     bool QueryPortTotals(int limit, Period period, std::vector<HistoryPortTotal>* out);
+    // 快照热路径用的零拷贝版本：返回内部复用缓冲的引用（已合并 pending、已排序、已截断）。
+    // 引用在下一次调用同一方法 / Sample / FlushMinute / 写库后失效，调用方必须立即用完。
+    // 缓存与 pending 都没变化时直接返回上次结果，不做 1024 行深拷贝。
+    const std::vector<HistoryAppTotal>& AppTotalsView(int limit, Period period, bool* ok);
+    const std::vector<HistoryTargetTotal>& TargetTotalsView(int limit, Period period, bool* ok);
+    const std::vector<HistoryPortTotal>& PortTotalsView(int limit, Period period, bool* ok);
+    // 与 AppTotalsView 结果逐行对应的小写身份键（省掉快照侧每行重新拼串建索引）。
+    const std::vector<std::string>& AppTotalsKeys() const { return appOutKeys_; }
     // 端口详情：单个端口在周期内的汇总（含未落盘增量）与使用该端口的应用排行。
     bool QueryPortTotal(std::uint16_t port, Period period, HistoryPortTotal* out);
     bool QueryPortApps(std::uint16_t port, int limit, Period period,
@@ -186,6 +195,9 @@ public:
                      std::uint64_t* tx, std::uint64_t* denied) const;
     // 回填目标 IP 的域名（解析到新域名时调用，避免每次快照都写库）。
     void UpdateTargetHost(const std::string& ip, const std::string& host);
+    // 批量回填：一次事务写完所有 (ip, host)，聚合缓存只失效一次。
+    // 快照每 0.5s 可能解析出几十条新域名，逐条 UPDATE + 失效会让 30s 聚合缓存彻底失效。
+    void UpdateTargetHosts(const std::vector<std::pair<std::string, std::string>>& items);
 
     // 周期总量（全局 day 表 + 未落盘增量）。
     bool PeriodTotals(Period p, std::uint64_t* rx, std::uint64_t* tx, std::uint64_t* denied) const;
@@ -267,6 +279,14 @@ private:
     std::int64_t FindAppId(const std::string& ident) const;
     std::int64_t FindTargetId(const std::string& ip) const;
     std::uint64_t FileBytes() const;
+    // (应用哈希, 远端 IP 哈希) / (应用哈希, 端口) 的整数键：与 TrafficStore::PairKey 同样的混合方式，
+    // 用它替代原来每秒为每一行拼接的 "appKey|ip" 字符串键。
+    static std::uint64_t MixPairKey(std::uint64_t appHash, std::uint64_t ipHash) {
+        return (appHash * 0x9E3779B97F4A7C15ull) ^ (ipHash * 0xBF58476D1CE4E5B9ull);
+    }
+    static std::uint64_t MixPortKey(std::uint64_t appHash, std::uint16_t port) {
+        return (appHash * 0x9E3779B97F4A7C15ull) + static_cast<std::uint64_t>(port);
+    }
 
     sqlite3* db_ = nullptr;
     std::unordered_map<std::string, sqlite3_stmt*> stmtCache_;
@@ -330,14 +350,43 @@ private:
         portCacheValid_ = false;
         hourCacheValid_ = false;
         sumCacheValid_ = false;
+        // 视图输出是「SQL 缓存 + pending」的合并结果，底层变化后必须重建。
+        appOutValid_ = false;
+        targetOutValid_ = false;
+        portOutValid_ = false;
     }
 
     std::unordered_map<std::string, EntDelta> pendingApps_;
     std::unordered_map<std::string, EntDelta> pendingTargets_;
     std::unordered_map<std::uint16_t, EntDelta> pendingPorts_;
-    std::unordered_map<std::string, PairDelta> pendingPairs_;
-    std::unordered_map<std::string, AppPortDelta> pendingAppPorts_;
+    // (应用, IP) / (应用, 端口) 的键是整数：应用键哈希（TrafficPairFlat::appHash）与 IP/端口的
+    // 混合，避免 Sample 每秒为每一行拼 "appKey|ip" 字符串再哈希两遍。
+    std::unordered_map<std::uint64_t, PairDelta> pendingPairs_;
+    std::unordered_map<std::uint64_t, AppPortDelta> pendingAppPorts_;
     std::unordered_map<std::string, ConnDelta> pendingConns_;
+    // pending 变化代数：Sample/落库/重置时自增，视图缓存据此判断是否需要重建合并结果。
+    std::uint64_t pendingGen_ = 1;
+
+    // ---- 视图输出缓冲（AppTotalsView 等复用，避免每 0.5s 深拷贝 1024 行）----
+    mutable bool appOutValid_ = false;
+    mutable std::uint64_t appOutGen_ = 0;
+    mutable std::int64_t appOutFromDay_ = -1;
+    mutable std::int64_t appOutToday_ = -1;
+    mutable int appOutLimit_ = 0;
+    mutable std::vector<HistoryAppTotal> appOut_;
+    mutable std::vector<std::string> appOutKeys_;
+    mutable bool targetOutValid_ = false;
+    mutable std::uint64_t targetOutGen_ = 0;
+    mutable std::int64_t targetOutFromDay_ = -1;
+    mutable std::int64_t targetOutToday_ = -1;
+    mutable int targetOutLimit_ = 0;
+    mutable std::vector<HistoryTargetTotal> targetOut_;
+    mutable bool portOutValid_ = false;
+    mutable std::uint64_t portOutGen_ = 0;
+    mutable std::int64_t portOutFromDay_ = -1;
+    mutable std::int64_t portOutToday_ = -1;
+    mutable int portOutLimit_ = 0;
+    mutable std::vector<HistoryPortTotal> portOut_;
 
     // 上一次看到的累计值（用于计算增量）
     struct LastEnt {
@@ -347,8 +396,8 @@ private:
     std::unordered_map<std::string, LastEnt> lastApps_;
     std::unordered_map<std::string, LastEnt> lastTargets_;
     std::unordered_map<std::uint16_t, LastEnt> lastPorts_;
-    std::unordered_map<std::string, LastEnt> lastPairs_;
-    std::unordered_map<std::string, LastEnt> lastAppPorts_;
+    std::unordered_map<std::uint64_t, LastEnt> lastPairs_;
+    std::unordered_map<std::uint64_t, LastEnt> lastAppPorts_;
     std::unordered_map<std::string, std::int64_t> appIds_;
     std::unordered_map<std::string, std::int64_t> targetIds_;
 };

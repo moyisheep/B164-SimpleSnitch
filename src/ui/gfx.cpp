@@ -22,6 +22,24 @@ struct Pt {
     float x, y;
 };
 
+// 从无序缓存里按任意顺序淘汰 n 项（不拷贝 key、不做全表排序），
+// 用于宽度 / 截断结果这类无纹理缓存的增量清理，避免一次性 clear() 造成的重算尖峰。
+template <typename M>
+void EvictSome(M& m, std::size_t n) {
+    auto it = m.begin();
+    while (n > 0 && it != m.end()) {
+        it = m.erase(it);
+        --n;
+    }
+}
+
+// 淘汰节流间隔（按绘制调用数计，一帧大约几百次）：全表扫描 + 批量销毁纹理开销大，
+// 改成隔一段时间才执行一次；超过硬上限时无条件执行，保证内存有界。
+constexpr std::uint64_t kEvictGap = 4096;
+constexpr std::size_t kTexCacheSoft = 3000;
+constexpr std::size_t kTexCacheHard = 6000;
+constexpr std::size_t kTexEvictBatch = 320;
+
 // 生成圆角矩形周长点（顺时针，从右上角弧起点开始），写入固定长度数组 out[kRRPts]。
 void RoundRectPerimeter(float x, float y, float w, float h, float r, Pt* out) {
     if (r > w * 0.5f) r = w * 0.5f;
@@ -414,11 +432,15 @@ void Painter::PopClip() {
 
 SDL_Texture* Painter::GetTextTex(Font f, const std::string& s, Color c, TexEnt** out) {
     const int fi = static_cast<int>(f);
-    char hdr[5] = { static_cast<char>('0' + fi), static_cast<char>(c.r), static_cast<char>(c.g),
-                    static_cast<char>(c.b), static_cast<char>(c.a) };
-    std::string key(hdr, 5);
-    key += s;
-    auto it = cache_.find(key);
+    // 键复用成员缓冲区：查询不再每次拼一个新 std::string（每帧数百次堆分配）。
+    keyBuf_.clear();
+    keyBuf_.push_back(static_cast<char>('0' + fi));
+    keyBuf_.push_back(static_cast<char>(c.r));
+    keyBuf_.push_back(static_cast<char>(c.g));
+    keyBuf_.push_back(static_cast<char>(c.b));
+    keyBuf_.push_back(static_cast<char>(c.a));
+    keyBuf_.append(s);
+    auto it = cache_.find(keyBuf_);
     if (it != cache_.end()) {
         it->second.lastUse = frame_;
         if (out) *out = &it->second;
@@ -441,18 +463,19 @@ SDL_Texture* Painter::GetTextTex(Font f, const std::string& s, Color c, TexEnt**
     e.wPx = tw;
     e.hPx = th;
     e.lastUse = frame_;
-    auto ins = cache_.emplace(std::move(key), e);
+    auto ins = cache_.emplace(keyBuf_, e);  // 仅未命中时拷贝一次键
     if (out) *out = &ins.first->second;
-    if (cache_.size() > 3000) {
-        // 增量淘汰：每次只清理最久未用的 160 项，且只收集迭代器（不拷贝 key）。
-        // 原实现一次性拷贝全部 key 并销毁 1/3 纹理，容易在单帧里造成明显卡顿。
-        constexpr std::size_t kEvictBatch = 160;
+    if (cache_.size() > kTexCacheSoft &&
+        (frame_ - texEvictFrame_ >= kEvictGap || cache_.size() > kTexCacheHard)) {
+        texEvictFrame_ = frame_;
+        // 增量淘汰：只清理最久未用的一批，且只收集迭代器（不拷贝 key）。
+        // 原实现每超过阈值就全表扫描 + nth_element + 销毁一批纹理，容易造成明显卡顿。
         std::vector<std::pair<std::uint64_t, decltype(cache_)::iterator>> order;
         order.reserve(cache_.size());
-        for (auto it = cache_.begin(); it != cache_.end(); ++it) {
-            order.emplace_back(it->second.lastUse, it);
+        for (auto it2 = cache_.begin(); it2 != cache_.end(); ++it2) {
+            order.emplace_back(it2->second.lastUse, it2);
         }
-        const std::size_t cut = order.size() < kEvictBatch ? order.size() : kEvictBatch;
+        const std::size_t cut = order.size() < kTexEvictBatch ? order.size() : kTexEvictBatch;
         std::nth_element(order.begin(), order.begin() + static_cast<std::ptrdiff_t>(cut), order.end(),
                          [](const std::pair<std::uint64_t, decltype(cache_)::iterator>& a,
                             const std::pair<std::uint64_t, decltype(cache_)::iterator>& b) {
@@ -478,14 +501,19 @@ int Painter::RawTextWidthPx(Font f, const char* p, std::size_t n) {
 
 int Painter::TextWidthPx(Font f, const std::string& s) {
     if (s.empty()) return 0;
-    char hdr[2] = { static_cast<char>('0' + static_cast<int>(f)), '\0' };
-    std::string key(hdr, 1);
-    key += s;
-    auto it = widthCache_.find(key);
+    keyBuf_.clear();
+    keyBuf_.push_back(static_cast<char>('0' + static_cast<int>(f)));
+    keyBuf_.append(s);
+    auto it = widthCache_.find(keyBuf_);
     if (it != widthCache_.end()) return static_cast<int>(it->second);
     const int w = RawTextWidthPx(f, s.data(), s.size());
-    if (widthCache_.size() > 8000) widthCache_.clear();
-    widthCache_.emplace(std::move(key), static_cast<float>(w));
+    // 超限时按节流增量淘汰一批（不再一次性 clear()，避免整屏文本重新量宽的尖峰）。
+    if (widthCache_.size() > 8000 &&
+        (frame_ - widthEvictFrame_ >= kEvictGap || widthCache_.size() > 16000)) {
+        widthEvictFrame_ = frame_;
+        EvictSome(widthCache_, 2000);
+    }
+    widthCache_.emplace(keyBuf_, static_cast<float>(w));
     return w;
 }
 
@@ -543,13 +571,15 @@ float Painter::DrawTextCenter(Font f, const std::string& s, float cx, float y, C
 std::string Painter::Fit(Font f, const std::string& s, float maxW) {
     if (s.empty() || TextWidth(f, s) <= maxW) return s;
     // 同一串文本每帧都会被调用：缓存截断结果（字体/DPI 变化时缓存已清空）。
-    char hdr[5];
-    hdr[0] = static_cast<char>('0' + static_cast<int>(f));
+    // 键写入独立缓冲区（Fit 会调用 TextWidthPx，后者复用 keyBuf_）。
     const int mw = static_cast<int>(std::lround(maxW * 4.0f));  // 1/4 逻辑像素量化
-    std::memcpy(hdr + 1, &mw, 4);
-    std::string key(hdr, 5);
-    key += s;
-    auto cit = fitCache_.find(key);
+    char tail[4];
+    std::memcpy(tail, &mw, 4);
+    fitKeyBuf_.clear();
+    fitKeyBuf_.push_back(static_cast<char>('0' + static_cast<int>(f)));
+    fitKeyBuf_.append(tail, 4);
+    fitKeyBuf_.append(s);
+    auto cit = fitCache_.find(fitKeyBuf_);
     if (cit != fitCache_.end()) return cit->second;
     const std::string ell = "…";
     const float ew = TextWidth(f, ell);
@@ -572,8 +602,11 @@ std::string Painter::Fit(Font f, const std::string& s, float maxW) {
         result.assign(s.data(), cut);
         result += ell;
     }
-    if (fitCache_.size() > 4096) fitCache_.clear();
-    fitCache_.emplace(std::move(key), result);
+    if (fitCache_.size() > 4096 && (frame_ - fitEvictFrame_ >= kEvictGap || fitCache_.size() > 8192)) {
+        fitEvictFrame_ = frame_;
+        EvictSome(fitCache_, 1024);
+    }
+    fitCache_.emplace(fitKeyBuf_, result);
     return result;
 }
 

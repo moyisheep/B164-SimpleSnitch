@@ -100,12 +100,16 @@ struct TrafficAppPortRow {
 };
 
 // 全量 (应用, IP) 对与 (应用, 端口) 扁平行，供历史库计算增量。
+// appHash = HashKey(应用归一化键)，与 AppEnt::appHash 同源；历史库据此拼整数键，
+// 不必再为每一行拼 "appKey|ip" 字符串。
 struct TrafficPairFlat {
     std::string appKey;
     std::string appName;
     std::string appPath;
     std::string ipStr;
     std::string host;
+    std::uint64_t appHash = 0;
+    IpAddr ip;  // 供历史库拼整数键（ip.Hash()），不必再解析 ipStr
     std::uint16_t rport = 0;
     std::uint64_t tx = 0, rx = 0, denied = 0;
 };
@@ -114,6 +118,7 @@ struct TrafficAppPortFlat {
     std::string appKey;
     std::string appName;
     std::string appPath;
+    std::uint64_t appHash = 0;
     std::uint16_t port = 0;
     std::uint64_t bytes = 0;
 };
@@ -189,6 +194,9 @@ public:
     bool IpDetail(const std::string& ipText, TrafficIpDetail* out) const;
     // 某远端端口在本次会话里访问过的去重 IP 与累计字节（降序）。
     void PortIps(std::uint16_t port, std::vector<std::pair<std::string, std::uint64_t>>* out) const;
+    // 取进程的真实 exe 路径（复用内部 proc 缓存，未命中才回调 procLookup_）。
+    // 连接表写历史时用它补全路径，避免只按 exe 名生成孤儿应用行。
+    bool ProcPath(std::uint32_t pid, std::uint64_t now, std::string* path) const;
 
     std::uint64_t TxRate() const { return txRate_; }
     std::uint64_t RxRate() const { return rxRate_; }
@@ -207,6 +215,9 @@ public:
 
 private:
     static constexpr int kAppHistSec = 60;
+    // 去重端口 / 去重 IP 集合与端口累计表的上限：防止扫描式端口与长尾 IP 把单行内存撑爆。
+    // 超出后不再新增（已有键照常累计），因此 apps/ports/ips 计数在超限后为下界值。
+    static constexpr std::size_t kPortBytesCap = 256;
 
     struct PortCount {
         std::uint16_t port = 0;
@@ -225,8 +236,11 @@ private:
         std::uint64_t flows = 0;
         std::uint64_t lastTick = 0;
         std::vector<IpAddr> ipList;     // 去重远端 IP（上限 64）
-        std::vector<PortCount> ports;   // 端口字节排行（上限 8）
-        std::unordered_set<std::uint16_t> portSet;  // 去重远端端口（精确计数）
+        std::vector<PortCount> ports;   // 端口字节排行（上限 8，按累计值正确维护）
+        // 每个远端端口的精确累计字节（上限 kPortBytesCap）：排行只保留 Top-8，
+        // 被淘汰端口的累计值必须留在这里，否则后起端口永远追不上早期端口。
+        std::unordered_map<std::uint16_t, std::uint64_t> portBytes;
+        std::unordered_set<std::uint16_t> portSet;  // 去重远端端口（精确计数，上限 kPortBytesCap）
         float histRx[kAppHistSec] = { 0 };
         float histTx[kAppHistSec] = { 0 };
         std::uint8_t histHead = 0;
@@ -242,7 +256,8 @@ private:
         std::uint64_t lastTick = 0;
         std::vector<std::uint64_t> appKeys;
         std::vector<PortCount> ports;
-        std::unordered_set<std::uint16_t> portSet;  // 去重远端端口（精确计数）
+        std::unordered_map<std::uint16_t, std::uint64_t> portBytes;  // 端口精确累计（上限 kPortBytesCap）
+        std::unordered_set<std::uint16_t> portSet;  // 去重远端端口（精确计数，上限 kPortBytesCap）
         mutable std::string host;             // DNS 命中缓存（带 TTL，避免每次采集都加锁查询）
         mutable std::uint64_t hostExpireMs = 0;
     };
@@ -255,7 +270,7 @@ private:
         std::uint64_t denied = 0;
         std::uint64_t lastTick = 0;
         std::vector<std::uint64_t> appKeys;
-        std::unordered_set<IpAddr, IpAddrHash> ipSet;  // 去重远端 IP（精确计数）
+        std::unordered_set<IpAddr, IpAddrHash> ipSet;  // 去重远端 IP（精确计数，上限 kPortBytesCap）
     };
     struct PairEnt {
         std::uint64_t appKey = 0;
@@ -282,7 +297,9 @@ private:
     static std::string BaseName(const std::string& path);
     static void AddUniqueKey(std::vector<std::uint64_t>& v, std::uint64_t key, std::size_t cap);
     static void AddUniqueIp(std::vector<IpAddr>& v, const IpAddr& ip, std::size_t cap);
-    static void AddPort(std::vector<PortCount>& v, std::uint16_t port, std::uint64_t bytes);
+    // 累加端口字节：all 保存精确累计（上限 kPortBytesCap），v 只保留按累计值排名的 Top-N。
+    static void AddPort(std::vector<PortCount>& v, std::unordered_map<std::uint16_t, std::uint64_t>& all,
+                        std::uint16_t port, std::uint64_t bytes);
     static void TopPorts(const std::vector<PortCount>& v, std::uint16_t* first, std::uint16_t* second);
     AppEnt* EnsureApp(const std::string& path, std::uint32_t pid, std::uint64_t now,
                       const std::string& serviceTag = std::string());

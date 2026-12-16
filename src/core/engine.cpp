@@ -176,6 +176,9 @@ bool Engine::Answer(std::uint64_t token, const Decision& d, std::uint64_t nowTic
                                            d.narrowToProto, 0);
             ruleId = set_->AddRule(r);
             table_->Publish(std::make_shared<const CompiledRules>(set_->Compile()));
+            // 永久规则入库后必须通知后端：之前按旧规则被拦下的程序需要重新评估，
+            // 新增的拒绝规则也要落成后端 filter（拒绝 filter 的翻译在 Runtime::PushDenyRules）。
+            if (backend_) backend_->OnRulesChanged();
             cache_.Insert(key, d.action, ruleId, nowTick + kPermanentMs);
             SSN_LOGI("rule added id=%llu action=%s rules=%zu",
                      static_cast<unsigned long long>(ruleId), ToString(d.action),

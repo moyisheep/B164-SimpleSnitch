@@ -1,6 +1,7 @@
 #pragma once
 
-// 程序图标：不依赖资源文件，代码生成圆角蓝底 + 白色盾牌/对勾图案。
+// 程序图标：不依赖资源文件，纯代码生成——深色圆角方块 + 由两段圆弧构成的字母 S
+// （上弧强调蓝 = 下行，下弧青色 = 上行）+ 中心白点（被监视的连接）。
 // 同时用于窗口图标（WM_SETICON / SDL_SetWindowIcon）与托盘图标（CreateIconIndirect）。
 #include <vector>
 

@@ -9,6 +9,7 @@
 #include <ctime>
 #include <filesystem>
 #include <fstream>
+#include <string_view>
 
 #include "log.h"
 #include "traffic.h"
@@ -569,6 +570,7 @@ void HistoryDb::Sample(std::uint64_t nowMs, const TrafficStore& traffic, std::in
         lastPorts_.clear();
         lastPairs_.clear();
         lastAppPorts_.clear();
+        ++pendingGen_;
     }
     Totals d;
     auto diff = [](std::uint64_t c, std::uint64_t l) -> std::uint64_t { return c >= l ? c - l : c; };
@@ -596,10 +598,9 @@ void HistoryDb::Sample(std::uint64_t nowMs, const TrafficStore& traffic, std::in
     hourDelta_.denied += d.denied;
 
     // 应用 / 目标 / 端口增量。
+    bool pendingTouched = false;  // 本轮是否有 pending 变化（决定是否推进 pendingGen_）
     std::vector<TrafficAppRow> apps;
     traffic.CollectApps(&apps);
-    std::string keyScratch;  // 复用容量拼接 pair / app-port 键，避免每秒上千次小分配
-    keyScratch.reserve(320);
     for (const TrafficAppRow& r : apps) {
         // 带服务标签的 svchost 行共用 exe 路径，必须按 AppIdentityKey 拆开，
         // 否则同一秒内后一行会覆盖前一行的增量基线，导致历史少记/错记。
@@ -622,6 +623,7 @@ void HistoryDb::Sample(std::uint64_t nowMs, const TrafficStore& traffic, std::in
             e.tx += dtx;
             e.denied += dden;
             if (r.topPort != 0) e.port = r.topPort;
+            pendingTouched = true;
         }
     }
     std::vector<TrafficIpRow> ips;
@@ -642,6 +644,7 @@ void HistoryDb::Sample(std::uint64_t nowMs, const TrafficStore& traffic, std::in
             e.tx += dtx;
             e.denied += dden;
             if (r.topPort != 0) e.port = r.topPort;
+            pendingTouched = true;
         }
     }
     std::vector<TrafficPortRow> ports;
@@ -660,17 +663,16 @@ void HistoryDb::Sample(std::uint64_t nowMs, const TrafficStore& traffic, std::in
             e.tx += dtx;
             e.denied += dden;
             e.port = r.port;
+            pendingTouched = true;
         }
     }
-    // (应用, 目标 IP) 增量。
+    // (应用, 目标 IP) 增量。键用 (应用哈希, IP 哈希) 的整数混合，不再为每行拼字符串。
     std::vector<TrafficPairFlat> pairs;
     traffic.CollectPairs(&pairs);
     for (const TrafficPairFlat& r : pairs) {
-        keyScratch.clear();
-        keyScratch.append(r.appKey).push_back('|');
-        keyScratch.append(r.ipStr);
-        auto lit = lastPairs_.find(keyScratch);
-        if (lit == lastPairs_.end()) lit = lastPairs_.emplace(keyScratch, LastEnt()).first;
+        const std::uint64_t pkey = MixPairKey(r.appHash, r.ip.Hash());
+        auto lit = lastPairs_.find(pkey);
+        if (lit == lastPairs_.end()) lit = lastPairs_.emplace(pkey, LastEnt()).first;
         LastEnt& last = lit->second;
         const std::uint64_t drx = diff(r.rx, last.rx);
         const std::uint64_t dtx = diff(r.tx, last.tx);
@@ -680,7 +682,7 @@ void HistoryDb::Sample(std::uint64_t nowMs, const TrafficStore& traffic, std::in
         last.denied = r.denied;
         if (r.rport != 0) last.port = r.rport;
         if (drx || dtx || dden) {
-            PairDelta& e = pendingPairs_[keyScratch];
+            PairDelta& e = pendingPairs_[pkey];
             e.appKey = r.appKey;
             e.appName = r.appName;
             e.appPath = r.appPath;
@@ -690,31 +692,30 @@ void HistoryDb::Sample(std::uint64_t nowMs, const TrafficStore& traffic, std::in
             e.tx += dtx;
             e.denied += dden;
             if (r.rport != 0) e.port = r.rport;
+            pendingTouched = true;
         }
     }
     // (应用, 端口) 增量（字节累计，记入 rx 列）。
     std::vector<TrafficAppPortFlat> aport;
     traffic.CollectAppPorts(&aport);
     for (const TrafficAppPortFlat& r : aport) {
-        char pbuf[8];
-        const auto pr = std::to_chars(pbuf, pbuf + sizeof(pbuf), r.port);
-        keyScratch.clear();
-        keyScratch.append(r.appKey).push_back('|');
-        keyScratch.append(pbuf, pr.ptr);
-        auto lit = lastAppPorts_.find(keyScratch);
-        if (lit == lastAppPorts_.end()) lit = lastAppPorts_.emplace(keyScratch, LastEnt()).first;
+        const std::uint64_t pkey = MixPortKey(r.appHash, r.port);
+        auto lit = lastAppPorts_.find(pkey);
+        if (lit == lastAppPorts_.end()) lit = lastAppPorts_.emplace(pkey, LastEnt()).first;
         LastEnt& last = lit->second;
         const std::uint64_t db = diff(r.bytes, last.rx);
         last.rx = r.bytes;
         if (db) {
-            AppPortDelta& e = pendingAppPorts_[keyScratch];
+            AppPortDelta& e = pendingAppPorts_[pkey];
             e.appKey = r.appKey;
             e.appName = r.appName;
             e.appPath = r.appPath;
             e.port = r.port;
             e.rx += db;
+            pendingTouched = true;
         }
     }
+    if (pendingTouched) ++pendingGen_;  // 视图缓存据此判断是否需要重新合并
 }
 
 bool HistoryDb::UpsertTotals(const char* table, std::int64_t ts, const Totals& d) {
@@ -833,11 +834,19 @@ bool HistoryDb::FlushMinute(bool force) {
         sqlite3_stmt* st = CachedStmt(
             "INSERT INTO port_day(day,port,rx,tx,denied,apps) VALUES(?1,?2,?3,?4,?5,?6)"
             " ON CONFLICT(day,port) DO UPDATE SET rx=rx+excluded.rx, tx=tx+excluded.tx,"
-            " denied=denied+excluded.denied, apps=excluded.apps");
+            " denied=denied+excluded.denied, apps=MAX(port_day.apps, excluded.apps)");
         if (!st) {
             ok = false;
         } else {
+            // 端口当日去重应用数：pendingAppPorts_ 的键是 (应用, 端口) 唯一对，按端口计数即去重应用数。
+            // 落库取 MAX(旧值, 新值)，保证该列单调不减（跨多次 flush 不会把已累计的应用数写小）。
+            std::unordered_map<std::uint16_t, std::uint32_t> appCnt;
+            appCnt.reserve(pendingPorts_.size() * 2 + 8);
+            for (const auto& kv : pendingAppPorts_) ++appCnt[kv.second.port];
             for (const auto& kv : pendingPorts_) {
+                std::uint32_t apps = 1;
+                const auto ait = appCnt.find(kv.first);
+                if (ait != appCnt.end() && ait->second > 1) apps = ait->second;
                 sqlite3_reset(st);
                 sqlite3_clear_bindings(st);
                 sqlite3_bind_int64(st, 1, curDay_);
@@ -845,7 +854,7 @@ bool HistoryDb::FlushMinute(bool force) {
                 sqlite3_bind_int64(st, 3, static_cast<std::int64_t>(kv.second.rx));
                 sqlite3_bind_int64(st, 4, static_cast<std::int64_t>(kv.second.tx));
                 sqlite3_bind_int64(st, 5, static_cast<std::int64_t>(kv.second.denied));
-                sqlite3_bind_int64(st, 6, 1);
+                sqlite3_bind_int64(st, 6, static_cast<std::int64_t>(apps));
                 if (sqlite3_step(st) != SQLITE_DONE) {
                     err_ = sqlite3_errmsg(db_);
                     ok = false;
@@ -966,6 +975,7 @@ bool HistoryDb::FlushMinute(bool force) {
     pendingPairs_.clear();
     pendingAppPorts_.clear();
     pendingConns_.clear();
+    ++pendingGen_;  // pending 已并入库，视图合并结果需要重建
     flushFails_ = 0;
     nextFlushTryMs_ = 0;
     InvalidateAggCache();  // 底层聚合表已变化，缓存的 SQL 结果作废（pending 已并入库）
@@ -1097,16 +1107,28 @@ bool HistoryDb::RangeTotals(std::int64_t fromDay, std::int64_t toDayExclusive, s
 }
 
 void HistoryDb::UpdateTargetHost(const std::string& ip, const std::string& host) {
-    if (!db_ || !schemaOk_ || ip.empty() || host.empty()) return;
+    if (ip.empty() || host.empty()) return;
+    UpdateTargetHosts({ std::make_pair(ip, host) });
+}
+
+void HistoryDb::UpdateTargetHosts(const std::vector<std::pair<std::string, std::string>>& items) {
+    if (!db_ || !schemaOk_ || items.empty()) return;
     sqlite3_stmt* up = CachedStmt("UPDATE target SET host=?1 WHERE ip=?2 AND host<>?1");
     if (!up) return;
-    sqlite3_reset(up);
-    sqlite3_clear_bindings(up);
-    sqlite3_bind_text(up, 1, host.c_str(), static_cast<int>(host.size()), SQLITE_TRANSIENT);
-    sqlite3_bind_text(up, 2, ip.c_str(), static_cast<int>(ip.size()), SQLITE_TRANSIENT);
-    const int rc = sqlite3_step(up);
-    sqlite3_reset(up);
-    if (rc == SQLITE_DONE) InvalidateAggCache();  // 目标缓存里的 host 可能已过期
+    bool changed = false;
+    // 一条事务写完所有回填，聚合缓存只在确实有更新时失效一次。
+    const bool inTx = Exec("BEGIN IMMEDIATE;");
+    for (const auto& kv : items) {
+        if (kv.first.empty() || kv.second.empty()) continue;
+        sqlite3_reset(up);
+        sqlite3_clear_bindings(up);
+        sqlite3_bind_text(up, 1, kv.second.c_str(), static_cast<int>(kv.second.size()), SQLITE_TRANSIENT);
+        sqlite3_bind_text(up, 2, kv.first.c_str(), static_cast<int>(kv.first.size()), SQLITE_TRANSIENT);
+        if (sqlite3_step(up) == SQLITE_DONE && sqlite3_changes(db_) > 0) changed = true;
+        sqlite3_reset(up);
+    }
+    if (inTx && !Exec("COMMIT;")) Exec("ROLLBACK;");
+    if (changed) InvalidateAggCache();  // 目标缓存里的 host 可能已过期
 }
 
 void HistoryDb::Flush() {
@@ -1293,16 +1315,23 @@ bool HistoryDb::QueryAppDays(const std::string& ident, int days,
     return true;
 }
 
-bool HistoryDb::QueryAppTotals(int limit, Period period, std::vector<HistoryAppTotal>* out) {
-    if (!out) return false;
-    out->clear();
-    if (!db_ || !schemaOk_) return false;
+const std::vector<HistoryAppTotal>& HistoryDb::AppTotalsView(int limit, Period period, bool* ok) {
+    static const std::vector<HistoryAppTotal> kEmpty;
+    if (ok) *ok = false;
+    if (!db_ || !schemaOk_) return kEmpty;
     if (limit < 1) limit = 1;
     if (limit > 1024) limit = 1024;
     const std::int64_t sec = static_cast<std::int64_t>(std::time(nullptr));
     const std::int64_t fromDay = PeriodStartDay(period, sec);
     const std::int64_t today = LocalDayKey(sec);
     const std::uint64_t nowMs = NowMs();
+    // 缓存与 pending 都没变：直接复用上次的合并结果（零拷贝，快照每 0.5s 都走这条路）。
+    if (appOutValid_ && appOutGen_ == pendingGen_ && appOutFromDay_ == fromDay &&
+        appOutLimit_ == limit && appOutToday_ == today) {
+        ++perfCacheHits_;
+        if (ok) *ok = true;
+        return appOut_;
+    }
     if (appCacheValid_ && appCacheFromDay_ == fromDay && appCacheLimit_ == limit &&
         nowMs - appCacheStampMs_ < kAggCacheMs) {
         ++perfCacheHits_;
@@ -1337,22 +1366,25 @@ bool HistoryDb::QueryAppTotals(int limit, Period period, std::vector<HistoryAppT
             appCacheStampMs_ = nowMs;
         }
     }
-    // 缓存里是 SQL 原始结果（未合并 pending），合并只改 out，不回写缓存。
-    *out = appCache_;
-    // 合并尚未落盘的当前分钟增量：用哈希索引定位，避免原先 O(N×M) 的 LowerCopy 扫描。
+    // 缓存里是 SQL 原始结果（未合并 pending），合并只写 appOut_，不回写缓存。
+    appOut_ = appCache_;
+    appOutKeys_.clear();
+    appOutKeys_.reserve(appOut_.size() + pendingApps_.size() + 16);
+    // 合并尚未落盘的当前分钟增量：索引键用 string_view 指向 appOutKeys_（已预留容量，不会扩容）。
     if (!pendingApps_.empty()) {
-        std::unordered_map<std::string, std::size_t> idx;
-        idx.reserve(out->size() * 2 + 8);
-        for (std::size_t i = 0; i < out->size(); ++i) {
-            const HistoryAppTotal& t = (*out)[i];
-            idx.emplace(LowerCopy(AppIdentityKey(t.name, t.path)), i);
+        std::unordered_map<std::string_view, std::size_t> idx;
+        idx.reserve(appOut_.size() * 2 + 8);
+        for (std::size_t i = 0; i < appOut_.size(); ++i) {
+            const HistoryAppTotal& t = appOut_[i];
+            appOutKeys_.push_back(LowerCopy(AppIdentityKey(t.name, t.path)));
+            idx.emplace(std::string_view(appOutKeys_.back()), i);
         }
         for (const auto& kv : pendingApps_) {
             const EntDelta& e = kv.second;
             const std::string key = LowerCopy(AppIdentityKey(e.name, e.path));
-            const auto it = idx.find(key);
+            const auto it = idx.find(std::string_view(key));
             if (it != idx.end()) {
-                HistoryAppTotal& t = (*out)[it->second];
+                HistoryAppTotal& t = appOut_[it->second];
                 t.rx += e.rx;
                 t.tx += e.tx;
                 t.denied += e.denied;
@@ -1368,28 +1400,52 @@ bool HistoryDb::QueryAppTotals(int limit, Period period, std::vector<HistoryAppT
             t.denied = e.denied;
             t.topPort = e.port;
             t.lastDay = today;
-            idx.emplace(key, out->size());
-            out->push_back(std::move(t));
+            appOutKeys_.push_back(key);
+            idx.emplace(std::string_view(appOutKeys_.back()), appOut_.size());
+            appOut_.push_back(std::move(t));
         }
     }
-    std::sort(out->begin(), out->end(), [](const HistoryAppTotal& a, const HistoryAppTotal& b) {
+    std::sort(appOut_.begin(), appOut_.end(), [](const HistoryAppTotal& a, const HistoryAppTotal& b) {
         return (a.rx + a.tx) > (b.rx + b.tx);
     });
-    if (static_cast<int>(out->size()) > limit) out->resize(static_cast<std::size_t>(limit));
-    return true;
+    if (static_cast<int>(appOut_.size()) > limit) appOut_.resize(static_cast<std::size_t>(limit));
+    // 排序/截断后重排身份键，保证与结果逐行对应（快照侧直接拿它建索引，不再自己拼串）。
+    appOutKeys_.clear();
+    appOutKeys_.reserve(appOut_.size());
+    for (const HistoryAppTotal& t : appOut_)
+        appOutKeys_.push_back(LowerCopy(AppIdentityKey(t.name, t.path)));
+    appOutValid_ = true;
+    appOutGen_ = pendingGen_;
+    appOutFromDay_ = fromDay;
+    appOutLimit_ = limit;
+    appOutToday_ = today;
+    if (ok) *ok = true;
+    return appOut_;
 }
 
-bool HistoryDb::QueryTargetTotals(int limit, Period period,
-                                  std::vector<HistoryTargetTotal>* out) {
+bool HistoryDb::QueryAppTotals(int limit, Period period, std::vector<HistoryAppTotal>* out) {
     if (!out) return false;
-    out->clear();
-    if (!db_ || !schemaOk_) return false;
+    bool ok = false;
+    *out = AppTotalsView(limit, period, &ok);
+    return ok;
+}
+
+const std::vector<HistoryTargetTotal>& HistoryDb::TargetTotalsView(int limit, Period period, bool* ok) {
+    static const std::vector<HistoryTargetTotal> kEmpty;
+    if (ok) *ok = false;
+    if (!db_ || !schemaOk_) return kEmpty;
     if (limit < 1) limit = 1;
     if (limit > 1024) limit = 1024;
     const std::int64_t sec = static_cast<std::int64_t>(std::time(nullptr));
     const std::int64_t fromDay = PeriodStartDay(period, sec);
     const std::int64_t today = LocalDayKey(sec);
     const std::uint64_t nowMs = NowMs();
+    if (targetOutValid_ && targetOutGen_ == pendingGen_ && targetOutFromDay_ == fromDay &&
+        targetOutLimit_ == limit && targetOutToday_ == today) {
+        ++perfCacheHits_;
+        if (ok) *ok = true;
+        return targetOut_;
+    }
     if (targetCacheValid_ && targetCacheFromDay_ == fromDay && targetCacheLimit_ == limit &&
         nowMs - targetCacheStampMs_ < kAggCacheMs) {
         ++perfCacheHits_;
@@ -1424,16 +1480,19 @@ bool HistoryDb::QueryTargetTotals(int limit, Period period,
             targetCacheStampMs_ = nowMs;
         }
     }
-    *out = targetCache_;
+    targetOut_ = targetCache_;
+    // 预留容量：idx 的键是 targetOut_ 元素的 string_view，扩容会让它们悬空。
+    targetOut_.reserve(targetCache_.size() + pendingTargets_.size() + 8);
     if (!pendingTargets_.empty()) {
-        std::unordered_map<std::string, std::size_t> idx;
-        idx.reserve(out->size() * 2 + 8);
-        for (std::size_t i = 0; i < out->size(); ++i) idx.emplace((*out)[i].ip, i);
+        std::unordered_map<std::string_view, std::size_t> idx;
+        idx.reserve(targetOut_.size() * 2 + 8);
+        for (std::size_t i = 0; i < targetOut_.size(); ++i)
+            idx.emplace(std::string_view(targetOut_[i].ip), i);
         for (const auto& kv : pendingTargets_) {
             const EntDelta& e = kv.second;
-            const auto it = idx.find(kv.first);
+            const auto it = idx.find(std::string_view(kv.first));
             if (it != idx.end()) {
-                HistoryTargetTotal& t = (*out)[it->second];
+                HistoryTargetTotal& t = targetOut_[it->second];
                 t.rx += e.rx;
                 t.tx += e.tx;
                 t.denied += e.denied;
@@ -1449,15 +1508,29 @@ bool HistoryDb::QueryTargetTotals(int limit, Period period,
             t.denied = e.denied;
             t.topPort = e.port;
             t.lastDay = today;
-            idx.emplace(t.ip, out->size());
-            out->push_back(std::move(t));
+            idx.emplace(std::string_view(kv.first), targetOut_.size());
+            targetOut_.push_back(std::move(t));
         }
     }
-    std::sort(out->begin(), out->end(), [](const HistoryTargetTotal& a, const HistoryTargetTotal& b) {
-        return (a.rx + a.tx) > (b.rx + b.tx);
-    });
-    if (static_cast<int>(out->size()) > limit) out->resize(static_cast<std::size_t>(limit));
-    return true;
+    std::sort(targetOut_.begin(), targetOut_.end(),
+              [](const HistoryTargetTotal& a, const HistoryTargetTotal& b) {
+                  return (a.rx + a.tx) > (b.rx + b.tx);
+              });
+    if (static_cast<int>(targetOut_.size()) > limit) targetOut_.resize(static_cast<std::size_t>(limit));
+    targetOutValid_ = true;
+    targetOutGen_ = pendingGen_;
+    targetOutFromDay_ = fromDay;
+    targetOutLimit_ = limit;
+    targetOutToday_ = today;
+    if (ok) *ok = true;
+    return targetOut_;
+}
+
+bool HistoryDb::QueryTargetTotals(int limit, Period period, std::vector<HistoryTargetTotal>* out) {
+    if (!out) return false;
+    bool ok = false;
+    *out = TargetTotalsView(limit, period, &ok);
+    return ok;
 }
 
 bool HistoryDb::QueryAppTotal(const std::string& ident, Period period, HistoryAppTotal* out) {
@@ -1560,16 +1633,22 @@ bool HistoryDb::QueryTargetTotal(const std::string& ip, Period period, HistoryTa
     return found;
 }
 
-bool HistoryDb::QueryPortTotals(int limit, Period period, std::vector<HistoryPortTotal>* out) {
-    if (!out) return false;
-    out->clear();
-    if (!db_ || !schemaOk_) return false;
+const std::vector<HistoryPortTotal>& HistoryDb::PortTotalsView(int limit, Period period, bool* ok) {
+    static const std::vector<HistoryPortTotal> kEmpty;
+    if (ok) *ok = false;
+    if (!db_ || !schemaOk_) return kEmpty;
     if (limit < 1) limit = 1;
     if (limit > 256) limit = 256;
     const std::int64_t sec = static_cast<std::int64_t>(std::time(nullptr));
     const std::int64_t fromDay = PeriodStartDay(period, sec);
     const std::int64_t today = LocalDayKey(sec);
     const std::uint64_t nowMs = NowMs();
+    if (portOutValid_ && portOutGen_ == pendingGen_ && portOutFromDay_ == fromDay &&
+        portOutLimit_ == limit && portOutToday_ == today) {
+        ++perfCacheHits_;
+        if (ok) *ok = true;
+        return portOut_;
+    }
     if (portCacheValid_ && portCacheFromDay_ == fromDay && portCacheLimit_ == limit &&
         nowMs - portCacheStampMs_ < kAggCacheMs) {
         ++perfCacheHits_;
@@ -1603,16 +1682,17 @@ bool HistoryDb::QueryPortTotals(int limit, Period period, std::vector<HistoryPor
             portCacheStampMs_ = nowMs;
         }
     }
-    *out = portCache_;
+    portOut_ = portCache_;
+    portOut_.reserve(portCache_.size() + pendingPorts_.size() + 8);
     if (!pendingPorts_.empty()) {
         std::unordered_map<std::uint16_t, std::size_t> idx;
-        idx.reserve(out->size() * 2 + 8);
-        for (std::size_t i = 0; i < out->size(); ++i) idx.emplace((*out)[i].port, i);
+        idx.reserve(portOut_.size() * 2 + 8);
+        for (std::size_t i = 0; i < portOut_.size(); ++i) idx.emplace(portOut_[i].port, i);
         for (const auto& kv : pendingPorts_) {
             const EntDelta& e = kv.second;
             const auto it = idx.find(kv.first);
             if (it != idx.end()) {
-                HistoryPortTotal& t = (*out)[it->second];
+                HistoryPortTotal& t = portOut_[it->second];
                 t.rx += e.rx;
                 t.tx += e.tx;
                 t.denied += e.denied;
@@ -1626,15 +1706,28 @@ bool HistoryDb::QueryPortTotals(int limit, Period period, std::vector<HistoryPor
             t.denied = e.denied;
             t.apps = 1;
             t.lastDay = today;
-            idx.emplace(t.port, out->size());
-            out->push_back(t);
+            idx.emplace(t.port, portOut_.size());
+            portOut_.push_back(t);
         }
     }
-    std::sort(out->begin(), out->end(), [](const HistoryPortTotal& a, const HistoryPortTotal& b) {
+    std::sort(portOut_.begin(), portOut_.end(), [](const HistoryPortTotal& a, const HistoryPortTotal& b) {
         return (a.rx + a.tx) > (b.rx + b.tx);
     });
-    if (static_cast<int>(out->size()) > limit) out->resize(static_cast<std::size_t>(limit));
-    return true;
+    if (static_cast<int>(portOut_.size()) > limit) portOut_.resize(static_cast<std::size_t>(limit));
+    portOutValid_ = true;
+    portOutGen_ = pendingGen_;
+    portOutFromDay_ = fromDay;
+    portOutLimit_ = limit;
+    portOutToday_ = today;
+    if (ok) *ok = true;
+    return portOut_;
+}
+
+bool HistoryDb::QueryPortTotals(int limit, Period period, std::vector<HistoryPortTotal>* out) {
+    if (!out) return false;
+    bool ok = false;
+    *out = PortTotalsView(limit, period, &ok);
+    return ok;
 }
 
 bool HistoryDb::QueryPortTotal(std::uint16_t port, Period period, HistoryPortTotal* out) {
@@ -1645,19 +1738,24 @@ bool HistoryDb::QueryPortTotal(std::uint16_t port, Period period, HistoryPortTot
     const std::int64_t sec = static_cast<std::int64_t>(std::time(nullptr));
     const std::int64_t fromDay = PeriodStartDay(period, sec);
     const std::int64_t today = LocalDayKey(sec);
+    bool found = false;
+    // COUNT(*) 用来区分「库里没有该端口的行」与「有行但字节为 0」：没有数据时必须返回 false，
+    // 否则详情页会把零值当成有效结果（恒 ok=true、流量全 0）。
     Stmt q(db_,
-           "SELECT COALESCE(SUM(rx),0), COALESCE(SUM(tx),0), COALESCE(SUM(denied),0), COALESCE(MAX(day),0),"
+           "SELECT COUNT(*), COALESCE(SUM(rx),0), COALESCE(SUM(tx),0), COALESCE(SUM(denied),0),"
+           " COALESCE(MAX(day),0),"
            " COALESCE((SELECT COUNT(DISTINCT p.app_id) FROM app_port_day p"
            " WHERE p.port=port_day.port AND p.day>=?2),0)"
            " FROM port_day WHERE port=?1 AND day>=?2");
     q.BindI64(1, static_cast<std::int64_t>(port));
     q.BindI64(2, fromDay);
     if (q.Step()) {
-        out->rx = static_cast<std::uint64_t>(q.ColI64(0));
-        out->tx = static_cast<std::uint64_t>(q.ColI64(1));
-        out->denied = static_cast<std::uint64_t>(q.ColI64(2));
-        out->lastDay = q.ColI64(3);
-        out->apps = static_cast<std::uint32_t>(q.ColI64(4));
+        found = q.ColI64(0) > 0;
+        out->rx = static_cast<std::uint64_t>(q.ColI64(1));
+        out->tx = static_cast<std::uint64_t>(q.ColI64(2));
+        out->denied = static_cast<std::uint64_t>(q.ColI64(3));
+        out->lastDay = q.ColI64(4);
+        out->apps = static_cast<std::uint32_t>(q.ColI64(5));
     }
     const auto pit = pendingPorts_.find(port);
     if (pit != pendingPorts_.end()) {
@@ -1665,8 +1763,9 @@ bool HistoryDb::QueryPortTotal(std::uint16_t port, Period period, HistoryPortTot
         out->tx += pit->second.tx;
         out->denied += pit->second.denied;
         if (out->lastDay < today) out->lastDay = today;
+        found = true;
     }
-    return true;
+    return found;
 }
 
 bool HistoryDb::QueryPortApps(std::uint16_t port, int limit, Period period,

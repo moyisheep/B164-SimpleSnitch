@@ -92,4 +92,20 @@ bool QueryProcessServices(std::uint32_t pid, std::string* out);
 std::string QueryProcessServiceTag(std::uint32_t pid);
 bool QueryProcDetail(std::uint32_t pid, ProcDetail* out);
 
+// 程序友好名：读 PE 版本资源里的 FileDescription（其次 ProductName）。
+// 例如 "C:\...\chrome.exe" → "Google Chrome"。取不到返回空串，调用方应回退到 exe 基名。
+// 结果按路径缓存（版本资源不会变），并发安全。
+std::string QueryFriendlyNameForFile(const std::string& pathUtf8);
+
+// 进程是否仍存活。pid==0 恒为 false。只做存在性判断，不校验 PID 复用
+// （PID 复用窗口极短，且调用方只用于「运行中/已退出」的展示级判断）。
+bool IsProcessAlive(std::uint32_t pid);
+
+// 按镜像路径判断是否仍有进程在运行（用于历史行没有 PID 时推断运行状态）。
+// 内部用进程快照 + 短 TTL 缓存，避免每帧枚举全系统进程。
+bool IsPathRunning(const std::string& pathUtf8);
+
+// 进程存活检测的快照缓存 TTL（毫秒）。调用方一般不需要关心，仅供测试与诊断。
+constexpr std::uint64_t SSN_ALIVE_TTL_MS = 2000ull;
+
 }  // namespace ssn

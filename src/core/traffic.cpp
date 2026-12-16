@@ -244,26 +244,37 @@ void TrafficStore::AddUniqueIp(std::vector<IpAddr>& v, const IpAddr& ip, std::si
     if (v.size() < cap) v.push_back(ip);
 }
 
-void TrafficStore::AddPort(std::vector<PortCount>& v, std::uint16_t port, std::uint64_t bytes) {
+void TrafficStore::AddPort(std::vector<PortCount>& v,
+                           std::unordered_map<std::uint16_t, std::uint64_t>& all,
+                           std::uint16_t port, std::uint64_t bytes) {
     if (port == 0) return;
+    // 1) 精确累计：排行被淘汰的端口也必须继续累加，否则后起端口永远追不上早期端口。
+    auto ait = all.find(port);
+    if (ait == all.end()) {
+        // 上限保护：长尾端口不再新增（已有键照常累计）。
+        if (all.size() >= kPortBytesCap) return;
+        ait = all.emplace(port, 0ull).first;
+    }
+    ait->second += bytes;
+    const std::uint64_t total = ait->second;
+    // 2) Top-N 排行按累计值比较（不是按单次增量），保证排行不偏向早期端口。
     for (PortCount& pc : v) {
         if (pc.port == port) {
-            pc.bytes += bytes;
+            pc.bytes = total;
             return;
         }
     }
     if (v.size() < kPortsPerRow) {
-        v.push_back(PortCount{ port, bytes });
+        v.push_back(PortCount{ port, total });
         return;
     }
-    // 已满：只有比当前最小项更大时才替换，保持容量有界且只保留热门端口。
     std::size_t minI = 0;
     for (std::size_t i = 1; i < v.size(); ++i) {
         if (v[i].bytes < v[minI].bytes) minI = i;
     }
-    if (bytes > v[minI].bytes) {
+    if (total > v[minI].bytes) {
         v[minI].port = port;
-        v[minI].bytes = bytes;
+        v[minI].bytes = total;
     }
 }
 
@@ -476,15 +487,16 @@ void TrafficStore::Record(const TrafficDelta& d, std::uint64_t now) {
     const std::uint64_t appKey = a->appHash;
     AddUniqueKey(ip->appKeys, appKey, 32);
     AddUniqueIp(a->ipList, d.raddr, 64);
-    AddPort(a->ports, d.rport, bytes);
-    AddPort(ip->ports, d.rport, bytes);
+    AddPort(a->ports, a->portBytes, d.rport, bytes);
+    AddPort(ip->ports, ip->portBytes, d.rport, bytes);
     if (d.rport != 0) {
-        a->portSet.insert(d.rport);
-        ip->portSet.insert(d.rport);
+        // 去重集合加上限：扫描/长尾端口不再无限增长（已有键照常计数）。
+        if (a->portSet.size() < kPortBytesCap || a->portSet.count(d.rport) != 0) a->portSet.insert(d.rport);
+        if (ip->portSet.size() < kPortBytesCap || ip->portSet.count(d.rport) != 0) ip->portSet.insert(d.rport);
     }
     if (pt) {
         AddUniqueKey(pt->appKeys, appKey, 32);
-        pt->ipSet.insert(d.raddr);
+        if (pt->ipSet.size() < kPortBytesCap || pt->ipSet.count(d.raddr) != 0) pt->ipSet.insert(d.raddr);
     }
 
     const std::uint64_t pk = PairKey(appKey, d.raddr);
@@ -877,7 +889,9 @@ void TrafficStore::CollectPairs(std::vector<TrafficPairFlat>* out) const {
         r.appKey = a.key;
         r.appName = a.name;
         r.appPath = a.path;
+        r.appHash = a.appHash;
         r.ipStr = p.ipStr;
+        r.ip = p.ip;
         r.host = HostFor(p.ip, &p.host, &p.hostExpireMs);
         r.rport = p.rport;
         r.tx = p.tx;
@@ -897,11 +911,28 @@ void TrafficStore::CollectAppPorts(std::vector<TrafficAppPortFlat>* out) const {
             r.appKey = a.key;
             r.appName = a.name;
             r.appPath = a.path;
+            r.appHash = a.appHash;
             r.port = pc.port;
             r.bytes = pc.bytes;
             out->push_back(std::move(r));
         }
     }
+}
+
+bool TrafficStore::ProcPath(std::uint32_t pid, std::uint64_t now, std::string* path) const {
+    if (!path || pid == 0) return false;
+    path->clear();
+    auto it = procCache_.find(pid);
+    if (it != procCache_.end() && it->second.expireMs > now && !it->second.path.empty()) {
+        *path = it->second.path;
+        return true;
+    }
+    std::string p;
+    if (procLookup_ && procLookup_(pid, &p) && !p.empty()) {
+        *path = p;
+        return true;
+    }
+    return false;
 }
 
 void TrafficStore::PortIps(std::uint16_t port,

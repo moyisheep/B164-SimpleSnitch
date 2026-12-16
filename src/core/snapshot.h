@@ -7,7 +7,7 @@
 namespace ssn {
 
 constexpr std::uint32_t kSnapMagic = 0x53534E50u;  // 'SSNP'
-constexpr std::uint32_t kSnapVersion = 11u;
+constexpr std::uint32_t kSnapVersion = 12u;
 
 constexpr int SNAP_APPS = 512;
 constexpr int SNAP_IPS = 512;
@@ -24,11 +24,13 @@ constexpr int SNAP_IP = 48;
 struct SnapApp {
     char name[SNAP_NAME];
     char path[SNAP_PATH];
+    char friendly[SNAP_NAME];  // 程序友好名（PE 版本资源 FileDescription），空=取不到
     std::uint32_t pid;
     std::uint32_t live;   // 该 PID 当前活动 TCP 连接数
     std::uint32_t ips;    // 去重后的远端 IP 数
     std::uint32_t flows;  // 引擎判定过的流数（含放行/拒绝）
     std::uint32_t ports;  // 去重后的远端端口数
+    std::uint32_t running;  // 1=进程仍在运行 0=已退出（无 PID 的历史行按路径判定）
     std::uint16_t topPort;   // 流量最大的远端端口
     std::uint16_t topPort2;  // 次大远端端口
     std::uint16_t limitRx;   // 下载限速 KB/s（0=不限）
@@ -47,10 +49,12 @@ struct SnapApp {
 struct SnapIp {
     char ip[SNAP_IP];
     char host[SNAP_HOST];
+    char liveApp[SNAP_NAME];  // 当前与该 IP 有活动连接的应用名（空=无活动连接）
     std::uint32_t apps;
     std::uint32_t limitHits;  // 目标限速触发次数
     std::uint32_t live;       // 当前活动连接数（连接表）
     std::uint32_t portCount;  // 去重后的远端端口数
+    std::uint32_t running;    // 1=当前有活动连接 0=仅历史
     std::uint16_t topPort;
     std::uint16_t topPort2;
     std::uint64_t tx;
@@ -68,6 +72,8 @@ struct SnapPort {
     std::uint32_t ips;   // 使用该端口的远端 IP 数（本次会话）
     std::uint32_t live;  // 当前活动连接数（连接表）
     std::uint32_t pad2;
+    std::uint32_t running;    // 1=当前有活动连接 0=仅历史
+    char liveApp[SNAP_NAME];  // 当前在该端口上有活动连接的应用名（空=无活动连接）
     std::uint64_t tx;
     std::uint64_t rx;
     std::uint64_t tcpBytes;

@@ -4,3 +4,7 @@ vcpkg_installed/
 *.user
 *.sln
 *.vcxproj*
+
+.workbuddy/
+.workbuddy-ai/
+docs/
