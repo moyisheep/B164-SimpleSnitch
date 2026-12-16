@@ -5302,28 +5302,25 @@ void App::RenderNetControl(Painter& p, float x, float y, float w, float h) {
 
     p.PushClip(x - 4.0f, listTop, cw + 8.0f, viewH);
     Card(p, x, listTop, cw, contentH);
-    // 列布局：状态 | 应用 | 路径 | 总开关 | 局域网 | 互联网 | 特定 IP
+    // 列布局：状态 | 应用（名称 + 路径两行，弹性主列）| 总开关 | 局域网 | 互联网 | 特定 IP
     const float padX = 18.0f;
     const float inner = cw - padX * 2.0f;
     const float stateW = 74.0f;
-    float appW = std::min(230.0f, std::max(120.0f, inner * 0.22f));
     float toggleW = 78.0f;
-    float pathW = inner - stateW - appW - toggleW * 4.0f;
-    if (pathW < 120.0f) {
-        const float k = std::max(0.35f, (inner - stateW - 120.0f) / (appW + toggleW * 4.0f));
-        appW *= k;
+    float appW = inner - stateW - toggleW * 4.0f;
+    if (appW < 200.0f) {
+        // 窄窗口：压缩开关列宽，保证应用列可用。
+        const float k = std::max(0.4f, (inner - stateW - 200.0f) / (toggleW * 4.0f));
         toggleW *= k;
-        pathW = std::max(80.0f, inner - stateW - appW - toggleW * 4.0f);
+        appW = std::max(200.0f, inner - stateW - toggleW * 4.0f);
     }
     const float stateX = x + padX;
     const float appX = stateX + stateW;
-    const float pathX = appX + appW;
     float togX[4];
-    for (int i = 0; i < 4; ++i) togX[i] = pathX + pathW + toggleW * static_cast<float>(i);
+    for (int i = 0; i < 4; ++i) togX[i] = appX + appW + toggleW * static_cast<float>(i);
     const float hy = listTop - netScroll_ + 10.0f;
     p.DrawText(Font::Small, TR("状态"), stateX, hy, kFaint);
     p.DrawText(Font::Small, TR("应用"), appX, hy, kFaint);
-    p.DrawText(Font::Small, TR("路径"), pathX, hy, kFaint);
     p.DrawTextCenter(Font::Small, TR("总开关"), togX[0] + toggleW * 0.5f, hy, kFaint);
     p.DrawTextCenter(Font::Small, TR("局域网"), togX[1] + toggleW * 0.5f, hy, kFaint);
     p.DrawTextCenter(Font::Small, TR("互联网"), togX[2] + toggleW * 0.5f, hy, kFaint);
@@ -5350,11 +5347,16 @@ void App::RenderNetControl(Painter& p, float x, float y, float w, float h) {
         const int idBase = ui::kIdNetRow + static_cast<int>(i) * 8;
         const float midY = ry + rowH * 0.5f - 1.0f;
         DrawStateCell(p, stateX, midY, r.running, "运行中", "未运行");
+        // 应用列：图标 + 名称（首行）+ 路径（次行，中间省略），悬浮显示完整路径。
         DrawAppIcon(p, appX, ry + (rowH - 28.0f) * 0.5f - 1.0f, r.path, r.name, 28.0f);
-        p.DrawText(Font::Medium, p.Fit(Font::Medium, r.name, std::max(40.0f, appW - 38.0f)), appX + 34.0f,
-                   ry + (rowH - p.TextHeight(Font::Medium)) * 0.5f - 1.0f, kText);
-        p.DrawText(Font::Small, p.Fit(Font::Small, r.path, std::max(40.0f, pathW - 12.0f)), pathX,
-                   ry + (rowH - p.TextHeight(Font::Small)) * 0.5f - 1.0f, kFaint);
+        const float textX = appX + 34.0f;
+        const float textW = std::max(60.0f, appW - 40.0f);
+        p.DrawText(Font::Medium, p.Fit(Font::Medium, r.name, textW), textX, ry + 7.0f, kText);
+        if (!r.path.empty()) {
+            p.DrawText(Font::Small, FitDir(p, r.path, textW), textX,
+                       ry + rowH - p.TextHeight(Font::Small) - 8.0f, kFaint);
+            if (Hover(appX, ry, appW, rowH - 2.0f)) pathTip_ = r.path;
+        }
 
         const float th = 22.0f;
         const float cellY = ry + (rowH - th) * 0.5f;
