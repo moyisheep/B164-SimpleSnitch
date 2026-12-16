@@ -17,6 +17,7 @@
 #include <filesystem>
 #include <fstream>
 #include <memory>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -25,6 +26,7 @@
 #include "ring.h"
 #include "runtime.h"
 #include "win_acl.h"
+#include "win_pe.h"
 
 namespace ssn {
 std::string g_svcHomeOverride;
@@ -155,6 +157,30 @@ bool HardenDirAcl(const std::wstring& dir) {
     }
     LocalFree(sd);
     return ok;
+}
+
+std::string Narrow(const std::wstring& s) {
+    if (s.empty()) return std::string();
+    const int n = WideCharToMultiByte(CP_UTF8, 0, s.c_str(), static_cast<int>(s.size()), nullptr, 0,
+                                      nullptr, nullptr);
+    if (n <= 0) return std::string();
+    std::string out(static_cast<std::size_t>(n), '\0');
+    WideCharToMultiByte(CP_UTF8, 0, s.c_str(), static_cast<int>(s.size()), out.data(), n, nullptr,
+                        nullptr);
+    return out;
+}
+
+// 复制文件并在共享冲突时重试：旧服务进程可能刚收到停止命令但尚未完全释放 exe/DLL。
+bool CopyFileRetry(const std::wstring& src, const std::wstring& dst, DWORD* err) {
+    for (int i = 0; i < 25; ++i) {
+        if (CopyFileW(src.c_str(), dst.c_str(), FALSE)) return true;
+        const DWORD e = GetLastError();
+        if (err) *err = e;
+        if (e != ERROR_SHARING_VIOLATION && e != ERROR_LOCK_VIOLATION && e != ERROR_ACCESS_DENIED)
+            return false;
+        Sleep(200);
+    }
+    return false;
 }
 
 class PipeServer {
@@ -535,7 +561,7 @@ private:
     std::deque<std::string> pendingReplies_;
 };
 
-void HostMain(HANDLE stopEvent) {
+bool HostMain(HANDLE stopEvent) {
     const std::string baseHome = g_svcHomeOverride.empty() ? ServiceHome() : g_svcHomeOverride;
     CreateDirectoryA(baseHome.c_str(), nullptr);
     Log::Get().SetFile((baseHome + "\\service.log").c_str());
@@ -547,19 +573,22 @@ void HostMain(HANDLE stopEvent) {
     Runtime rt;
     if (!rt.Init(home, false)) {
         SSN_LOGE("service runtime init failed");
-        return;
+        return false;
     }
     SSN_LOGI("service host running home=%s", home.c_str());
+    bool ok = true;
     {
         PipeServer server;
         if (!server.Ok()) {
             SSN_LOGE("pipe server init failed");
+            ok = false;
         } else {
             server.Loop(&rt, stopEvent);
         }
     }
     rt.Shutdown();
-    SSN_LOGI("service host stopped");
+    SSN_LOGI("service host stopped ok=%d", ok ? 1 : 0);
+    return ok;
 }
 
 SERVICE_STATUS_HANDLE g_ssh = nullptr;
@@ -589,8 +618,13 @@ void WINAPI SvcMain(DWORD, LPWSTR*) {
     g_svcStop = CreateEventW(nullptr, TRUE, FALSE, nullptr);
     g_status.dwCurrentState = SERVICE_RUNNING;
     SetServiceStatus(g_ssh, &g_status);
-    HostMain(g_svcStop);
+    const bool ok = HostMain(g_svcStop);
     g_status.dwCurrentState = SERVICE_STOPPED;
+    if (!ok) {
+        // 让 SCM/事件查看器能看出「服务启动后立刻退出」而不是正常停止。
+        g_status.dwWin32ExitCode = ERROR_SERVICE_SPECIFIC_ERROR;
+        g_status.dwServiceSpecificExitCode = 1;
+    }
     SetServiceStatus(g_ssh, &g_status);
 }
 
@@ -603,12 +637,19 @@ BOOL WINAPI ConsoleCtrl(DWORD) {
 
 int RunServiceHost(bool consoleMode, const std::string& homeOverride) {
     g_svcHomeOverride = homeOverride;
+    // 在 StartServiceCtrlDispatcher 之前就落日志：服务启动阶段失败（缺运行库、目录权限、
+    // 非 SCM 拉起）时才有线索可查，否则只能看到事件查看器里一句「等待连接超时」。
+    {
+        const std::string base = g_svcHomeOverride.empty() ? ServiceHome() : g_svcHomeOverride;
+        std::error_code ec;
+        std::filesystem::create_directories(base, ec);
+        Log::Get().SetFile((base + "\\service.log").c_str());
+    }
     if (consoleMode) {
         HANDLE stop = CreateEventW(nullptr, TRUE, FALSE, nullptr);
         g_consoleStop = stop;
         SetConsoleCtrlHandler(ConsoleCtrl, TRUE);
-        HostMain(stop);
-        return 0;
+        return HostMain(stop) ? 0 : 1;
     }
     SERVICE_TABLE_ENTRYW table[] = {
         { const_cast<LPWSTR>(kSvcName), SvcMain },
@@ -703,7 +744,14 @@ bool InstallService(std::string* err) {
     SC_HANDLE svc = OpenServiceW(scm, kSvcName, SERVICE_ALL_ACCESS);
     const DWORD openErr = svc ? ERROR_SUCCESS : GetLastError();
     if (!svc && openErr != ERROR_SERVICE_DOES_NOT_EXIST) {
-        if (err) *err = "OpenService 失败 rc=" + std::to_string(openErr);
+        if (err) {
+            if (openErr == ERROR_SERVICE_MARKED_FOR_DELETE)
+                *err = "旧服务正在删除中（刚卸载过），请等待几秒后重试安装";
+            else if (openErr == ERROR_ACCESS_DENIED)
+                *err = "打开已有服务被拒绝（需要管理员权限）rc=" + std::to_string(openErr);
+            else
+                *err = "OpenService 失败 rc=" + std::to_string(openErr);
+        }
         CloseServiceHandle(scm);
         return false;
     }
@@ -724,6 +772,12 @@ bool InstallService(std::string* err) {
     }
     std::error_code ec;
     std::filesystem::create_directories(std::filesystem::path(binDir), ec);
+    if (ec) {
+        if (err) *err = "创建服务目录失败：" + ec.message();
+        if (svc) CloseServiceHandle(svc);
+        CloseServiceHandle(scm);
+        return false;
+    }
     if (!HardenDirAcl(binDir)) {
         // 目录可写时 SYSTEM 服务二进制可被普通用户替换提权：ACL 收紧失败必须中止安装。
         const DWORD ae = GetLastError();
@@ -733,13 +787,72 @@ bool InstallService(std::string* err) {
         CloseServiceHandle(scm);
         return false;
     }
-    const bool samePath = (_wcsicmp(exe, dstExe.c_str()) == 0);
-    if (!samePath && !CopyFileW(exe, dstExe.c_str(), FALSE)) {
-        const DWORD ce = GetLastError();
-        if (err) *err = "复制服务程序到 " + baseHome + "\\bin 失败 rc=" + std::to_string(ce);
+    auto fail = [&](const std::string& msg) {
+        if (err) *err = msg;
         if (svc) CloseServiceHandle(svc);
         CloseServiceHandle(scm);
         return false;
+    };
+    // 源目录 = 当前 exe 所在目录。服务 exe 必须连同运行期 DLL 一起落到 bin：只复制 exe 时
+    // 服务进程因缺 SDL3/sqlite3 等依赖在加载阶段就失败，SCM 只能报「等待服务连接超时」，
+    // 安装看似成功但服务永远起不来（历史故障：事件 7009）。
+    std::wstring srcDir(exe);
+    const std::size_t slash = srcDir.find_last_of(L"\\/");
+    if (slash != std::wstring::npos) srcDir.resize(slash);
+    const bool sameDir = (_wcsicmp(srcDir.c_str(), binDir.c_str()) == 0);
+    const bool samePath = (_wcsicmp(exe, dstExe.c_str()) == 0);
+    if (!samePath) {
+        DWORD ce = 0;
+        if (!CopyFileRetry(exe, dstExe, &ce))
+            return fail("复制服务程序到 " + baseHome + "\\bin 失败 rc=" + std::to_string(ce));
+    }
+    if (!sameDir) {
+        // 复制全部运行期 DLL：exe 只直接依赖 SDL3/SDL3_ttf/sqlite3，而 SDL3_ttf 还二级依赖
+        // freetype/libpng/brotli/bz2/zlib，只按导入表复制会漏掉后者。
+        std::error_code dec;
+        int copied = 0;
+        for (std::filesystem::directory_iterator it(srcDir, dec), end; !dec && it != end;
+             it.increment(dec)) {
+            std::error_code fec;
+            if (!it->is_regular_file(fec) || fec) continue;
+            const std::wstring fn = it->path().filename().wstring();
+            if (fn.size() < 5 || _wcsicmp(fn.c_str() + fn.size() - 4, L".dll") != 0) continue;
+            DWORD ce = 0;
+            if (!CopyFileRetry(it->path().wstring(), binDir + L"\\" + fn, &ce))
+                return fail("复制运行库 " + Narrow(fn) + " 失败 rc=" + std::to_string(ce));
+            ++copied;
+        }
+        if (dec) return fail("读取程序目录失败：" + dec.message());
+        SSN_LOGI("installed %d runtime dll(s) into %s", copied, baseHome.c_str());
+    }
+    // 依赖校验：递归闭包。exe 只直接依赖 SDL3/SDL3_ttf/sqlite3，而 SDL3_ttf 还依赖
+    // freetype/libpng/brotli/bz2/zlib；任何一环缺失都会让服务进程在加载阶段失败。
+    {
+        std::vector<std::wstring> queue{ dstExe };
+        std::set<std::wstring> visited;
+        std::set<std::string> missingSet;
+        while (!queue.empty()) {
+            const std::wstring cur = queue.back();
+            queue.pop_back();
+            for (const std::wstring& d : PeImportDlls(cur)) {
+                if (IsApiSetName(d) || SystemDllExists(d)) continue;
+                const std::wstring p = binDir + L"\\" + d;
+                if (GetFileAttributesW(p.c_str()) == INVALID_FILE_ATTRIBUTES) {
+                    missingSet.insert(Narrow(d));
+                    continue;
+                }
+                if (visited.insert(d).second) queue.push_back(p);
+            }
+        }
+        if (!missingSet.empty()) {
+            std::string missing;
+            for (const std::string& m : missingSet) {
+                if (!missing.empty()) missing += ", ";
+                missing += m;
+            }
+            return fail("服务程序缺少运行库：" + missing +
+                        "（请从包含全部 DLL 的构建/发布目录重新运行安装）");
+        }
     }
     const std::wstring cmd = L"\"" + dstExe + L"\" --svc";
     if (!svc) {
@@ -759,11 +872,36 @@ bool InstallService(std::string* err) {
     }
     MigrateUserDataToServiceBase(baseHome);
     const BOOL started = StartServiceW(svc, 0, nullptr);
-    const DWORD se = GetLastError();
+    const DWORD se = started ? ERROR_SUCCESS : GetLastError();
+    // 必须确认真正进入 RUNNING：进程缺 DLL 或初始化失败时 SCM 会在 30s 后判定超时，
+    // 只看 StartService 返回值会让安装「假成功」，用户看到服务永远处于已停止。
+    bool running = false;
+    DWORD lastState = 0;
+    for (int i = 0; i < 320; ++i) {  // 最多约 32 秒
+        SERVICE_STATUS_PROCESS ssp{};
+        DWORD need = 0;
+        if (QueryServiceStatusEx(svc, SC_STATUS_PROCESS_INFO, reinterpret_cast<LPBYTE>(&ssp),
+                                 sizeof(ssp), &need)) {
+            lastState = ssp.dwCurrentState;
+            if (ssp.dwCurrentState == SERVICE_RUNNING) {
+                running = true;
+                break;
+            }
+            if (ssp.dwCurrentState == SERVICE_STOPPED && i > 10) break;  // 进程已退出
+        }
+        Sleep(100);
+    }
     CloseServiceHandle(svc);
     CloseServiceHandle(scm);
     if (!started && se != ERROR_SERVICE_ALREADY_RUNNING) {
         if (err) *err = "StartService 失败 rc=" + std::to_string(se);
+        return false;
+    }
+    if (!running) {
+        if (err)
+            *err = "服务已注册但未能进入运行状态（state=" + std::to_string(lastState) +
+                   "）。请查看 " + baseHome + "\\service.log 与事件查看器；常见原因：运行库缺失、" +
+                   "ProgramData 目录权限异常、后台初始化失败。";
         return false;
     }
     return true;

@@ -52,3 +52,7 @@ ss_add_test(test_procinfo
   "${SS_ROOT}/src/platform/win_procinfo.cpp"
   "${SS_ROOT}/src/core/log.cpp")
 target_link_libraries(test_procinfo PRIVATE iphlpapi wintrust crypt32)
+
+ss_add_test(test_pe
+  "${CMAKE_CURRENT_SOURCE_DIR}/test_pe.cpp"
+  "${SS_ROOT}/src/platform/win_pe.cpp")
