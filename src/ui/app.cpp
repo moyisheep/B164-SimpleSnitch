@@ -982,6 +982,7 @@ void App::SortModel() {
         case 11: cmp = CmpNum(static_cast<int>(a.running), static_cast<int>(b.running)); break;
         case 12: cmp = a.path.compare(b.path); break;
         case 13: cmp = CmpNum(a.pid, b.pid); break;
+        case 14: cmp = CmpNum(a.rx + a.tx, b.rx + b.tx); break;
         default: cmp = CmpNum(a.rx, b.rx); break;
         }
         return desc ? (cmp > 0) : (cmp < 0);
@@ -1284,7 +1285,7 @@ void App::LoadUiPrefs() {
             searchDomains_ = j.value("searchDomains", std::string());
             const int sortVer = j.value("sortVersion", 1);
             if (sortVer >= 2) {
-                appsSortCol_ = std::clamp(j.value("appsSortCol", appsSortCol_), 0, 13);
+                appsSortCol_ = std::clamp(j.value("appsSortCol", appsSortCol_), 0, 14);
                 appsSortDesc_ = j.value("appsSortDesc", appsSortDesc_);
                 ipsSortCol_ = std::clamp(j.value("ipsSortCol", ipsSortCol_), 0, 12);
                 ipsSortDesc_ = j.value("ipsSortDesc", ipsSortDesc_);

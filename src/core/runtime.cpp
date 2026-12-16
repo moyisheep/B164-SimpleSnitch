@@ -25,6 +25,39 @@
 #endif
 
 namespace ssn {
+
+// 校验客户端提交的可写目录（export_history / set_data_dir）。比 SafeBackupPath 宽松：
+// 不拒绝 ProgramData（SimpleSnitch 数据本就住在 ProgramData\SimpleSnitch），也不做文件扩展名检查。
+// 放在 ssn 作用域（而非匿名 namespace），供 service.cpp 链接调用。
+bool SafeDataDir(const std::string& dir, std::string* err) {
+    namespace fs = std::filesystem;
+    if (dir.empty()) {
+        if (err) *err = "目录为空";
+        return false;
+    }
+    const fs::path p(dir);
+    auto reject = [&](const std::string& why) -> bool {
+        if (err) *err = "目录不安全：" + why;
+        return false;
+    };
+    if (!p.is_absolute()) return reject("需要绝对路径");
+    for (const auto& part : p)
+        if (part == "..") return reject("不允许包含 ..");
+    std::error_code ec;
+    const fs::path canon = fs::weakly_canonical(p, ec);
+    std::string low = (ec ? p : canon).string();
+    for (char& c : low)
+        if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
+    static const char* const kBad[] = {
+        "\\windows\\", "\\program files", "\\system volume information", "\\$recycle.bin",
+        "\\recovery\\", "\\perflogs\\", "\\boot\\"
+    };
+    for (const char* d : kBad)
+        if (low.find(d) != std::string::npos) return reject("不允许使用系统目录");
+    if (low.size() == 3 && low[1] == ':' && low[2] == '\\') return reject("不允许使用驱动器根目录");
+    return true;
+}
+
 namespace {
 
 constexpr std::uint64_t kSaveIntervalMs = 5000ull;
@@ -112,37 +145,6 @@ bool SafeBackupPath(const std::string& file, std::string* err) {
     for (const char* e : kBadExt)
         if (ext == e) return reject("不允许覆盖可执行、配置或临时文件");
     if (fs::is_directory(p, ec)) return reject("目标是目录");
-    return true;
-}
-
-// 校验客户端提交的可写目录（export_history / set_data_dir）。比 SafeBackupPath 宽松：
-// 不拒绝 ProgramData（SimpleSnitch 数据本就住在 ProgramData\SimpleSnitch），也不做文件扩展名检查。
-bool SafeDataDir(const std::string& dir, std::string* err) {
-    namespace fs = std::filesystem;
-    if (dir.empty()) {
-        if (err) *err = "目录为空";
-        return false;
-    }
-    const fs::path p(dir);
-    auto reject = [&](const std::string& why) -> bool {
-        if (err) *err = "目录不安全：" + why;
-        return false;
-    };
-    if (!p.is_absolute()) return reject("需要绝对路径");
-    for (const auto& part : p)
-        if (part == "..") return reject("不允许包含 ..");
-    std::error_code ec;
-    const fs::path canon = fs::weakly_canonical(p, ec);
-    std::string low = (ec ? p : canon).string();
-    for (char& c : low)
-        if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
-    static const char* const kBad[] = {
-        "\\windows\\", "\\program files", "\\system volume information", "\\$recycle.bin",
-        "\\recovery\\", "\\perflogs\\", "\\boot\\"
-    };
-    for (const char* d : kBad)
-        if (low.find(d) != std::string::npos) return reject("不允许使用系统目录");
-    if (low.size() == 3 && low[1] == ':' && low[2] == '\\') return reject("不允许使用驱动器根目录");
     return true;
 }
 

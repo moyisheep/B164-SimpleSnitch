@@ -1296,7 +1296,7 @@ void App::RenderApps(Painter& p, float x, float y, float w, float h) {
     const float inner = w - padX * 2.0f;
     // 全部列（表头右键「显示列」菜单按此清单开关）：状态、应用（弹性主列）、文件位置、PID、
     // 可选列（窄窗口自动隐藏）与核心列。
-    const ColDef all[14] = {
+    const ColDef all[15] = {
         { "状态", 64.0f, false, 11, true },       { "应用", 170.0f, false, 0, false },
         { "文件位置", 170.0f, false, 12, false }, { "PID", 64.0f, true, 13, true },
         { "连接数", 50.0f, true, 1, true },       { "IP 数", 46.0f, true, 2, true },
@@ -1304,15 +1304,16 @@ void App::RenderApps(Painter& p, float x, float y, float w, float h) {
         { "上传速率", 78.0f, true, 5, true },     { "下载", 72.0f, true, 6, true },
         { "上传", 72.0f, true, 7, true },         { "趋势", 70.0f, false, 10, true },
         { "拒绝", 50.0f, true, 8, true },         { "最近", 60.0f, true, 9, true },
+        { "总流量", 84.0f, true, 14, true },
     };
-    const bool opt[14] = { false, false, false, false, true, true, true,
-                           false, false, false, false, false, true, false };
+    const bool opt[15] = { false, false, false, false, true, true, true,
+                           false, false, false, false, false, true, false, false };
     ColDef cols[16];
     float cw[16];
     float colX[17];
     int keys[16];
     int flexIdx = -1;
-    const int nc = BuildVisibleCols(all, opt, 14, colApps_, inner, 1, all[1].w, 100, cols, cw, keys, &flexIdx);
+    const int nc = BuildVisibleCols(all, opt, 15, colApps_, inner, 1, all[1].w, 100, cols, cw, keys, &flexIdx);
     auto layout = [&]() {
         FitCols(colApps_, nc, keys, cw, inner, flexIdx);
         colX[0] = x + padX;
@@ -1469,6 +1470,7 @@ void App::RenderApps(Painter& p, float x, float y, float w, float h) {
                     DrawSpark(p, colX[c] + 4.0f, ry + 14.0f, cw[c] - 16.0f, 18.0f, a.sparkRx, a.sparkTx,
                               SNAP_SPARK);
                     break;
+                case 14: p.DrawTextRight(Font::Body, FmtBytes(a.rx + a.tx), rx, nty, kText); break;
                 default:
                     // 最近：会话内用单调毫秒 tick；纯历史行（无 tick）改用历史库最后活跃日。
                     if (a.lastTick != 0) {
@@ -1932,21 +1934,22 @@ void App::RenderTargets(Painter& p, float x, float y, float w, float h) {
 
     const float padX = 18.0f;
     const float inner = w - padX * 2.0f;
-    const ColDef all[12] = {
+    const ColDef all[13] = {
         { "状态", 64.0f, false, 12, true },   { "IP", 150.0f, false, 1, false },
         { "域名", 180.0f, false, 0, false },  { "连接数", 50.0f, true, 10, true },
         { "应用数", 50.0f, true, 3, true },   { "端口数", 50.0f, true, 11, true },
         { "下载速率", 84.0f, true, 4, true }, { "上传速率", 84.0f, true, 5, true },
         { "下载", 78.0f, true, 6, true },     { "上传", 78.0f, true, 7, true },
         { "拒绝", 50.0f, true, 8, true },     { "最近", 66.0f, true, 9, true },
+        { "总流量", 84.0f, true, 13, true },
     };
-    const bool opt[12] = { false, false, false, true, true, true, false, false, false, false, true, false };
+    const bool opt[13] = { false, false, false, true, true, true, false, false, false, false, true, false, false };
     ColDef cols[13];
     float cw[13];
     float colX[14];
     int keys[13];
     int flexIdx = -1;
-    const int nc = BuildVisibleCols(all, opt, 12, colIps_, inner, 1, all[1].w, 101, cols, cw, keys, &flexIdx);
+    const int nc = BuildVisibleCols(all, opt, 13, colIps_, inner, 1, all[1].w, 101, cols, cw, keys, &flexIdx);
     auto layout = [&]() {
         FitCols(colIps_, nc, keys, cw, inner, flexIdx);
         colX[0] = x + padX;
@@ -2077,6 +2080,7 @@ void App::RenderTargets(Painter& p, float x, float y, float w, float h) {
                     if (a.denied > 0) p.DrawTextRight(Font::Body, FmtNum(a.denied), rx, nty, kDeny);
                     else p.DrawTextRight(Font::Body, "-", rx, nty, kFaint);
                     break;
+                case 13: p.DrawTextRight(Font::Body, FmtBytes(a.rx + a.tx), rx, nty, kText); break;
                 default:
                     p.DrawTextRight(Font::Small, FmtAgo(a.lastTick, now_), rx, ry + 14.0f, kDim);
                     break;
@@ -2418,12 +2422,13 @@ void App::RenderPorts(Painter& p, float x, float y, float w, float h) {
 
     const float padX = 18.0f;
     const float inner = w - padX * 2.0f;
-    constexpr int kCols = 10;
+    constexpr int kCols = 11;
     const ColDef all[kCols] = {
         { "状态", 72.0f, false, 9, true }, { "端口", 80.0f, false, 0, false }, { "服务", 150.0f, false, 1, false },
         { "应用数", 56.0f, true, 2, true }, { "连接数", 54.0f, true, 7, true }, { "IP 数", 50.0f, true, 8, true },
         { "下载", 84.0f, true, 3, true },   { "上传", 84.0f, true, 4, true },   { "拒绝", 54.0f, true, 5, true },
         { "最近", 68.0f, true, 6, true },
+        { "总流量", 84.0f, true, 10, true },
     };
     const bool opt[kCols] = {};
     ColDef cols[kCols];
@@ -2529,6 +2534,7 @@ void App::RenderPorts(Painter& p, float x, float y, float w, float h) {
                 }
                 case 3: p.DrawTextRight(Font::Body, FmtBytes(r.rx), rxr, nty, kText); break;
                 case 4: p.DrawTextRight(Font::Body, FmtBytes(r.tx), rxr, nty, kText); break;
+                case 10: p.DrawTextRight(Font::Body, FmtBytes(r.rx + r.tx), rxr, nty, kText); break;
                 case 5:
                     if (r.denied > 0) p.DrawTextRight(Font::Body, FmtNum(r.denied), rxr, nty, kDeny);
                     else p.DrawTextRight(Font::Body, "-", rxr, nty, kFaint);
@@ -2853,22 +2859,23 @@ void App::RenderDomains(Painter& p, float x, float y, float w, float h) {
 
     const float padX = 18.0f;
     const float inner = w - padX * 2.0f;
-    const ColDef all[13] = {
+    const ColDef all[14] = {
         { "状态", 64.0f, false, 12, true },     { "域名", 200.0f, false, 0, false },
         { "IP 数", 56.0f, true, 1, true },      { "域名数", 56.0f, true, 2, true },
         { "应用数", 56.0f, true, 3, true },     { "端口数", 56.0f, true, 4, true },
         { "连接数", 56.0f, true, 5, true },     { "下载速率", 84.0f, true, 10, true },
         { "上传速率", 84.0f, true, 11, true },  { "下载", 78.0f, true, 6, true },
         { "上传", 78.0f, true, 7, true },       { "拒绝", 54.0f, true, 8, true },
-        { "最近", 66.0f, true, 9, true },
+{ "最近", 66.0f, true, 9, true },
+        { "总流量", 84.0f, true, 13, true },
     };
-    const bool opt[13] = { false, false, true, true, true, true, true, false, false, false, false, true, false };
+    const bool opt[14] = { false, false, true, true, true, true, true, false, false, false, false, true, false, false };
     ColDef cols[14];
     float cw[14];
     float colX[15];
     int keys[14];
     int flexIdx = -1;
-    const int nc = BuildVisibleCols(all, opt, 13, colDomains_, inner, 1, all[1].w, 100, cols, cw, keys, &flexIdx);
+    const int nc = BuildVisibleCols(all, opt, 14, colDomains_, inner, 1, all[1].w, 100, cols, cw, keys, &flexIdx);
     auto layout = [&]() {
         FitCols(colDomains_, nc, keys, cw, inner, flexIdx);
         colX[0] = x + padX;
@@ -2955,6 +2962,7 @@ void App::RenderDomains(Painter& p, float x, float y, float w, float h) {
                     break;
                 case 6: p.DrawTextRight(Font::Body, FmtBytes(d.rx), rx, nty, kText); break;
                 case 7: p.DrawTextRight(Font::Body, FmtBytes(d.tx), rx, nty, kText); break;
+                case 13: p.DrawTextRight(Font::Body, FmtBytes(d.rx + d.tx), rx, nty, kText); break;
                 case 8:
                     if (d.denied > 0) p.DrawTextRight(Font::Body, FmtNum(d.denied), rx, nty, kDeny);
                     else p.DrawTextRight(Font::Body, "-", rx, nty, kFaint);
@@ -3108,6 +3116,20 @@ void App::RenderConnections(Painter& p, float x, float y, float w, float h) {
             const std::string nm = c.name.empty()
                                        ? (c.pid == 0 ? TR("系统") : ("pid " + std::to_string(c.pid)))
                                        : c.name;
+            // 右键复用应用菜单：查看详情 / 禁止联网 / 限速 / 配额等（补上连接页缺失的防火墙动作入口）。
+            if (hit) {
+                std::string p;
+                if (c.pid != 0)
+                    for (const AppRow& a : model_.apps)
+                        if (a.pid == c.pid) {
+                            p = a.path;
+                            break;
+                        }
+                hoverTarget_.kind = 1;
+                hoverTarget_.key = AppIdentForConn(nm, c.pid);
+                hoverTarget_.label = nm;
+                hoverTarget_.path = p;
+            }
             const Color dot = kIconPalette[NameHash(nm) % 8];
             const Color textC = ended ? kFaint : kText;
             const Color dimC = ended ? kFaint : kDim;
