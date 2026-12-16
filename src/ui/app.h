@@ -437,6 +437,15 @@ private:
     void OpenIpDetail(const std::string& ip);
     void OpenPortDetail(int port);
     void GoBackDetail();
+    // 详情导航栈：返回按钮一次回到列表页，面包屑可直达任意中间层（避免逐层点返回）。
+    void PushDetailNode();
+    void JumpDetail(std::size_t depth);
+    std::string DetailLabel(int kind, const std::string& key) const;
+    // 返回 true 表示本帧发生了跳转（调用方应立即结束本页绘制）。
+    bool DrawDetailNav(Painter& p, float x, float y, float w, const std::string& curLabel);
+    // 详情页子列表排序视图（按数据版本 + 排序列缓存，避免每帧拷贝排序）。
+    void EnsureAppDetViews();
+    void EnsureIpDetViews();
     // 悬浮明细：metric 0=连接 1=IP 2=端口 3=应用
     void NoteHoverBrief(int kind, int metric, const std::string& key, const std::string& title);
     void RequestBrief(int kind, const std::string& key);
@@ -821,9 +830,38 @@ private:
     bool restoreArmed_ = false;
     std::uint64_t restoreArmUntil_ = 0;
     std::uint64_t detailTick_ = 0;
-    int detailBackPage_ = 0;
-    int detailBackKind_ = 0;
-    std::string detailBackKey_;
+    // 详情导航栈：每项记录进入下一层详情前所在的详情页（page/kind/key/标签）。
+    struct DetailNode {
+        int page = 0;
+        int kind = 0;
+        std::string key;
+        std::string label;
+    };
+    std::vector<DetailNode> detailStack_;
+    int detailRootPage_ = 0;  // 详情链起点所在的列表页（返回时回到这里）
+    // 详情数据版本：ApplyDetailReply / 打开详情时自增，驱动子列表排序视图缓存。
+    std::uint64_t detailVer_ = 0;
+    std::vector<DetailPair> appDetIpsView_;
+    std::uint64_t appDetIpsVer_ = ~0ull;
+    int appDetIpsCol_ = -1;
+    bool appDetIpsDesc_ = false;
+    std::vector<DetailPort> appDetPortsView_;
+    std::uint64_t appDetPortsVer_ = ~0ull;
+    int appDetPortsCol_ = -1;
+    bool appDetPortsDesc_ = false;
+    std::vector<const DetailRecent*> appDetRecentView_;
+    std::uint64_t appDetRecentVer_ = ~0ull;
+    std::string appDetRecentFilter_;
+    std::vector<DetailAppRef> ipDetAppsView_;
+    std::uint64_t ipDetAppsVer_ = ~0ull;
+    int ipDetAppsCol_ = -1;
+    bool ipDetAppsDesc_ = false;
+    std::vector<DetailPort> ipDetPortsView_;
+    std::uint64_t ipDetPortsVer_ = ~0ull;
+    int ipDetPortsCol_ = -1;
+    bool ipDetPortsDesc_ = false;
+    std::vector<const DetailRecent*> ipDetRecentView_;
+    std::uint64_t ipDetRecentVer_ = ~0ull;
     AppDetailData appDetail_;
     IpDetailData ipDetail_;
     PortDetailData portDetail_;

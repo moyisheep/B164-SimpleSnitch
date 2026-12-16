@@ -102,6 +102,8 @@ enum : int {
     kIdSchedCancel = 4698,
     // 表头分隔线拖拽（吞掉本次按下，避免误触排序）
     kIdColDrag = 4699,
+    // 详情页面包屑（+0 起点列表页，+1..8 各层详情）
+    kIdCrumb = 4720,
 };
 
 }  // namespace ui

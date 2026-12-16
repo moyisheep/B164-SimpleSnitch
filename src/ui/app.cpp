@@ -1380,7 +1380,8 @@ void App::SwitchPage(int p) {
     if (p == page_ && detailKind_ == 0) return;
     page_ = p;
     detailKind_ = 0;
-    detailBackKind_ = 0;
+    detailStack_.clear();
+    ++detailVer_;
     focusId_ = 0;
     modeOpen_ = false;
     dropOpen_ = 0;
@@ -2275,19 +2276,13 @@ std::string App::AppIdentForConn(const std::string& name, std::uint32_t pid) con
 }
 
 void App::OpenAppDetail(const std::string& ident) {
-    // 从目标详情跳转过来时记录返回位置；从连接页跳转则返回连接页。
-    if (detailKind_ == 2 && page_ == 3) {
-        detailBackPage_ = page_;
-        detailBackKind_ = detailKind_;
-        detailBackKey_ = detailKey_;
-    } else if (detailKind_ != 1) {
-        detailBackKind_ = 0;
-    }
+    PushDetailNode();
     page_ = 2;
     detailKind_ = 1;
     detailKey_ = ident;
     detailReq_ = 0;
     detailTick_ = 0;
+    ++detailVer_;
     appDetail_ = AppDetailData();
     appDetailScroll_ = 0.0f;
     recentFilter_.clear();
@@ -2295,47 +2290,144 @@ void App::OpenAppDetail(const std::string& ident) {
 }
 
 void App::OpenIpDetail(const std::string& ip) {
-    if (detailKind_ == 1 && page_ == 2) {
-        detailBackPage_ = page_;
-        detailBackKind_ = detailKind_;
-        detailBackKey_ = detailKey_;
-    } else if (detailKind_ != 2) {
-        detailBackKind_ = 0;
-    }
+    PushDetailNode();
     page_ = 3;
     detailKind_ = 2;
     detailKey_ = ip;
     detailReq_ = 0;
     detailTick_ = 0;
+    ++detailVer_;
     ipDetail_ = IpDetailData();
     ipDetailScroll_ = 0.0f;
     RequestDetail(true);
 }
 
 void App::OpenPortDetail(int port) {
-    detailBackKind_ = 0;
+    PushDetailNode();
     page_ = 4;
     detailKind_ = 3;
     detailKey_ = std::to_string(port);
     detailReq_ = 0;
     detailTick_ = 0;
+    ++detailVer_;
     portDetail_ = PortDetailData();
     portDetailScroll_ = 0.0f;
     RequestDetail(true);
 }
 
-void App::GoBackDetail() {
-    if (detailBackKind_ != 0) {
-        page_ = detailBackPage_;
-        detailKind_ = detailBackKind_;
-        detailKey_ = detailBackKey_;
-        detailBackKind_ = 0;
-        detailReq_ = 0;
-        detailTick_ = 0;
-        RequestDetail(true);
+// 进入下一层详情前压栈：从列表页进入时清空旧链路并记下起点页，
+// 从详情进入时把当前详情压入栈（面包屑据此显示，返回按钮据此一次回到列表）。
+void App::PushDetailNode() {
+    if (detailKind_ == 0) {
+        detailStack_.clear();
+        detailRootPage_ = page_;
         return;
     }
+    DetailNode n;
+    n.page = page_;
+    n.kind = detailKind_;
+    n.key = detailKey_;
+    n.label = DetailLabel(detailKind_, detailKey_);
+    if (!detailStack_.empty() && detailStack_.back().kind == n.kind && detailStack_.back().key == n.key) return;
+    detailStack_.push_back(std::move(n));
+    if (detailStack_.size() > 8) detailStack_.erase(detailStack_.begin());
+}
+
+// 返回按钮 / Esc：一次回到详情链起点的列表页（不必逐层点返回）。
+void App::GoBackDetail() {
     detailKind_ = 0;
+    detailStack_.clear();
+    page_ = detailRootPage_;
+    detailReq_ = 0;
+    detailTick_ = 0;
+    ++detailVer_;
+}
+
+// 面包屑跳转：depth=0 回到列表；1..N 跳到栈中第 depth 层详情（其后的层级丢弃）。
+void App::JumpDetail(std::size_t depth) {
+    if (depth == 0 || detailStack_.empty()) {
+        GoBackDetail();
+        return;
+    }
+    if (depth > detailStack_.size()) depth = detailStack_.size();
+    const DetailNode n = detailStack_[depth - 1];
+    detailStack_.resize(depth - 1);
+    page_ = n.page;
+    detailKind_ = n.kind;
+    detailKey_ = n.key;
+    detailReq_ = 0;
+    detailTick_ = 0;
+    ++detailVer_;
+    appDetail_ = AppDetailData();
+    ipDetail_ = IpDetailData();
+    portDetail_ = PortDetailData();
+    appDetailScroll_ = 0.0f;
+    ipDetailScroll_ = 0.0f;
+    portDetailScroll_ = 0.0f;
+    RequestDetail(true);
+}
+
+// 详情条目标签（面包屑与返回栈共用）：应用取名称基名，目标取 IP，端口带前缀。
+std::string App::DetailLabel(int kind, const std::string& key) const {
+    if (kind == 1) {
+        std::string nm = (detailKind_ == 1 && !appDetail_.name.empty()) ? appDetail_.name : key;
+        const std::size_t pos = nm.find_last_of("\\/");
+        if (pos != std::string::npos && pos + 1 < nm.size()) nm = nm.substr(pos + 1);
+        return nm;
+    }
+    if (kind == 3) return std::string(TR("端口 ")) + key;
+    return key;
+}
+
+// 详情页标题区：返回按钮（一次回到列表）+ 面包屑（点击任意层级直达）+ 周期说明。
+bool App::DrawDetailNav(Painter& p, float x, float y, float w, const std::string& curLabel) {
+    const bool deep = !detailStack_.empty();
+    const float bw = deep ? 104.0f : 86.0f;
+    if (Button(p, ui::kIdBack, x, y, bw, 32.0f, deep ? TR("← 返回列表") : TR("← 返回"), kSurface2, kText)) {
+        GoBackDetail();
+        return true;
+    }
+    static const char* const kTitles[kPageCount] = { "概览", "统计", "应用", "IP",  "端口",
+                                                     "连接", "规则", "设置", "诊断", "域名" };
+    const float ty = y + (32.0f - p.TextHeight(Font::Small)) * 0.5f;
+    const float maxX = x + w - 190.0f;  // 右侧留给限速按钮
+    float cx = x + bw + 12.0f;
+    // 面包屑各段：起点列表页 + 栈中各层 + 当前层；点击即跳转。
+    const std::size_t total = detailStack_.size() + 2;
+    for (std::size_t i = 0; i < total; ++i) {
+        std::string label;
+        if (i == 0) {
+            const int rp = (detailRootPage_ >= 0 && detailRootPage_ < kPageCount) ? detailRootPage_ : page_;
+            label = TR(kTitles[rp]);
+        } else if (i < total - 1) {
+            label = detailStack_[i - 1].label;
+        } else {
+            label = curLabel;
+        }
+        const bool current = (i + 1 == total);
+        const float lw = p.TextWidth(Font::Small, label);
+        if (cx + lw > maxX) break;  // 放不下就不再画后面的层级
+        if (!current) {
+            const bool hit = Hover(cx, y, lw, 32.0f);
+            if (Clickable(ui::kIdCrumb + static_cast<int>(i), cx, y, lw, 32.0f)) {
+                JumpDetail(i);
+                return true;
+            }
+            p.DrawText(Font::Small, label, cx, ty, hit ? kAccent : kDim);
+        } else {
+            p.DrawText(Font::Small, label, cx, ty, kText);
+        }
+        cx += lw + 6.0f;
+        if (!current) {
+            p.DrawText(Font::Small, "›", cx, ty, kFaint);
+            cx += p.TextWidth(Font::Small, "›") + 6.0f;
+        }
+    }
+    static const char* const kPeriods[5] = { "今日", "本周", "本月", "本年", "全部" };
+    const int pi = period_ < 0 ? 0 : (period_ > 4 ? 4 : period_);
+    const std::string tail = std::string(TR(" · 周期：")) + TR(kPeriods[pi]);
+    if (cx + p.TextWidth(Font::Small, tail) < maxX) p.DrawText(Font::Small, tail, cx, ty, kFaint);
+    return false;
 }
 
 void App::RequestDetail(bool force) {
@@ -2558,6 +2650,7 @@ void App::ApplyDetailReply(const std::string& json) {
             }
             portDetail_ = std::move(d);
         }
+        ++detailVer_;  // 详情数据换新：子列表排序视图据此失效重建
     } catch (...) {
     }
 }
