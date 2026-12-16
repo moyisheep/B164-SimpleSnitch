@@ -435,7 +435,7 @@ void App::RenderDropPopup(Painter& p) {
     if (y + h > h_ - 8.0f) y = dropY_ - h - 4.0f;
     if (x + w > w_ - 8.0f) x = w_ - w - 8.0f;
     if (x < 8.0f) x = 8.0f;
-    if (in_.pressed && !Hover(x, y, w, h) && !Hover(dropX_, dropY_, dropW_, dropH_)) {
+    if (in_.pressed && !Hover(x, y, w, h)) {
         dropOpen_ = 0;
         pressId_ = ui::kIdDropSwallow;  // 吞掉这次按下，避免同时触发下层行点击
         return;
@@ -5103,19 +5103,25 @@ void App::RenderNetControl(Painter& p, float x, float y, float w, float h) {
         r.ips = pr.ips;
         rows.push_back(std::move(r));
     }
+    auto blockedRow = [](const Row& r) {
+        if (!r.enabled || !r.allowInternet || !r.allowLan) return true;
+        for (const NetIpRow& ip : r.ips)
+            if (!ip.allow) return true;
+        return false;
+    };
     std::vector<const Row*> view;
     view.reserve(rows.size());
     for (const Row& r : rows) {
         if (!netSearch_.empty() && !Contains(r.name, netSearch_) && !Contains(r.path, netSearch_)) continue;
         if (netFilter_ == 1 && !r.running) continue;
         if (netFilter_ == 2 && !r.hasPolicy) continue;
-        if (netFilter_ == 3 && (r.enabled && r.allowInternet && r.allowLan && r.ips.empty())) continue;
+        if (netFilter_ == 3 && !blockedRow(r)) continue;
         view.push_back(&r);
     }
-    std::sort(view.begin(), view.end(), [](const Row* a, const Row* b) {
+    std::sort(view.begin(), view.end(), [&](const Row* a, const Row* b) {
         if (a->running != b->running) return a->running > b->running;
-        const bool ca = a->hasPolicy || !a->allowInternet || !a->allowLan || !a->enabled;
-        const bool cb = b->hasPolicy || !b->allowInternet || !b->allowLan || !b->enabled;
+        const bool ca = a->hasPolicy || blockedRow(*a) || !a->ips.empty();
+        const bool cb = b->hasPolicy || blockedRow(*b) || !b->ips.empty();
         if (ca != cb) return ca > cb;
         return Lower(a->name) < Lower(b->name);
     });
@@ -5223,7 +5229,8 @@ void App::RenderNetModal(Painter& p, float w, float h) {
     if (!netModalOpen_) return;
     const int ipCount = static_cast<int>(netIps_.size());
     const float pw = std::min(560.0f, std::max(320.0f, w - 40.0f));
-    const float listH = std::min(180.0f, 34.0f + static_cast<float>(ipCount) * 34.0f);
+    const float ipListH = static_cast<float>(ipCount) * 34.0f;
+    const float listH = std::min(180.0f, 34.0f + ipListH);
     const float ph = std::min(h - 16.0f, 390.0f + listH);
     const float x = (w - pw) * 0.5f;
     const float y = std::max(8.0f, (h - ph) * 0.5f - 8.0f);
@@ -5287,7 +5294,10 @@ void App::RenderNetModal(Painter& p, float w, float h) {
             }
             if (!updated) {
                 if (netIps_.size() >= kMaxPolicyIps) Toast(TR("特定 IP 规则已满（最多 32 条）"));
-                else netIps_.push_back({ ipText, netIpAllow_ });
+                else {
+                    netIps_.push_back({ ipText, netIpAllow_ });
+                    netIpScroll_ = 1000000.0f;
+                }
             }
             netIpInput_.clear();
             focusId_ = ui::kIdNetIpInput;
@@ -5296,13 +5306,19 @@ void App::RenderNetModal(Painter& p, float w, float h) {
     cy += 42.0f;
     p.FillRect(px, cy - 6.0f, fw, 1.0f, WithA(kBorder, 170));
     const float listTop = cy;
+    const float ipMaxScroll = std::max(0.0f, ipListH - listH);
+    if (Hover(px, listTop, fw, listH)) netIpScroll_ -= in_.wheel * 52.0f;
+    if (netIpScroll_ < 0.0f) netIpScroll_ = 0.0f;
+    if (netIpScroll_ > ipMaxScroll) netIpScroll_ = ipMaxScroll;
     p.PushClip(px - 2.0f, listTop, fw + 4.0f, listH);
     if (netIps_.empty()) {
         p.DrawTextCenter(Font::Small, TR("暂无特定 IP 例外"), px + fw * 0.5f, listTop + 22.0f, kFaint);
     }
     for (std::size_t i = 0; i < netIps_.size(); ++i) {
         NetIpRow& r = netIps_[i];
-        const float ry = listTop + static_cast<float>(i) * 34.0f;
+        const float ry = listTop + static_cast<float>(i) * 34.0f - netIpScroll_;
+        // 只绘制并注册完整落在裁剪区内的行，避免半截行的按钮在可视区外仍可点击。
+        if (ry < listTop || ry + 34.0f > listTop + listH) continue;
         p.DrawText(Font::Body, p.Fit(Font::Body, r.ip, fw - 190.0f), px + 4.0f, ry + 5.0f, kText);
         const float bx = px + fw - 178.0f;
         if (chip(ui::kIdNetIpRow + static_cast<int>(i) * 2, bx, ry + 1.0f, 74.0f,
@@ -5316,6 +5332,7 @@ void App::RenderNetModal(Painter& p, float w, float h) {
         }
     }
     p.PopClip();
+    Scrollbar(p, px + fw + 4.0f, listTop, listH, ipListH, listH, netIpScroll_);
     cy = listTop + listH + 16.0f;
     const float bwid = (fw - 16.0f) / 3.0f;
     if (Button(p, ui::kIdNetSave, px, cy, bwid, 34.0f, TR("保存策略"), kAccent, kOnAccent)) {
@@ -5346,7 +5363,7 @@ void App::RenderHistory(Painter& p, float x, float y, float w, float h) {
     const float cardH = 92.0f;
     const float cardW = (cw - gap * 3.0f) / 4.0f;
     const float trendH = 226.0f;
-    const float dailyH = 54.0f + 14.0f * 30.0f + 14.0f;
+    const float dailyH = 68.0f + 30.0f * 30.0f + 14.0f;
     const float rankH = 54.0f + 8.0f * 30.0f + 14.0f;
     const float dbH = 164.0f;
     const float total = cardH + gap + trendH + gap + rankH + gap + dailyH + gap + dbH + 10.0f;

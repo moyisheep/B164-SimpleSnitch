@@ -27,28 +27,6 @@ std::string LowerCopy(const std::string& s) {
     return out;
 }
 
-// 回环地址（127.0.0.0/8、::1、::ffff:127.x.x.x）：本机程序间通信同时产生
-// 发送与接收两条 ETW 事件，计入后会重复放大流量，统计时整体忽略。
-bool IsLoopbackAddr(const IpAddr& a) {
-    if (!a.v6) return a.b[0] == 127;
-    bool zero = true;
-    for (int i = 0; i < 15; ++i) {
-        if (a.b[i] != 0) {
-            zero = false;
-            break;
-        }
-    }
-    if (zero && a.b[15] == 1) return true;
-    bool mapped = true;
-    for (int i = 0; i < 10; ++i) {
-        if (a.b[i] != 0) {
-            mapped = false;
-            break;
-        }
-    }
-    return mapped && a.b[10] == 0xFF && a.b[11] == 0xFF && a.b[12] == 127;
-}
-
 class NullTrafficSource : public ITrafficSource {
 public:
     const char* Name() const override { return "none"; }
@@ -96,6 +74,28 @@ int HexVal(char c) {
 }
 
 }  // namespace
+
+// 回环地址（127.0.0.0/8、::1、::ffff:127.x.x.x）：本机程序间通信同时产生
+// 发送与接收两条 ETW 事件，计入后会重复放大流量，统计时整体忽略。
+bool IsLoopbackAddr(const IpAddr& a) {
+    if (!a.v6) return a.b[0] == 127;
+    bool zero = true;
+    for (int i = 0; i < 15; ++i) {
+        if (a.b[i] != 0) {
+            zero = false;
+            break;
+        }
+    }
+    if (zero && a.b[15] == 1) return true;
+    bool mapped = true;
+    for (int i = 0; i < 10; ++i) {
+        if (a.b[i] != 0) {
+            mapped = false;
+            break;
+        }
+    }
+    return mapped && a.b[10] == 0xFF && a.b[11] == 0xFF && a.b[12] == 127;
+}
 
 std::string FormatIp(const IpAddr& a) {
     if (!a.v6) {
@@ -156,8 +156,10 @@ bool ParseIp(const std::string& s, IpAddr* out) {
         i = 2;
     }
     while (i < n) {
-        // 内嵌 IPv4 尾巴？
-        if (s.find('.', i) != std::string::npos) {
+        // 内嵌 IPv4 尾巴（仅当点号出现在下一个冒号之前，避免把 ::ffff:127.0.0.1 误当成从 "ffff..." 开始的 IPv4）。
+        const std::size_t dotPos = s.find('.', i);
+        const std::size_t colonPos = s.find(':', i);
+        if (dotPos != std::string::npos && (colonPos == std::string::npos || dotPos < colonPos)) {
             IpAddr v4;
             if (!ParseV4(s.substr(i), &v4)) return false;
             std::uint16_t hi = static_cast<std::uint16_t>((v4.b[0] << 8) | v4.b[1]);
@@ -560,6 +562,7 @@ void TrafficStore::Record(const TrafficDelta& d, std::uint64_t now) {
 }
 
 void TrafficStore::NoteFlow(const FlowEvent& ev, const FlowVerdict& v, std::uint64_t now) {
+    if (IsLoopbackAddr(ev.flow.raddr)) return;
     const bool deny = (v.filter == FilterAction::Deny);
     // 无程序归属的拒绝（按 IP/端口规则 filter 命中）：只累计全局拒绝次数，不生成“pid 0”应用行。
     if (ev.path.empty() && ev.flow.pid == 0) {

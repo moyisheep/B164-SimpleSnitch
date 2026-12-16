@@ -118,7 +118,7 @@ enum : int {
     kIdNetModalLan = 5121,
     kIdNetModalInet = 5122,
     kIdNetDefault = 5123,
-    kIdNetRow = 5200,       // + row*8 + 0 总开关 1 局域网 2 互联网 3 特定IP 4 删除
+    kIdNetRow = 20000,      // + row*8 + 0 总开关 1 局域网 2 互联网 3 特定IP 4 删除
     kIdNetIpRow = 10000,    // + idx*2 + 0 放行/拒绝切换 + 1 删除
     // 历史页
     kIdHistCompact = 5600,

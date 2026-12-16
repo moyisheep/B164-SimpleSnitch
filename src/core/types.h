@@ -56,6 +56,7 @@ struct IpAddrHash {
 
 std::string FormatIp(const IpAddr& a);
 bool ParseIp(const std::string& s, IpAddr* out);
+bool IsLoopbackAddr(const IpAddr& a);
 
 inline bool Ipv6PrefixMatch(const std::uint8_t* a, const std::uint8_t* b, int prefix) {
     if (prefix <= 0) return true;

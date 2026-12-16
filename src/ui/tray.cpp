@@ -33,6 +33,14 @@ std::wstring W(const std::string& s) {
 TrayIcon* g_tray = nullptr;  // 创建期单例：同一进程只有一个托盘宿主窗口
 HANDLE g_trayMutex = nullptr;  // 全局单托盘互斥：避免多实例/异常退出留下多个托盘图标
 
+void ReleaseTrayMutex() {
+    if (g_trayMutex != nullptr) {
+        ReleaseMutex(g_trayMutex);
+        CloseHandle(g_trayMutex);
+        g_trayMutex = nullptr;
+    }
+}
+
 }  // namespace
 
 bool TrayIcon::Create(HINSTANCE hinst, const char* tipUtf8, std::string* err) {
@@ -58,12 +66,14 @@ bool TrayIcon::Create(HINSTANCE hinst, const char* tipUtf8, std::string* err) {
     wc.lpszClassName = cls;
     if (!RegisterClassExW(&wc) && GetLastError() != ERROR_CLASS_ALREADY_EXISTS) {
         if (err) *err = "RegisterClassExW 失败";
+        ReleaseTrayMutex();
         return false;
     }
     HWND h = CreateWindowExW(0, cls, L"SimpleSnitchTray", WS_OVERLAPPED, 0, 0, 0, 0, nullptr,
                              nullptr, hinst, nullptr);
     if (!h) {
         if (err) *err = "CreateWindowExW 失败";
+        ReleaseTrayMutex();
         return false;
     }
     g_tray = this;
@@ -86,7 +96,15 @@ bool TrayIcon::Create(HINSTANCE hinst, const char* tipUtf8, std::string* err) {
     wcsncpy_s(nid.szTip, 128, tip.c_str(), _TRUNCATE);
     if (!Shell_NotifyIconW(NIM_ADD, &nid)) {
         if (err) *err = "Shell_NotifyIcon NIM_ADD 失败";
-        return false;  // 窗口留着，装配层照常跑，只是没有托盘图标
+        DestroyWindow(wnd_);
+        wnd_ = nullptr;
+        if (icon_) {
+            DestroyIcon(icon_);
+            icon_ = nullptr;
+        }
+        if (g_tray == this) g_tray = nullptr;
+        ReleaseTrayMutex();
+        return false;
     }
     uid_ = kUid;
     SSN_LOGI("tray created");
@@ -94,28 +112,25 @@ bool TrayIcon::Create(HINSTANCE hinst, const char* tipUtf8, std::string* err) {
 }
 
 void TrayIcon::Destroy() {
-    if (wnd_ == nullptr) return;
-    if (uid_ != 0) {
-        NOTIFYICONDATAW nid;
-        std::memset(&nid, 0, sizeof(nid));
-        nid.cbSize = sizeof(nid);
-        nid.hWnd = wnd_;
-        nid.uID = uid_;
-        Shell_NotifyIconW(NIM_DELETE, &nid);
-        uid_ = 0;
+    if (wnd_ != nullptr) {
+        if (uid_ != 0) {
+            NOTIFYICONDATAW nid;
+            std::memset(&nid, 0, sizeof(nid));
+            nid.cbSize = sizeof(nid);
+            nid.hWnd = wnd_;
+            nid.uID = uid_;
+            Shell_NotifyIconW(NIM_DELETE, &nid);
+            uid_ = 0;
+        }
+        DestroyWindow(wnd_);
+        wnd_ = nullptr;
     }
-    DestroyWindow(wnd_);
-    wnd_ = nullptr;
     if (icon_) {
         DestroyIcon(icon_);
         icon_ = nullptr;
     }
     if (g_tray == this) g_tray = nullptr;
-    if (g_trayMutex != nullptr) {
-        ReleaseMutex(g_trayMutex);
-        CloseHandle(g_trayMutex);
-        g_trayMutex = nullptr;
-    }
+    ReleaseTrayMutex();
 }
 
 void TrayIcon::SetTip(const std::string& tipUtf8) {

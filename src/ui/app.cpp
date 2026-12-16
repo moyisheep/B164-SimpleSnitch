@@ -141,10 +141,8 @@ void App::Shutdown() {
     }
     icons_.clear();
     meta_.Close();
-    if (trayOk_) {
-        tray_.Destroy();
-        trayOk_ = false;
-    }
+    tray_.Destroy();
+    trayOk_ = false;
     client_.Close();
     if (runtime_) {
         runtime_->Shutdown();
@@ -1895,6 +1893,7 @@ void App::OpenNetIpDialog(const std::string& path, const std::string& name, bool
     netModalAllowLan_ = allowLan;
     netModalAllowInternet_ = allowInternet;
     netIps_ = ips;
+    netIpScroll_ = 0.0f;
     netIpInput_.clear();
     netIpAllow_ = true;
     focusId_ = ui::kIdNetIpInput;
@@ -4030,8 +4029,8 @@ void App::RenderModePopup(Painter& p, float x, float y, float w) {
         "只统计不拦截，所有连接按放行处理",
         "不拦截任何连接，仅保留流量统计",
     };
-    const bool inside = Hover(x, y, w, h) || Hover(modeBtnX_, modeBtnY_, modeBtnW_, modeBtnH_);
-    if (in_.pressed && !inside) {
+    // 底层按钮已屏蔽输入，点击弹窗或触发按钮以外的任意位置都直接收起。
+    if (in_.pressed && !Hover(x, y, w, h)) {
         modeOpen_ = false;
         return;
     }
@@ -4074,11 +4073,15 @@ void App::Render(Painter* p, float w, float h) {
         animStep_ = dt >= 120ull ? 1.0f : static_cast<float>(dt) / 120.0f;
     }
 
-    // 引导弹窗打开时：底层页面与其它弹窗只绘制、不接收输入（点击/悬停/滚轮），
-    // 绘制引导弹窗前再恢复真实输入，确保遮罩与空白处点击不会误触下层控件。
+    // 引导/弹窗/下拉打开时：底层页面与导航只绘制、不接收输入（点击/滚轮），
+    // 渲染最上层弹窗前再恢复真实输入，避免弹窗点击穿透到下层控件。
     const bool obActive = OnboardingActive();
+    const bool modalLayer = limitOpen_ || quotaOpen_ || schedOpen_ || netModalOpen_ || ctxOpen_ ||
+                            paletteOpen_ || modeOpen_ || dropOpen_ != 0 || !model_.prompts.empty() ||
+                            demoPrompt_;
+    const bool shieldBase = obActive || modalLayer;
     const UiInput frameIn = in_;
-    if (obActive) {
+    if (shieldBase) {
         in_.pressed = false;
         in_.released = false;
         in_.mouseDown = false;
@@ -4156,6 +4159,12 @@ void App::Render(Painter* p, float w, float h) {
     }
 
     if (obActive) tipKind_ = 0;  // 引导打开时不显示被遮住的悬浮明细
+    if (!obActive && modalLayer) {
+        tipKind_ = 0;
+        hoverId_ = 0;
+        hand_ = false;
+        in_ = frameIn;  // 恢复真实输入供最上层弹窗交互
+    }
     RenderHoverTip(*p);
     if (dropOpen_ != 0) RenderDropPopup(*p);
     if (modeOpen_) RenderModePopup(*p, modeBtnX_, modeBtnY_ + modeBtnH_ + 6.0f, modeBtnW_);

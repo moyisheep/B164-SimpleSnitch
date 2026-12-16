@@ -396,13 +396,13 @@ int main() {
               "E3: 迁移临时表已清理");
         Check(Scalar(raw, "SELECT COUNT(*) FROM app_day WHERE app_id=7 AND rx=4321", 0) == 1,
               "E3: app_day 关联未因 ALTER TABLE 断裂");
-        Check(Scalar(raw, "PRAGMA user_version", 0) == 4, "E3: user_version 升到 4");
+        Check(Scalar(raw, "PRAGMA user_version", 0) == 5, "E3: user_version 升到 5");
         sqlite3_close(raw);
         HistoryDb hm2;
         Check(hm2.Open(migDb, &err), "E3: 重复打开已迁移库不报错（迁移幂等）");
         hm2.Close();
         raw = OpenRaw(migDb);
-        Check(Scalar(raw, "SELECT COUNT(*) FROM app", 0) == 1 && Scalar(raw, "PRAGMA user_version", 0) == 4,
+        Check(Scalar(raw, "SELECT COUNT(*) FROM app", 0) == 1 && Scalar(raw, "PRAGMA user_version", 0) == 5,
               "E3: 重复打开未产生重复 app 行");
         sqlite3_close(raw);
     }
@@ -469,10 +469,116 @@ int main() {
         Check(Scalar(raw, qDns.c_str(), 0) > 900,
               "E4: 升级后新流量继续落到旧 id 的 app_day 行（历史未分裂）");
         Check(Scalar(raw, qDhcp.c_str(), 0) == 300, "E4: 同 exe 路径的另一服务历史未被误改");
-        Check(Scalar(raw, "PRAGMA user_version", 0) == 4, "E4: user_version 升到 4");
+        Check(Scalar(raw, "PRAGMA user_version", 0) == 5, "E4: user_version 升到 5");
         Check(Scalar(raw, "SELECT COUNT(*) FROM sqlite_master WHERE name='app_old_v3'", 0) == 0,
               "E4: 迁移临时表已清理");
         sqlite3_close(raw);
+    }
+    {
+        // E5: v4→v5 回环流量清理：日聚合扣除回环贡献，明细与回环目标行被清理，且重复打开不二次扣减。
+        const std::string migLoop = dir + "/mig_loop_v4.db";
+        const std::int64_t loopDay = HistoryDb::LocalDayKey(LocalSec(2026, 12, 14, 12, 0, 0));
+        {
+            HistoryDb tmp;
+            Check(tmp.Open(migLoop, &err), "E5: 初始化 v4 结构库");
+            tmp.Close();
+        }
+        const std::string ds = std::to_string(loopDay);
+        {
+            sqlite3* raw = OpenRaw(migLoop);
+            std::string sql = "BEGIN;";
+            sql += "INSERT INTO app(id,name,path,ident) VALUES(1,'chrome.exe','C:\\App\\chrome.exe',"
+                   "'c:\\app\\chrome.exe');";
+            sql += "INSERT INTO target(id,ip,host) VALUES(1,'127.0.0.1',''),(2,'8.8.8.8',''),"
+                   "(3,'::1',''),(4,'::ffff:7f00:1','');";
+            sql += "INSERT INTO day(ts,rx,tx,denied) VALUES(" + ds + ",1000,500,7);";
+            sql += "INSERT INTO app_day(day,app_id,rx,tx,denied,top_port) VALUES(" + ds + ",1,1000,500,7,443);";
+            sql += "INSERT INTO target_day(day,target_id,rx,tx,denied) VALUES(" + ds + ",1,300,100,3),(" +
+                   ds + ",2,600,350,0),(" + ds + ",3,50,20,1),(" + ds + ",4,50,30,3);";
+            sql += "INSERT INTO app_target_day(day,app_id,target_id,rx,tx,denied) VALUES(" + ds +
+                   ",1,1,300,100,3),(" + ds + ",1,2,600,350,0),(" + ds + ",1,3,50,20,1),(" + ds +
+                   ",1,4,50,30,3);";
+            sql += "INSERT INTO conn_log(minute,app_id,target_id,port,proto,count,last_ts) VALUES"
+                   "(1000,1,1,5000,6,1,1000),(1000,1,2,443,6,1,1000),(1000,1,4,5000,6,1,1000);";
+            sql += "PRAGMA user_version=4; COMMIT;";
+            char* em = nullptr;
+            Check(sqlite3_exec(raw, sql.c_str(), nullptr, nullptr, &em) == SQLITE_OK, "E5: 构造含回环数据的 v4 库");
+            if (em) sqlite3_free(em);
+            sqlite3_close(raw);
+        }
+        HistoryDb hm;
+        Check(hm.Open(migLoop, &err), "E5: v4 旧库打开并迁移成功");
+        hm.Close();
+        sqlite3* raw = OpenRaw(migLoop);
+        const std::string qDay = "SELECT rx FROM day WHERE ts=" + ds;
+        const std::string qDayTx = "SELECT tx FROM day WHERE ts=" + ds;
+        const std::string qDayDen = "SELECT denied FROM day WHERE ts=" + ds;
+        Check(Scalar(raw, qDay.c_str(), 0) == 600 && Scalar(raw, qDayTx.c_str(), 0) == 350 &&
+                  Scalar(raw, qDayDen.c_str(), 0) == 0,
+              "E5: day 聚合扣除 127.x / ::1 / ::ffff:7f00:1 回环贡献");
+        const std::string qAppDay = "SELECT COUNT(*) FROM app_day WHERE day=" + ds +
+                                    " AND rx=600 AND tx=350 AND denied=0";
+        Check(Scalar(raw, qAppDay.c_str(), 0) == 1, "E5: app_day 聚合扣除回环贡献");
+        Check(Scalar(raw, "SELECT COUNT(*) FROM target_day", 0) == 1 &&
+                  Scalar(raw, "SELECT COUNT(*) FROM app_target_day", 0) == 1,
+              "E5: 回环 target_day / app_target_day 明细已清理");
+        Check(Scalar(raw, "SELECT COUNT(*) FROM conn_log WHERE target_id=2", 0) == 1 &&
+                  Scalar(raw, "SELECT COUNT(*) FROM conn_log", 0) == 1,
+              "E5: 回环 conn_log 已清理，非回环连接保留");
+        Check(Scalar(raw, "SELECT COUNT(*) FROM target WHERE ip='8.8.8.8'", 0) == 1 &&
+                  Scalar(raw, "SELECT COUNT(*) FROM target", 0) == 1,
+              "E5: 回环 target 行已清理");
+        Check(Scalar(raw, "PRAGMA user_version", 0) == 5, "E5: user_version 升到 5");
+        sqlite3_close(raw);
+        HistoryDb hm2;
+        Check(hm2.Open(migLoop, &err), "E5: 重复打开已迁移库成功");
+        hm2.Close();
+        raw = OpenRaw(migLoop);
+        Check(Scalar(raw, qDay.c_str(), 0) == 600, "E5: 重复打开不会二次扣减");
+        sqlite3_close(raw);
+    }
+    {
+        // F: 回环流量过滤：会话统计不再计入回环地址（含 IPv4-mapped IPv6）。
+        {
+            IpAddr mapped;
+            Check(ParseIp("::ffff:127.0.0.5", &mapped) && mapped.v6 == 1 &&
+                      FormatIp(mapped) == "::ffff:7f00:5",
+                  "F: IPv6 末尾内嵌 IPv4 的地址可正确解析并压缩格式化");
+        }
+        TrafficStore fst;
+        auto rec = [&](const char* ipText, std::uint32_t bytes, std::uint8_t dir) {
+            IpAddr a;
+            ParseIp(ipText, &a);
+            TrafficDelta d;
+            d.pid = 300;
+            d.proto = 6;
+            d.dir = dir;
+            d.rport = 8080;
+            d.raddr = a;
+            d.bytes = bytes;
+            fst.Record(d, 2000);
+        };
+        rec("127.0.0.1", 1000, 1);
+        rec("127.8.9.10", 200, 0);
+        rec("::1", 2000, 1);
+        rec("::ffff:127.0.0.5", 4000, 1);
+        rec("8.8.8.8", 500, 1);
+        rec("2001:4860:4860::8888", 300, 0);
+        Check(fst.TotalRx() == 500, "F: 回环下行流量未计入总下行");
+        Check(fst.TotalTx() == 300, "F: 回环上行流量未计入总上行");
+        Check(fst.TcpRx() == 500 && fst.TcpTx() == 300, "F: 协议统计不含回环流量");
+        FlowEvent fe;
+        fe.path = "C:\TestApp\app.exe";
+        fe.flow.pid = 300;
+        fe.flow.rport = 443;
+        fe.flow.startTick = 2000;
+        ParseIp("127.0.0.1", &fe.flow.raddr);
+        FlowVerdict denyV;
+        denyV.filter = FilterAction::Deny;
+        fst.NoteFlow(fe, denyV, 2000);
+        ParseIp("8.8.8.8", &fe.flow.raddr);
+        fst.NoteFlow(fe, denyV, 2000);
+        Check(fst.DeniedFlows() == 1, "F: 回环判定流不计入拒绝统计");
     }
 
     h.Close();

@@ -472,7 +472,7 @@ void Runtime::Tick(std::uint64_t now) {
             cur.reserve(conns_.size() * 2 + 8);
             const std::int64_t sec = static_cast<std::int64_t>(std::time(nullptr));
             for (const ConnRow& c : conns_) {
-                if (c.raddr.IsZero() || c.rport == 0) continue;
+                if (c.raddr.IsZero() || c.rport == 0 || IsLoopbackAddr(c.raddr)) continue;
                 const std::uint64_t key = ConnHashKey(c);
                 auto it = connFirstSeen_.find(key);
                 if (it != connFirstSeen_.end()) {

@@ -770,6 +770,7 @@ private:
     std::string netModalPath_, netModalName_;
     bool netModalEnabled_ = true, netModalAllowLan_ = true, netModalAllowInternet_ = true;
     std::vector<NetIpRow> netIps_;
+    float netIpScroll_ = 0.0f;
     std::string netIpInput_;
     bool netIpAllow_ = true;
     // 历史页状态

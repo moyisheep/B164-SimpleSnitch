@@ -447,12 +447,18 @@ bool HistoryDb::CreateSchema() {
         if (q.Step()) uv = static_cast<int>(q.ColI64(0));
     }
     if (uv < 5) {
-        const std::string kLoop = "(t.ip LIKE '127.%' OR t.ip='::1' OR lower(t.ip) LIKE '::ffff:127.%')";
+        // FormatIp 会把 ::ffff:127.x 压缩成 ::ffff:7f00:1 这类十六进制形式，两种写法都要匹配。
+        auto loopCond = [](const char* pfx) {
+            const std::string ip = std::string(pfx) + "ip";
+            return "(" + ip + " LIKE '127.%' OR " + ip + "='::1' OR lower(" + ip +
+                   ") LIKE '::ffff:127.%' OR lower(" + ip + ") LIKE '::ffff:7f%')";
+        };
+        const std::string kLoop = loopCond("t.");
+        const std::string kLoopRaw = loopCond("");
         bool ok = Exec("BEGIN IMMEDIATE;");
         if (ok) {
             auto subAppSql = [&](const char* col) {
-                std::string s = "UPDATE app_day SET ";
-                s += col;
+                std::string s = col;
                 s += "=MAX(0, ";
                 s += col;
                 s += "-COALESCE((SELECT SUM(at.";
@@ -463,8 +469,7 @@ bool HistoryDb::CreateSchema() {
                 return s;
             };
             auto subDaySql = [&](const char* col) {
-                std::string s = "UPDATE day SET ";
-                s += col;
+                std::string s = col;
                 s += "=MAX(0, ";
                 s += col;
                 s += "-COALESCE((SELECT SUM(td.";
@@ -474,12 +479,18 @@ bool HistoryDb::CreateSchema() {
                 s += "),0))";
                 return s;
             };
-            std::string updApp = subAppSql("rx") + ", " + subAppSql("tx") + ", " + subAppSql("denied") + ";";
-            std::string updDay = subDaySql("rx") + ", " + subDaySql("tx") + ", " + subDaySql("denied") + ";";
+            std::string updApp = "UPDATE app_day SET " + subAppSql("rx") + ", " + subAppSql("tx") + ", " +
+                                 subAppSql("denied") + ";";
+            std::string updDay = "UPDATE day SET " + subDaySql("rx") + ", " + subDaySql("tx") + ", " +
+                                 subDaySql("denied") + ";";
             std::string delAt = "DELETE FROM app_target_day WHERE target_id IN (SELECT t.id FROM target t WHERE " + kLoop + ");";
             std::string delTd = "DELETE FROM target_day WHERE target_id IN (SELECT t.id FROM target t WHERE " + kLoop + ");";
+            std::string delConn = "DELETE FROM conn_log WHERE target_id IN (SELECT t.id FROM target t WHERE " + kLoop + ");";
+            std::string delTarget = "DELETE FROM target WHERE " + kLoopRaw + ";";
             ok = Exec(updApp.c_str()) && Exec(updDay.c_str()) && Exec(delAt.c_str()) && Exec(delTd.c_str()) &&
+                 Exec(delConn.c_str()) && Exec(delTarget.c_str()) &&
                  Exec("DELETE FROM app_day WHERE rx=0 AND tx=0 AND denied=0;") &&
+                 Exec("DELETE FROM day WHERE rx=0 AND tx=0 AND denied=0;") &&
                  Exec("PRAGMA user_version=5;");
             if (ok) ok = Exec("COMMIT;");
             if (!ok) Exec("ROLLBACK;");
