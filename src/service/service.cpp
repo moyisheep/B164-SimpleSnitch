@@ -561,20 +561,13 @@ private:
     std::deque<std::string> pendingReplies_;
 };
 
-bool HostMain(HANDLE stopEvent) {
-    const std::string baseHome = g_svcHomeOverride.empty() ? ServiceHome() : g_svcHomeOverride;
-    CreateDirectoryA(baseHome.c_str(), nullptr);
-    Log::Get().SetFile((baseHome + "\\service.log").c_str());
-    // 数据目录指针文件允许用户把数据迁移到其它磁盘/目录，服务重启后仍生效。
-    const std::string ptr = ReadDataDirPointer(baseHome);
-    const std::string home = ptr.empty() ? baseHome : ptr;
-    CreateDirectoryA(home.c_str(), nullptr);
-    SSN_LOGI("service host starting home=%s base=%s", home.c_str(), baseHome.c_str());
+// 初始化 Runtime 并服务管道。initOk 区分「初始化失败」与「正常停止/管道异常」，
+// 只有前者才允许 HostMain 回退到默认数据目录重试。
+bool RunHost(const std::string& home, HANDLE stopEvent, bool* initOk) {
+    if (initOk) *initOk = false;
     Runtime rt;
-    if (!rt.Init(home, false)) {
-        SSN_LOGE("service runtime init failed");
-        return false;
-    }
+    if (!rt.Init(home, false)) return false;
+    if (initOk) *initOk = true;
     SSN_LOGI("service host running home=%s", home.c_str());
     bool ok = true;
     {
@@ -588,6 +581,27 @@ bool HostMain(HANDLE stopEvent) {
     }
     rt.Shutdown();
     SSN_LOGI("service host stopped ok=%d", ok ? 1 : 0);
+    return ok;
+}
+
+bool HostMain(HANDLE stopEvent) {
+    const std::string baseHome = g_svcHomeOverride.empty() ? ServiceHome() : g_svcHomeOverride;
+    CreateDirectoryA(baseHome.c_str(), nullptr);
+    Log::Get().SetFile((baseHome + "\\service.log").c_str());
+    // 数据目录指针文件允许用户把数据迁移到其它磁盘/目录，服务重启后仍生效。
+    const std::string ptr = ReadDataDirPointer(baseHome);
+    const std::string home = ptr.empty() ? baseHome : ptr;
+    CreateDirectoryA(home.c_str(), nullptr);
+    SSN_LOGI("service host starting home=%s base=%s", home.c_str(), baseHome.c_str());
+    bool initOk = false;
+    bool ok = RunHost(home, stopEvent, &initOk);
+    if (!initOk && home != baseHome) {
+        // 自定义数据目录不可用（被删除 / 无权限 / 磁盘脱机）时回退到服务默认目录，
+        // 避免整个后台服务起不来；指针文件保留，目录修复后重启即恢复原设置。
+        SSN_LOGE("runtime init failed on %s; fallback to base dir %s", home.c_str(), baseHome.c_str());
+        ok = RunHost(baseHome, stopEvent, &initOk);
+    }
+    if (!initOk) SSN_LOGE("service runtime init failed");
     return ok;
 }
 
@@ -928,6 +942,18 @@ bool UninstallService(std::string* err) {
     if (!ok) {
         if (err) *err = "DeleteService 失败 rc=" + std::to_string(e);
         return false;
+    }
+    // 等 SCM 真正移除服务：DeleteService 只是打标记，紧接着重装会撞上
+    // ERROR_SERVICE_MARKED_FOR_DELETE 而失败。
+    for (int i = 0; i < 50; ++i) {
+        SC_HANDLE s2 = OpenSCManagerW(nullptr, nullptr, SC_MANAGER_CONNECT);
+        if (!s2) break;
+        SC_HANDLE h2 = OpenServiceW(s2, kSvcName, SERVICE_QUERY_STATUS);
+        const DWORD e2 = h2 ? ERROR_SUCCESS : GetLastError();
+        if (h2) CloseServiceHandle(h2);
+        CloseServiceHandle(s2);
+        if (e2 == ERROR_SERVICE_DOES_NOT_EXIST) break;
+        Sleep(100);
     }
     return true;
 }
