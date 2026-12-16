@@ -357,6 +357,8 @@ int main(int argc, char** argv) {
         return 1;
     }
     SDL_SetWindowMinimumSize(win, static_cast<int>(960 * scale), static_cast<int>(620 * scale));
+    // SDL3 默认不派发文本输入事件：不显式开启的话所有输入框都收不到字符。
+    SDL_StartTextInput(win);
     HICON bigIcon = nullptr, smallIcon = nullptr;
     {
         int bigSz = GetSystemMetrics(SM_CXICON);

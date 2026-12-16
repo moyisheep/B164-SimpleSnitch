@@ -49,12 +49,11 @@ enum : int {
     kIdPromptDeny = 711,
     kIdPromptDenyAll = 712,
     kIdBack = 730,
-    // 周期筛选（应用 / 目标 / 统计）：0 今日 1 本周 2 本月 3 本年 4 全部
-    kIdPeriodApps = 4500,
-    kIdPeriodIps = 4510,
-    kIdPeriodStats = 4520,
-    kIdPeriodPorts = 4525,
-    kIdPeriodDomains = 4535,
+    // 紧凑下拉（点击 chip 展开，选项列表在帧末绘制）：周期、域名聚合粒度共用一套
+    kIdPeriodBtn = 4590,
+    kIdDomModeBtn = 4591,
+    kIdDropOpt = 4592,    // +0..4 选项
+    kIdDropSwallow = 4599,
     // 限速弹窗
     kIdLimitRx = 4530,
     kIdLimitTx = 4531,
@@ -77,7 +76,6 @@ enum : int {
     kIdFilterClear = 4570,
     kIdHistRange = 4571,
     kIdIpGroup = 4572,
-    kIdDomMode = 4573,     // +0 完整域名 +1 主域名 +2 顶级域名
     kIdDomFilterClear = 4576,
     // 命令面板（Ctrl+K）
     kIdPalette = 4580,

@@ -251,10 +251,14 @@ private:
         std::vector<Conn> conns;
     };
     // 悬浮明细缓存（按 应用/IP/端口 按需查询）
+    struct BriefItem {
+        std::string text;
+        bool active = false;  // 当前有活动连接（否则只是历史记录）
+    };
     struct BriefCache {
         std::uint64_t tick = 0;
         bool ready = false, loading = false;
-        std::vector<std::string> ips, ports, apps, conns;
+        std::vector<BriefItem> ips, ports, apps, conns;
     };
 
     struct LimitRow {
@@ -454,7 +458,14 @@ private:
 
     // ---- 绘制 ----
     void RenderSidebar(Painter& p, float w, float h);
-    void PeriodBar(Painter& p, int idBase, float x, float y);
+    // 紧凑下拉：chip 显示当前选项，点击展开（列表在帧末绘制，避免被表格内容盖住）；返回 chip 宽度。
+    // kind：1 周期 2 域名聚合粒度；subs 为空时不显示右侧说明。
+    float DropChip(Painter& p, int idBtn, int kind, float x, float y, const std::string& label,
+                   const char* const* opts, const std::vector<std::string>& subs, int n, int sel);
+    void RenderDropPopup(Painter& p);
+    float PeriodChip(Painter& p, float x, float y);
+    std::string PeriodRangeText(int period) const;
+    std::string PeriodSumText() const;
     void RenderHeader(Painter& p, float x, float w, float h);
     void RenderModePopup(Painter& p, float x, float y, float w);
     void RenderOverview(Painter& p, float x, float y, float w, float h);
@@ -786,6 +797,11 @@ private:
     int preSilentMode_ = 1;
     int promptRange_ = 0;
     float modeBtnX_ = 0.0f, modeBtnY_ = 0.0f, modeBtnW_ = 0.0f, modeBtnH_ = 0.0f;
+    // 紧凑下拉：当前展开的控件（0 无 / 1 周期 / 2 域名粒度）及其锚点与选项
+    int dropOpen_ = 0;
+    int dropSel_ = 0;
+    float dropX_ = 0.0f, dropY_ = 0.0f, dropW_ = 0.0f, dropH_ = 0.0f;
+    std::vector<std::string> dropOpts_, dropSubs_;
 
     // 诊断页状态（本地立即解析；远程经管道 diagnose 回包，req 递增防串包）
     bool diagLoaded_ = false;

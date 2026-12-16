@@ -581,6 +581,13 @@ const std::unordered_map<std::string, const char*>& Dict() {
           "Once hostname resolution is available, traffic and IPs are aggregated by domain here" },
         { "按完整域名 / 主域名 / 顶级域名聚合的流量与 IP", "Traffic and IPs aggregated by full / registrable / top-level domain" },
         { "打开域名页", "Open domains page" },
+        // 周期下拉与悬浮明细图例
+        { "周期合计", "Period total" },
+        { "自 ", "since " },
+        { "不限时间", "All time" },
+        { "活跃", "Active" },
+        { " 个应用", " apps" },
+        { " · 每秒刷新", " · refreshed every second" },
         { "已存在相同规则", "An identical rule already exists" },
         { "-90 秒", "-90s" },
         { "-60 秒", "-60s" },

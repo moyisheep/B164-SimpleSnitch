@@ -3078,11 +3078,21 @@ std::string Runtime::BriefJson(int kind, const std::string& key, Period period) 
     j["kind"] = "brief";
     j["hoverKind"] = kind;
     j["hoverKey"] = key;
-    std::vector<std::string> ips, ports, apps, conns;
-    auto addUnique = [](std::vector<std::string>& v, const std::string& s, std::size_t cap) {
-        if (s.empty() || v.size() >= cap) return;
-        if (std::find(v.begin(), v.end(), s) != v.end()) return;
-        v.push_back(s);
+    struct Item {
+        std::string text;
+        bool active = false;  // 当前有活动连接；否则只是历史记录
+    };
+    std::vector<Item> ips, ports, apps, conns;
+    auto addUnique = [](std::vector<Item>& v, const std::string& s, std::size_t cap, bool active) {
+        if (s.empty()) return;
+        for (Item& e : v) {
+            if (e.text == s) {
+                if (active) e.active = true;  // 同一条目先从历史进来、后从活动连接进来时升级为活跃
+                return;
+            }
+        }
+        if (v.size() >= cap) return;
+        v.push_back({ s, active });
     };
     auto joinAddr = [](const ConnRow& c, bool showProto) {
         std::string line = c.name.empty() ? ("pid " + std::to_string(c.pid)) : c.name;
@@ -3096,20 +3106,20 @@ std::string Runtime::BriefJson(int kind, const std::string& key, Period period) 
         const bool live = traffic_.AppDetail(key, &d) && d.found;
         if (live) {
             for (const TrafficPairRow& p : d.ips) {
-                addUnique(ips, p.host.empty() ? p.ipStr : (p.host + "  " + p.ipStr), 12);
+                addUnique(ips, p.host.empty() ? p.ipStr : (p.host + "  " + p.ipStr), 12, true);
             }
-            for (const TrafficAppPortRow& p : d.ports) addUnique(ports, std::to_string(p.port), 24);
+            for (const TrafficAppPortRow& p : d.ports) addUnique(ports, std::to_string(p.port), 24, true);
         }
         if (history_.Ready()) {
             std::vector<HistoryPairTotal> ht;
             if (history_.QueryAppTargets(key, 12, period, &ht)) {
                 for (const HistoryPairTotal& t : ht) {
-                    addUnique(ips, t.host.empty() ? t.ip : (t.host + "  " + t.ip), 12);
+                    addUnique(ips, t.host.empty() ? t.ip : (t.host + "  " + t.ip), 12, false);
                 }
             }
             std::vector<HistoryPortBytes> hp;
             if (history_.QueryAppPorts(key, 64, period, &hp)) {
-                for (const HistoryPortBytes& t : hp) addUnique(ports, std::to_string(t.port), 24);
+                for (const HistoryPortBytes& t : hp) addUnique(ports, std::to_string(t.port), 24, false);
             }
         }
         const std::string lowName = LowerKey(BaseName(key));
@@ -3117,7 +3127,7 @@ std::string Runtime::BriefJson(int kind, const std::string& key, Period period) 
             if (c.raddr.IsZero() || c.rport == 0) continue;
             const bool match = (live && d.pid != 0 && c.pid == d.pid) ||
                                (!c.name.empty() && LowerKey(c.name) == lowName);
-            if (match) addUnique(conns, joinAddr(c, true), 12);
+            if (match) addUnique(conns, joinAddr(c, true), 12, true);
         }
     } else if (kind == 2) {
         // IP：应用 / 端口 / 连接
@@ -3126,23 +3136,23 @@ std::string Runtime::BriefJson(int kind, const std::string& key, Period period) 
         TrafficIpDetail d;
         const bool live = traffic_.IpDetail(key, &d) && d.found;
         if (live) {
-            for (const TrafficIpAppRow& a : d.apps) addUnique(apps, a.name, 12);
-            for (const TrafficAppPortRow& p : d.ports) addUnique(ports, std::to_string(p.port), 24);
+            for (const TrafficIpAppRow& a : d.apps) addUnique(apps, a.name, 12, true);
+            for (const TrafficAppPortRow& p : d.ports) addUnique(ports, std::to_string(p.port), 24, true);
         }
         if (history_.Ready()) {
             std::vector<HistoryAppRefTotal> ha;
             if (history_.QueryTargetApps(key, 12, period, &ha)) {
-                for (const HistoryAppRefTotal& a : ha) addUnique(apps, a.name, 12);
+                for (const HistoryAppRefTotal& a : ha) addUnique(apps, a.name, 12, false);
             }
             std::vector<HistoryPortBytes> hp;
             if (history_.QueryTargetPorts(key, 64, period, &hp)) {
-                for (const HistoryPortBytes& t : hp) addUnique(ports, std::to_string(t.port), 24);
+                for (const HistoryPortBytes& t : hp) addUnique(ports, std::to_string(t.port), 24, false);
             }
         }
         if (ipOk) {
             for (const ConnRow& c : conns_) {
                 if (c.raddr != ipa || c.rport == 0) continue;
-                addUnique(conns, joinAddr(c, true), 12);
+                addUnique(conns, joinAddr(c, true), 12, true);
             }
         }
     } else if (kind == 3) {
@@ -3153,24 +3163,35 @@ std::string Runtime::BriefJson(int kind, const std::string& key, Period period) 
             if (history_.Ready()) {
                 std::vector<HistoryAppRefTotal> ha;
                 if (history_.QueryPortApps(port, 12, period, &ha)) {
-                    for (const HistoryAppRefTotal& a : ha) addUnique(apps, a.name, 12);
+                    for (const HistoryAppRefTotal& a : ha) addUnique(apps, a.name, 12, false);
                 }
             }
             std::vector<std::pair<std::string, std::uint64_t>> pips;
             traffic_.PortIps(port, &pips);
-            for (const auto& kv : pips) addUnique(ips, kv.first, 12);
+            for (const auto& kv : pips) addUnique(ips, kv.first, 12, false);
             for (const ConnRow& c : conns_) {
                 if (c.rport != port) continue;
-                addUnique(conns, joinAddr(c, false), 12);
-                if (!c.name.empty()) addUnique(apps, c.name, 12);
-                if (!c.raddr.IsZero()) addUnique(ips, FormatIp(c.raddr), 12);
+                addUnique(conns, joinAddr(c, false), 12, true);
+                if (!c.name.empty()) addUnique(apps, c.name, 12, true);
+                if (!c.raddr.IsZero()) addUnique(ips, FormatIp(c.raddr), 12, true);
             }
         }
     }
-    j["ips"] = ips;
-    j["ports"] = ports;
-    j["apps"] = apps;
-    j["conns"] = conns;
+    auto dump = [](std::vector<Item>& v) {
+        std::stable_sort(v.begin(), v.end(), [](const Item& a, const Item& b) { return a.active && !b.active; });
+        nlohmann::json arr = nlohmann::json::array();
+        for (const Item& e : v) {
+            nlohmann::json o;
+            o["t"] = e.text;
+            o["a"] = e.active;
+            arr.push_back(o);
+        }
+        return arr;
+    };
+    j["ips"] = dump(ips);
+    j["ports"] = dump(ports);
+    j["apps"] = dump(apps);
+    j["conns"] = dump(conns);
     return j.dump();
 }
 

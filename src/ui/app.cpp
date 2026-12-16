@@ -859,7 +859,13 @@ void App::SortModel() {
     std::sort(model_.apps.begin(), model_.apps.end(), [c, desc](const AppRow& a, const AppRow& b) {
         int cmp = 0;
         switch (c) {
-        case 0: cmp = a.name.compare(b.name); break;
+        case 0: {
+            // 应用列按显示名排序：友好名优先，取不到才用 exe 名。
+            const std::string& ta = a.friendly.empty() ? a.name : a.friendly;
+            const std::string& tb = b.friendly.empty() ? b.name : b.friendly;
+            cmp = ta.compare(tb);
+            break;
+        }
         case 1: cmp = CmpNum(a.live, b.live); break;
         case 2: cmp = CmpNum(a.ips, b.ips); break;
         case 3: cmp = CmpNum(a.ports, b.ports); break;
@@ -870,6 +876,7 @@ void App::SortModel() {
         case 9: cmp = CmpNum(a.lastTick, b.lastTick); break;
         case 10: cmp = CmpNum(a.rxRate + a.txRate, b.rxRate + b.txRate); break;
         case 11: cmp = CmpNum(static_cast<int>(a.running), static_cast<int>(b.running)); break;
+        case 12: cmp = a.name.compare(b.name); break;
         default: cmp = CmpNum(a.rx, b.rx); break;
         }
         return desc ? (cmp > 0) : (cmp < 0);
@@ -1169,7 +1176,7 @@ void App::LoadUiPrefs() {
             searchPorts_ = j.value("searchPorts", std::string());
             searchConns_ = j.value("searchConns", std::string());
             searchDomains_ = j.value("searchDomains", std::string());
-            appsSortCol_ = std::clamp(j.value("appsSortCol", appsSortCol_), 0, 11);
+            appsSortCol_ = std::clamp(j.value("appsSortCol", appsSortCol_), 0, 12);
             appsSortDesc_ = j.value("appsSortDesc", appsSortDesc_);
             ipsSortCol_ = std::clamp(j.value("ipsSortCol", ipsSortCol_), 0, 12);
             ipsSortDesc_ = j.value("ipsSortDesc", ipsSortDesc_);
@@ -1376,6 +1383,7 @@ void App::SwitchPage(int p) {
     detailBackKind_ = 0;
     focusId_ = 0;
     modeOpen_ = false;
+    dropOpen_ = 0;
     limitOpen_ = false;
     quotaOpen_ = false;
     schedOpen_ = false;
@@ -2781,6 +2789,7 @@ std::string* App::FocusedText() {
     case ui::kIdLimitRx: return &limitRxBuf_;
     case ui::kIdLimitTx: return &limitTxBuf_;
     case ui::kIdSearchPorts: return &searchPorts_;
+    case ui::kIdSearchDomains: return &searchDomains_;
     case ui::kIdRecentFilter: return &recentFilter_;
     case ui::kIdCsvDir: return &csvDir_;
     case ui::kIdHistRange: return &histCsvRange_;
@@ -2924,6 +2933,10 @@ void App::OnKey(int sdlKey, bool ctrl, bool shift) {
             }
             if (modeOpen_) {
                 modeOpen_ = false;
+                return;
+            }
+            if (dropOpen_ != 0) {
+                dropOpen_ = 0;
                 return;
             }
             if (detailKind_ != 0) {
@@ -3692,6 +3705,7 @@ void App::Render(Painter* p, float w, float h) {
 
     if (obActive) tipKind_ = 0;  // 引导打开时不显示被遮住的悬浮明细
     RenderHoverTip(*p);
+    if (dropOpen_ != 0) RenderDropPopup(*p);
     if (modeOpen_) RenderModePopup(*p, modeBtnX_, modeBtnY_ + modeBtnH_ + 6.0f, modeBtnW_);
     RenderLimitModal(*p, w, h);
     RenderQuotaModal(*p, w, h);
@@ -4441,10 +4455,20 @@ void App::ApplyBriefJson(const std::string& raw) {
         if (kind == 0 || key.empty()) return;
         const std::string ck = std::to_string(kind) + "|" + key;
         BriefCache& bc = briefCache_[ck];
-        auto readList = [&j](const char* name, std::vector<std::string>* out) {
+        auto readList = [&j](const char* name, std::vector<BriefItem>* out) {
             out->clear();
-            if (j.contains(name) && j.at(name).is_array()) {
-                for (const auto& x : j.at(name)) out->push_back(x.get<std::string>());
+            if (!j.contains(name) || !j.at(name).is_array()) return;
+            for (const auto& x : j.at(name)) {
+                BriefItem it;
+                if (x.is_string()) {
+                    it.text = x.get<std::string>();  // 旧服务回包：只有文本，没有活跃标记
+                } else if (x.is_object()) {
+                    it.text = x.value("t", std::string());
+                    it.active = x.value("a", false);
+                } else {
+                    continue;
+                }
+                out->push_back(it);
             }
         };
         readList("ips", &bc.ips);
@@ -4475,20 +4499,23 @@ void App::RenderHoverTip(Painter& p) {
     if (tipKind_ == 0) return;
     const std::string ck = std::to_string(tipKind_) + "|" + tipKey_;
     const auto it = briefCache_.find(ck);
-    std::vector<std::string> shown;
+    std::vector<BriefItem> shown;
     if (it != briefCache_.end() && it->second.ready && now_ - it->second.tick < 4000ull) {
         const BriefCache& bc = it->second;
-        const std::vector<std::string>* src = &bc.conns;
+        const std::vector<BriefItem>* src = &bc.conns;
         if (tipMetric_ == 1) src = &bc.ips;
         else if (tipMetric_ == 2) src = &bc.ports;
         else if (tipMetric_ == 3) src = &bc.apps;
-        const int n = std::min<int>(static_cast<int>(src->size()), 8);
-        for (int i = 0; i < n; ++i) shown.push_back((*src)[static_cast<std::size_t>(i)]);
-        if (src->empty()) shown.push_back(TR("暂无明细"));
-        else if (static_cast<int>(src->size()) > n)
-            shown.push_back(std::string("… +") + std::to_string(static_cast<int>(src->size()) - n));
+        std::vector<BriefItem> sorted = *src;
+        std::stable_sort(sorted.begin(), sorted.end(),
+                         [](const BriefItem& a, const BriefItem& b) { return a.active && !b.active; });
+        const int n = std::min<int>(static_cast<int>(sorted.size()), 8);
+        for (int i = 0; i < n; ++i) shown.push_back(sorted[static_cast<std::size_t>(i)]);
+        if (sorted.empty()) shown.push_back({ TR("暂无明细"), false });
+        else if (static_cast<int>(sorted.size()) > n)
+            shown.push_back({ std::string("… +") + std::to_string(static_cast<int>(sorted.size()) - n), false });
     } else {
-        shown.push_back(TR("加载中…"));
+        shown.push_back({ TR("加载中…"), false });
     }
     const float maxW = 360.0f;
     const float pad = 12.0f, lineH = 20.0f, headH = 26.0f;
@@ -4503,10 +4530,22 @@ void App::RenderHoverTip(Painter& p) {
     p.FillRoundRect(bx, by + 3.0f, bw, bh, 10.0f, kShadow);
     p.FillRoundRect(bx, by, bw, bh, 10.0f, kCard);
     p.StrokeRoundRect(bx, by, bw, bh, 10.0f, 1.0f, kBorderHi);
-    p.DrawText(Font::Small, p.Fit(Font::Small, tipTitle_, bw - pad * 2.0f), bx + pad, by + pad, kDim);
+    p.DrawText(Font::Small, p.Fit(Font::Small, tipTitle_, bw - pad * 2.0f - 96.0f), bx + pad, by + pad, kDim);
+    // 图例：绿点=当前活跃，灰点=仅历史记录（条目已按活跃优先排序）。
+    const float lgY = by + pad;
+    const float histW = p.TextWidth(Font::Small, TR("历史"));
+    p.DrawTextRight(Font::Small, TR("历史"), bx + bw - pad, lgY, kFaint);
+    p.FillCircle(bx + bw - pad - histW - 8.0f, lgY + 7.0f, 2.6f, WithA(kFaint, 130));
+    const float actW = p.TextWidth(Font::Small, TR("活跃"));
+    const float actX = bx + bw - pad - histW - 22.0f - actW;
+    p.DrawText(Font::Small, TR("活跃"), actX, lgY, kFaint);
+    p.FillCircle(actX - 8.0f, lgY + 7.0f, 3.0f, kAllow);
     for (std::size_t i = 0; i < shown.size(); ++i) {
-        p.DrawText(Font::Small, p.Fit(Font::Small, shown[i], bw - pad * 2.0f), bx + pad,
-                   by + pad + headH + static_cast<float>(i) * lineH, kText);
+        const float ly = by + pad + headH + static_cast<float>(i) * lineH;
+        if (shown[i].active) p.FillCircle(bx + pad + 4.0f, ly + 7.0f, 3.0f, kAllow);
+        else p.FillCircle(bx + pad + 4.0f, ly + 7.0f, 2.6f, WithA(kFaint, 130));
+        p.DrawText(Font::Small, p.Fit(Font::Small, shown[i].text, bw - pad * 2.0f - 14.0f), bx + pad + 14.0f, ly,
+                   shown[i].active ? kText : kDim);
     }
 }
 
