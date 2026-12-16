@@ -337,8 +337,18 @@ inline bool ScheduleMatches(const Schedule& s, int wday, int minuteOfDay, std::u
 // cliHome 非空则优先；其次 %SSN_HOME%；最后 <cwd>/simple-snitch。
 inline std::string ResolveConfigRoot(const std::string& cliHome) {
     if (!cliHome.empty()) return cliHome;
+#ifdef _WIN32
+    char* env = nullptr;
+    if (_dupenv_s(&env, nullptr, kEnvHome) == 0 && env && *env) {
+        const std::string r(env);
+        std::free(env);
+        return r;
+    }
+    std::free(env);
+#else
     const char* env = std::getenv(kEnvHome);
     if (env && *env) return env;
+#endif
     std::error_code ec;
     std::filesystem::path cwd = std::filesystem::current_path(ec);
     if (ec) return std::string(kRootDirName);

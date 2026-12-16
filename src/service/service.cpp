@@ -435,13 +435,17 @@ private:
                 const std::string search = j.value("search", std::string());
                 const std::string inc = j.value("inc", std::string());
                 const std::string exc = j.value("exc", std::string());
-                if (j.contains("day")) rt->SetCustomDay(j.value("day", static_cast<std::int64_t>(0)));
-                const bool ok = rt->ExportHistoryCsv(edir, &msg, j.value("period", 4),
-                                                     j.value("range", std::string()), scope, search, inc,
-                                                     exc);
-                audit("dir=" + edir + " period=" + std::to_string(j.value("period", 4)) +
-                      " range=" + j.value("range", std::string()) + " scope=" + scope +
-                      (ok ? " ok" : " fail"));
+                bool ok = false;
+                if (!SafeDataDir(edir, &msg)) {
+                    audit("dir=" + edir + " rejected");
+                } else {
+                    if (j.contains("day")) rt->SetCustomDay(j.value("day", static_cast<std::int64_t>(0)));
+                    ok = rt->ExportHistoryCsv(edir, &msg, j.value("period", 4),
+                                              j.value("range", std::string()), scope, search, inc, exc);
+                    audit("dir=" + edir + " period=" + std::to_string(j.value("period", 4)) +
+                          " range=" + j.value("range", std::string()) + " scope=" + scope +
+                          (ok ? " ok" : " fail"));
+                }
                 reply("history_export", ok, msg);
             } else if (cmd == "set_quota") {
                 std::string msg;
@@ -581,7 +585,7 @@ private:
                 const std::string base = g_svcHomeOverride.empty() ? ServiceHome() : g_svcHomeOverride;
                 if (dir.empty()) dir = base;
                 std::string msg;
-                const bool ok = rt->ChangeDataDir(dir, &msg);
+                const bool ok = SafeDataDir(dir, &msg) && rt->ChangeDataDir(dir, &msg);
                 audit("dir=" + dir + (ok ? " ok" : " fail"));
                 if (ok) {
                     const std::string norm = rt->PathsRef().root;

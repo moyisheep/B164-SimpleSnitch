@@ -27,6 +27,9 @@
 
 namespace ssn {
 
+// 校验客户端提交的可写目录（export_history / set_data_dir）：绝对路径、无 ..、非系统敏感目录。
+bool SafeDataDir(const std::string& dir, std::string* err);
+
 class Runtime {
 public:
     Runtime();

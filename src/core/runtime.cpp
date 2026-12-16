@@ -57,11 +57,11 @@ std::uint64_t ConnHashKey(const ConnRow& c) {
 constexpr std::uint64_t kDemoPidBase = 4000;
 constexpr const char* kDemoApps[8] = {
     "C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe",
-    "C:\\Users\\MoYi-Sheep\\AppData\\Local\\Programs\\Microsoft VS Code\\Code.exe",
+    "C:\\Program Files\\Microsoft VS Code\\Code.exe",
     "C:\\Windows\\System32\\svchost.exe",
     "C:\\Program Files\\Steam\\steam.exe",
     "C:\\Program Files\\Microsoft\\Edge\\Application\\msedge.exe",
-    "C:\\Users\\MoYi-Sheep\\AppData\\Local\\Programs\\Ollama\\ollama.exe",
+    "C:\\Program Files\\Ollama\\ollama.exe",
     "C:\\Windows\\explorer.exe",
     "C:\\Program Files\\Tencent\\WeChat\\WeChat.exe",
 };
@@ -112,6 +112,37 @@ bool SafeBackupPath(const std::string& file, std::string* err) {
     for (const char* e : kBadExt)
         if (ext == e) return reject("不允许覆盖可执行、配置或临时文件");
     if (fs::is_directory(p, ec)) return reject("目标是目录");
+    return true;
+}
+
+// 校验客户端提交的可写目录（export_history / set_data_dir）。比 SafeBackupPath 宽松：
+// 不拒绝 ProgramData（SimpleSnitch 数据本就住在 ProgramData\SimpleSnitch），也不做文件扩展名检查。
+bool SafeDataDir(const std::string& dir, std::string* err) {
+    namespace fs = std::filesystem;
+    if (dir.empty()) {
+        if (err) *err = "目录为空";
+        return false;
+    }
+    const fs::path p(dir);
+    auto reject = [&](const std::string& why) -> bool {
+        if (err) *err = "目录不安全：" + why;
+        return false;
+    };
+    if (!p.is_absolute()) return reject("需要绝对路径");
+    for (const auto& part : p)
+        if (part == "..") return reject("不允许包含 ..");
+    std::error_code ec;
+    const fs::path canon = fs::weakly_canonical(p, ec);
+    std::string low = (ec ? p : canon).string();
+    for (char& c : low)
+        if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
+    static const char* const kBad[] = {
+        "\\windows\\", "\\program files", "\\system volume information", "\\$recycle.bin",
+        "\\recovery\\", "\\perflogs\\", "\\boot\\"
+    };
+    for (const char* d : kBad)
+        if (low.find(d) != std::string::npos) return reject("不允许使用系统目录");
+    if (low.size() == 3 && low[1] == ':' && low[2] == '\\') return reject("不允许使用驱动器根目录");
     return true;
 }
 
@@ -1603,6 +1634,8 @@ bool Runtime::ExportHistoryCsv(const std::string& dir, std::string* msg, int per
         if (rangeOk) {
             fromDay = k1;
             toDay = k2;
+            // 只填了单日（无 ~）：导出范围应是「那一天」，而不是「该日到永远」。
+            if (sep == std::string::npos) toDay = fromDay;
             if (fromDay > 0 && toDay > 0 && fromDay > toDay) std::swap(fromDay, toDay);
         }
     } else if (period >= 0 && period < kPeriodCount && period != static_cast<int>(Period::All)) {
@@ -2709,7 +2742,8 @@ void Runtime::FillSnapshot(UiSnapshot* s, std::uint64_t now, Period period) {
         CopyStr(s->schedName, sizeof(s->schedName), schedActive_ ? schedName_ : std::string());
     }
 
-    const std::size_t np = engine_.PendingCount() < SNAP_PROMPTS ? engine_.PendingCount() : SNAP_PROMPTS;    s->promptCount = static_cast<std::uint32_t>(np);
+    const std::size_t np = engine_.PendingCount() < SNAP_PROMPTS ? engine_.PendingCount() : SNAP_PROMPTS;
+    std::size_t nw = 0;
     for (std::size_t i = 0; i < np; ++i) {
         PromptReq req;
         if (!engine_.PendingAt(i, &req)) break;
@@ -2723,7 +2757,9 @@ void Runtime::FillSnapshot(UiSnapshot* s, std::uint64_t now, Period period) {
         o.rport = req.flow.rport;
         o.proto = static_cast<std::uint16_t>(req.flow.proto);
         o.deadlineTick = req.deadlineTick;
+        nw = i + 1;
     }
+    s->promptCount = static_cast<std::uint32_t>(nw);  // 以实际写入条数为准，中途失败不残留全零项
     perfSnap_.Add(SteadyUs() - tSnap);
 }
 

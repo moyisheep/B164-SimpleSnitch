@@ -568,7 +568,6 @@ private:
     void RenderHeader(Painter& p, float x, float w, float h);
     void RenderModePopup(Painter& p, float x, float y, float w);
     void RenderOverview(Painter& p, float x, float y, float w, float h);
-    void RenderStats(Painter& p, float x, float y, float w, float h);
     void RenderStatsV2(Painter& p, float x, float y, float w, float h);
     void RenderApps(Painter& p, float x, float y, float w, float h);
     void RenderAppDetail(Painter& p, float x, float y, float w, float h);

@@ -678,7 +678,7 @@ void App::FromSnapshot(const UiSnapshot& s) {
     m.histRx.assign(s.histRx, s.histRx + hn);
     m.histTx.assign(s.histTx, s.histTx + hn);
 
-    m.apps.reserve(s.appCount);
+    m.apps.reserve(s.appCount < SNAP_APPS ? s.appCount : SNAP_APPS);
     for (std::uint32_t i = 0; i < s.appCount && i < SNAP_APPS; ++i) {
         const SnapApp& a = s.apps[i];
         AppRow r;
@@ -715,7 +715,7 @@ void App::FromSnapshot(const UiSnapshot& s) {
         SyncAppMeta(r);
         m.apps.push_back(std::move(r));
     }
-    m.ips.reserve(s.ipCount);
+    m.ips.reserve(s.ipCount < SNAP_IPS ? s.ipCount : SNAP_IPS);
     for (std::uint32_t i = 0; i < s.ipCount && i < SNAP_IPS; ++i) {
         const SnapIp& a = s.ips[i];
         IpRow r;
@@ -758,7 +758,7 @@ void App::FromSnapshot(const UiSnapshot& s) {
             }
         }
     }
-    m.ports.reserve(s.portCount);
+    m.ports.reserve(s.portCount < SNAP_PORTS ? s.portCount : SNAP_PORTS);
     for (std::uint32_t i = 0; i < s.portCount && i < SNAP_PORTS; ++i) {
         const SnapPort& a = s.ports[i];
         PortRow r;
@@ -776,7 +776,7 @@ void App::FromSnapshot(const UiSnapshot& s) {
         r.lastTick = a.lastTick;
         m.ports.push_back(r);
     }
-    m.conns.reserve(s.connCount);
+    m.conns.reserve(s.connCount < SNAP_CONNS ? s.connCount : SNAP_CONNS);
     for (std::uint32_t i = 0; i < s.connCount && i < SNAP_CONNS; ++i) {
         const SnapConn& c = s.conns[i];
         ConnItem r;
@@ -791,7 +791,7 @@ void App::FromSnapshot(const UiSnapshot& s) {
         r.ageSec = c.ageSec;
         m.conns.push_back(std::move(r));
     }
-    m.prompts.reserve(s.promptCount);
+    m.prompts.reserve(s.promptCount < SNAP_PROMPTS ? s.promptCount : SNAP_PROMPTS);
     for (std::uint32_t i = 0; i < s.promptCount && i < SNAP_PROMPTS; ++i) {
         const SnapPrompt& q = s.prompts[i];
         PromptItem r;
@@ -1334,12 +1334,14 @@ void App::LoadUiPrefs() {
                 loadCols(j, "colDomains", colDomains_);
                 auto loadHidden = [](const nlohmann::json& jj, const char* name, const char* visName,
                                      ColWidthTable& t) {
-                    if (!jj.contains(name) || !jj.at(name).is_array()) return;
-                    for (const auto& e : jj.at(name)) {
-                        if (!e.is_number_integer()) continue;
-                        const int k = e.get<int>();
-                        if (k >= 0) t.SetHidden(k, true);
+                    if (jj.contains(name) && jj.at(name).is_array()) {
+                        for (const auto& e : jj.at(name)) {
+                            if (!e.is_number_integer()) continue;
+                            const int k = e.get<int>();
+                            if (k >= 0) t.SetHidden(k, true);
+                        }
                     }
+                    // visCustom 无条件读取（旧 ui.json 缺隐藏数组时也不丢用户自定义标记）。
                     t.visCustom = jj.value(visName, false);
                 };
                 loadHidden(j, "colAppsHidden", "colAppsVis", colApps_);
@@ -1901,8 +1903,7 @@ void App::DoSetNetPolicy(const std::string& path, bool enabled, bool allowLan, b
                  : std::string(TR("联网策略保存失败：")) + msg);
     }
     netPoliciesTick_ = 0;
-    netAppsTick_ = 0;
-    lastModelTick_ = 0;
+    lastModelTick_ = 0;  // 联网策略已变，触发一次模型重建；程序列表无需重枚举（重枚举开销大）
 }
 
 void App::DoRemoveNetPolicy(const std::string& path) {
@@ -1928,8 +1929,7 @@ void App::DoRemoveNetPolicy(const std::string& path) {
         Toast(TR("已恢复默认联网权限"));
     }
     netPoliciesTick_ = 0;
-    netAppsTick_ = 0;
-    lastModelTick_ = 0;
+    lastModelTick_ = 0;  // 联网策略已变，触发一次模型重建；程序列表无需重枚举（重枚举开销大）
 }
 
 void App::OpenNetIpDialog(const std::string& path, const std::string& name, bool enabled, bool allowLan,
@@ -2131,7 +2131,7 @@ bool App::DragCols(ColWidthTable& t, int tableId, int n, const int* keys, const 
         resize_ = true;
         colHotX_ = in_.mx;  // 拖拽中分隔线跟随光标
         if (in_.mouseDown && !in_.released) {
-            constexpr float kMin = 36.0f;
+            constexpr float kMin = 32.0f;  // 与 FitCols 的列宽下限一致，拖拽不会出现「拖到 36 又被压回 32」的手感差
             float nw = dragStartW_ + (in_.mx - dragStartX_);
             if (dragKey2_ >= 0) {
                 // Excel 式：右侧相邻列反向让出等量宽度，总宽不变，两列都不低于最小宽度。
@@ -2201,9 +2201,13 @@ void App::RegisterCols(ColWidthTable* t, const ColDef* all, int nAll, int flexId
 }
 
 void App::ApplyDefaultHiddenCols() {
-    // 应用页默认不显示「文件位置」列（key 12）：路径改由「应用」列悬浮提示显示。
+    // 应用页默认不显示的列：文件位置（路径改由「应用」列悬浮提示）、IP 数、端口数。
     // 仅在用户未自定义显示项时生效；用户一旦在右键菜单里改过，就以用户选择为准。
-    if (!colApps_.visCustom) colApps_.HideDefault(12);
+    if (!colApps_.visCustom) {
+        colApps_.HideDefault(12);  // 文件位置
+        colApps_.HideDefault(2);   // IP 数
+        colApps_.HideDefault(3);   // 端口数
+    }
 }
 
 void App::RenderColMenu(Painter& p) {
@@ -5749,9 +5753,12 @@ std::string SvchostTag(const std::string& name) {
 std::string AppTitle(const std::string& name, const std::string& friendly) {
     const std::string tag = SvchostTag(name);
     if (tag.empty()) return friendly.empty() ? name : friendly;
-    const std::string base = friendly.empty() ? std::string("svchost.exe") : friendly;
-    if (base.find(tag) != std::string::npos) return base;
-    return base + " · " + tag;
+    // svchost：突出托管服务名，exe 名作次要后缀 —— "LicenseManager(svchost.exe)"
+    const std::size_t b = name.find('(');
+    std::string exe = (b == std::string::npos) ? std::string("svchost.exe") : name.substr(0, b);
+    while (!exe.empty() && (exe.back() == ' ' || exe.back() == '\t')) exe.pop_back();
+    if (exe.empty()) exe = "svchost.exe";
+    return tag + "(" + exe + ")";
 }
 
 std::string FitDir(Painter& p, const std::string& dir, float maxW) {
