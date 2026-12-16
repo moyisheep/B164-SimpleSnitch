@@ -1606,8 +1606,14 @@ bool Runtime::ExportHistoryCsv(const std::string& dir, std::string* msg, int per
             if (fromDay > 0 && toDay > 0 && fromDay > toDay) std::swap(fromDay, toDay);
         }
     } else if (period >= 0 && period < kPeriodCount && period != static_cast<int>(Period::All)) {
-        fromDay = PeriodStartDay(static_cast<Period>(period), nowSec);
-        toDay = today;
+        const Period pp = static_cast<Period>(period);
+        if (pp == Period::Day) {
+            fromDay = customDay_ > 0 ? customDay_ : today;
+            toDay = fromDay;
+        } else {
+            fromDay = PeriodStartDay(pp, nowSec);
+            toDay = today;
+        }
     }
     if (!rangeOk) {
         if (msg) *msg = "日期范围格式应为 YYYY-MM-DD~YYYY-MM-DD";
@@ -2149,6 +2155,12 @@ void Runtime::ApplyPacing(std::uint64_t now) {
     }
 }
 
+void Runtime::SetCustomDay(std::int64_t dayKey) {
+    if (customDay_ == dayKey) return;
+    customDay_ = dayKey;
+    history_.SetCustomDay(dayKey);
+}
+
 void Runtime::FillSnapshot(UiSnapshot* s, std::uint64_t now) { FillSnapshot(s, now, period_); }
 
 void Runtime::FillSnapshot(UiSnapshot* s, std::uint64_t now, Period period) {
@@ -2175,14 +2187,18 @@ void Runtime::FillSnapshot(UiSnapshot* s, std::uint64_t now, Period period) {
         CopyStr(s->backendName, sizeof(s->backendName), "demo");
     }
 
+    const std::int64_t snapNowSec = static_cast<std::int64_t>(std::time(nullptr));
+    const bool pastDay = (period == Period::Day && history_.CustomDayKey() > 0 &&
+                          history_.CustomDayKey() != HistoryDb::LocalDayKey(snapNowSec));
+
     s->allowedFlows = stats_.AllowedFlows();
     s->deniedFlows = traffic_.DeniedFlows();
     s->pending = engine_.PendingCount();
     s->activeConns = conns_.size();
     s->flowsSeen = engine_.FlowsSeen();
 
-    s->rxRate = traffic_.RxRate();
-    s->txRate = traffic_.TxRate();
+    s->rxRate = pastDay ? 0u : traffic_.RxRate();
+    s->txRate = pastDay ? 0u : traffic_.TxRate();
     s->totalRx = traffic_.TotalRx();
     s->totalTx = traffic_.TotalTx();
     s->trafficDropped = trafficSrc_ ? trafficSrc_->Dropped() : 0;
@@ -2202,14 +2218,16 @@ void Runtime::FillSnapshot(UiSnapshot* s, std::uint64_t now, Period period) {
     if (!demo_ && trafficSrc_ && !trafficSrc_->Running())
         CopyStr(s->trafficError, sizeof(s->trafficError), trafficSrc_->Error());
 
-    float hRx[SNAP_HIST] = { 0 };
-    float hTx[SNAP_HIST] = { 0 };
-    traffic_.HistCopy(hRx, hTx, SNAP_HIST);
-    const std::size_t hn = traffic_.HistCount() < SNAP_HIST ? traffic_.HistCount() : SNAP_HIST;
-    s->histCount = static_cast<std::uint32_t>(hn);
-    for (std::size_t i = 0; i < hn; ++i) {
-        s->histRx[i] = hRx[i] < 0.0f ? 0u : static_cast<std::uint32_t>(hRx[i]);
-        s->histTx[i] = hTx[i] < 0.0f ? 0u : static_cast<std::uint32_t>(hTx[i]);
+    if (!pastDay) {
+        float hRx[SNAP_HIST] = { 0 };
+        float hTx[SNAP_HIST] = { 0 };
+        traffic_.HistCopy(hRx, hTx, SNAP_HIST);
+        const std::size_t hn = traffic_.HistCount() < SNAP_HIST ? traffic_.HistCount() : SNAP_HIST;
+        s->histCount = static_cast<std::uint32_t>(hn);
+        for (std::size_t i = 0; i < hn; ++i) {
+            s->histRx[i] = hRx[i] < 0.0f ? 0u : static_cast<std::uint32_t>(hRx[i]);
+            s->histTx[i] = hTx[i] < 0.0f ? 0u : static_cast<std::uint32_t>(hTx[i]);
+        }
     }
 
     std::unordered_map<std::uint32_t, std::uint32_t> live;
@@ -2219,7 +2237,7 @@ void Runtime::FillSnapshot(UiSnapshot* s, std::uint64_t now, Period period) {
     // 只记第一个遇到的（连接表顺序稳定），避免同一 IP 上多应用时来回跳变。
     std::unordered_map<std::string, std::string> liveAppByIp;
     std::unordered_map<std::uint16_t, std::string> liveAppByPort;
-    for (const ConnRow& c : conns_) {
+    if (!pastDay) for (const ConnRow& c : conns_) {
         if (c.pid != 0) ++live[c.pid];
         if (!c.raddr.IsZero()) {
             const std::string ip = FormatIp(c.raddr);
@@ -2273,7 +2291,7 @@ void Runtime::FillSnapshot(UiSnapshot* s, std::uint64_t now, Period period) {
             idx.emplace(std::string_view(histKeys[i]), i);
         // 会话侧新增行的键必须落在稳定存储里（deque 的元素引用在 push_back 后仍有效）。
         std::deque<std::string> sessKeys;
-        for (const TrafficAppRow& a : sessApps) {
+        if (!pastDay) for (const TrafficAppRow& a : sessApps) {
             std::string key = LowerKey(AppIdentityKey(a.name, a.path));
             auto it = idx.find(std::string_view(key));
             if (it == idx.end()) {
@@ -2302,7 +2320,7 @@ void Runtime::FillSnapshot(UiSnapshot* s, std::uint64_t now, Period period) {
         std::sort(apps.begin(), apps.end(), [](const TrafficAppRow& a, const TrafficAppRow& b) {
             return (a.rx + a.tx) > (b.rx + b.tx);
         });
-    } else {
+    } else if (!pastDay) {
         apps = sessApps;
     }
     const std::size_t na = apps.size() < SNAP_APPS ? apps.size() : SNAP_APPS;
@@ -2437,7 +2455,7 @@ void Runtime::FillSnapshot(UiSnapshot* s, std::uint64_t now, Period period) {
         std::unordered_map<std::string_view, std::size_t> idx;
         idx.reserve(ips.size() * 2 + 8);
         for (std::size_t i = 0; i < ips.size(); ++i) idx.emplace(std::string_view(ips[i].ip), i);
-        for (const TrafficIpRow& a : sessIps) {
+        if (!pastDay) for (const TrafficIpRow& a : sessIps) {
             auto it = idx.find(std::string_view(a.ip));
             if (it == idx.end()) {
                 // 新行的 ip 字符串在 ips 里，先扩容再取视图，避免悬空。
@@ -2462,7 +2480,7 @@ void Runtime::FillSnapshot(UiSnapshot* s, std::uint64_t now, Period period) {
         std::sort(ips.begin(), ips.end(), [](const TrafficIpRow& a, const TrafficIpRow& b) {
             return (a.rx + a.tx) > (b.rx + b.tx);
         });
-    } else {
+    } else if (!pastDay) {
         ips = sessIps;
     }
     if (!hostFixes.empty()) history_.UpdateTargetHosts(hostFixes);
@@ -2539,7 +2557,7 @@ void Runtime::FillSnapshot(UiSnapshot* s, std::uint64_t now, Period period) {
         std::unordered_map<std::uint16_t, std::size_t> idx;
         idx.reserve(ports.size() * 2 + 8);
         for (std::size_t i = 0; i < ports.size(); ++i) idx[ports[i].port] = i;
-        for (const TrafficPortRow& a : sessPorts) {
+        if (!pastDay) for (const TrafficPortRow& a : sessPorts) {
             auto it = idx.find(a.port);
             if (it == idx.end()) {
                 idx[a.port] = ports.size();
@@ -2556,7 +2574,7 @@ void Runtime::FillSnapshot(UiSnapshot* s, std::uint64_t now, Period period) {
         std::sort(ports.begin(), ports.end(), [](const TrafficPortRow& a, const TrafficPortRow& b) {
             return (a.rx + a.tx) > (b.rx + b.tx);
         });
-    } else {
+    } else if (!pastDay) {
         ports = sessPorts;
     }
     const std::size_t npt = ports.size() < SNAP_PORTS ? ports.size() : SNAP_PORTS;

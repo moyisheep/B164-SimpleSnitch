@@ -417,6 +417,7 @@ int main(int argc, char** argv) {
     }
     SDL_Cursor* curArrow = SDL_CreateSystemCursor(SDL_SYSTEM_CURSOR_DEFAULT);
     SDL_Cursor* curHand = SDL_CreateSystemCursor(SDL_SYSTEM_CURSOR_POINTER);
+    SDL_Cursor* curResize = SDL_CreateSystemCursor(SDL_SYSTEM_CURSOR_EW_RESIZE);
 
     bool running = true;
     bool dirty = true;
@@ -553,7 +554,7 @@ int main(int argc, char** argv) {
             if (lw > 10.0f && lh > 10.0f) {
                 app.Render(&painter, lw, lh);
                 SDL_RenderPresent(ren);
-                SDL_SetCursor(app.HandCursor() ? curHand : curArrow);
+                SDL_SetCursor(app.ResizeCursor() ? curResize : (app.HandCursor() ? curHand : curArrow));
                 lastDrawMs = SDL_GetTicks();
                 dirty = false;
             }
@@ -569,6 +570,7 @@ int main(int argc, char** argv) {
     painter.Shutdown();
     if (curArrow) SDL_DestroyCursor(curArrow);
     if (curHand) SDL_DestroyCursor(curHand);
+    if (curResize) SDL_DestroyCursor(curResize);
     SDL_DestroyRenderer(ren);
     SDL_DestroyWindow(win);
     if (bigIcon) DestroyIcon(bigIcon);

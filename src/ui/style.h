@@ -118,8 +118,24 @@ enum : int {
     kIdNetModalLan = 5121,
     kIdNetModalInet = 5122,
     kIdNetDefault = 5123,
+    kIdNetModalClose = 5124,
     kIdNetRow = 20000,      // + row*8 + 0 总开关 1 局域网 2 互联网 3 特定IP 4 删除
     kIdNetIpRow = 10000,    // + idx*2 + 0 放行/拒绝切换 + 1 删除
+    // 指定日期（周期 chip 旁的日期选择）
+    kIdDayPrev = 4730,
+    kIdDayNext = 4731,
+    kIdCalBtn = 4732,
+    kIdCalPrev = 4733,
+    kIdCalNext = 4734,
+    kIdCalToday = 4735,
+    kIdCalDay = 4740,     // +0..41 日期格
+    kIdCalClear = 4791,
+    kIdCalSwallow = 4790,
+    // 表头右键「显示列」菜单
+    kIdColMenu = 4800,    // +0..15 某列的显示开关
+    kIdColMenuReset = 4830,
+    kIdColMenuAll = 4831,
+    kIdColMenuSwallow = 4832,
     // 历史页
     kIdHistCompact = 5600,
     kIdHistExport = 5601,

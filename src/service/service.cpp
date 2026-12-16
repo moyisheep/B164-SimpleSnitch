@@ -313,6 +313,8 @@ private:
         }
         connected_ = true;
         clientPeriod_ = static_cast<int>(Period::All);  // 新连接从默认周期开始，等客户端自己的 period 命令
+        clientDay_ = 0;
+        rt->SetCustomDay(0);
         SSN_LOGI("pipe client connected pid=%u", static_cast<unsigned>(clientPid_));
         ArmRead(rt);
     }
@@ -414,6 +416,8 @@ private:
             } else if (cmd == "period") {
                 const int pv = j.value("period", 4);
                 clientPeriod_ = (pv >= 0 && pv < kPeriodCount) ? pv : 4;
+                clientDay_ = j.value("day", clientDay_);
+                rt->SetCustomDay(clientDay_);
                 rt->SetPeriod(static_cast<Period>(clientPeriod_));
             } else if (cmd == "set_limit") {
                 std::string msg;
@@ -431,6 +435,7 @@ private:
                 const std::string search = j.value("search", std::string());
                 const std::string inc = j.value("inc", std::string());
                 const std::string exc = j.value("exc", std::string());
+                if (j.contains("day")) rt->SetCustomDay(j.value("day", static_cast<std::int64_t>(0)));
                 const bool ok = rt->ExportHistoryCsv(edir, &msg, j.value("period", 4),
                                                      j.value("range", std::string()), scope, search, inc,
                                                      exc);
@@ -550,20 +555,24 @@ private:
             } else if (cmd == "app_detail") {
                 const int pv = j.value("period", clientPeriod_);
                 const Period p = (pv >= 0 && pv < kPeriodCount) ? static_cast<Period>(pv) : Period::All;
+                if (j.contains("day")) rt->SetCustomDay(j.value("day", static_cast<std::int64_t>(0)));
                 replyJson(rt->AppDetailJson(j.value("ident", std::string()), p));
             } else if (cmd == "ip_detail") {
                 const int pv = j.value("period", clientPeriod_);
                 const Period p = (pv >= 0 && pv < kPeriodCount) ? static_cast<Period>(pv) : Period::All;
+                if (j.contains("day")) rt->SetCustomDay(j.value("day", static_cast<std::int64_t>(0)));
                 replyJson(rt->IpDetailJson(j.value("ip", std::string()), p));
             } else if (cmd == "port_detail") {
                 const int pv = j.value("period", clientPeriod_);
                 const Period p = (pv >= 0 && pv < kPeriodCount) ? static_cast<Period>(pv) : Period::All;
+                if (j.contains("day")) rt->SetCustomDay(j.value("day", static_cast<std::int64_t>(0)));
                 const int port = j.value("port", 0);
                 replyJson(rt->PortDetailJson(
                     static_cast<std::uint16_t>(port > 0 && port <= 65535 ? port : 0), p));
             } else if (cmd == "brief") {
                 const int pv = j.value("period", clientPeriod_);
                 const Period p = (pv >= 0 && pv < kPeriodCount) ? static_cast<Period>(pv) : Period::All;
+                if (j.contains("day")) rt->SetCustomDay(j.value("day", static_cast<std::int64_t>(0)));
                 replyJson(rt->BriefJson(j.value("kind", 0), j.value("key", std::string()), p));
             } else if (cmd == "history") {
                 replyJson(rt->HistorySummaryJson());
@@ -631,6 +640,7 @@ private:
     void SendSnap(Runtime* rt, std::uint64_t now) {
         if (!snap_) snap_.reset(new UiSnapshot());
         // 按当前连接自己的统计周期取数：不再用 Runtime 全局周期，避免多客户端互相覆盖。
+        rt->SetCustomDay(clientDay_);
         rt->FillSnapshot(snap_.get(), now, static_cast<Period>(clientPeriod_));
         snap_->serviceMode = 1;
         SendRaw(kPipeSnap, snap_.get(), sizeof(UiSnapshot));
@@ -655,6 +665,7 @@ private:
     std::unique_ptr<UiSnapshot> snap_;
     std::uint32_t clientPid_ = 0;
     int clientPeriod_ = static_cast<int>(Period::All);  // 当前连接请求的统计周期（连接级，不写回全局）
+    std::int64_t clientDay_ = 0;                        // 指定日期（Period::Day 生效）
     std::string clientSid_;
     std::string pendingRules_;
     std::deque<std::string> pendingReplies_;

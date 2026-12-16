@@ -62,8 +62,10 @@ foreach(dll SDL3.dll SDL3_ttf.dll freetype.dll libpng16.dll brotlicommon.dll bro
   endif()
 endforeach()
 
-# 单元测试：tests/ 下独立可执行文件，`ctest -C Release` 运行。
-include(CTest)
-if(BUILD_TESTING)
+# 单元测试：默认不编译（加快日常构建）。需要时显式打开：
+#   cmake -S . -B build -DSNITCH_BUILD_TESTS=ON  然后  ctest -C Release
+option(SNITCH_BUILD_TESTS "Build unit tests under tests/" OFF)
+if(SNITCH_BUILD_TESTS)
+  include(CTest)
   add_subdirectory(tests)
 endif()

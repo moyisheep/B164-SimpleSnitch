@@ -122,6 +122,7 @@ bool App::Init(const std::string& cliHome, bool demo, bool minimized) {
         }
     }
     if (localInit_ && runtime_) {
+        runtime_->SetCustomDay(periodDay_);
         runtime_->SetPeriod(static_cast<Period>(period_));
         uiRules_.ResetAll();
         const LoadReport rep = Store::RulesFromJson(runtime_->RulesJson(), &uiRules_);
@@ -205,6 +206,7 @@ void App::Tick() {
                     nlohmann::json pj;
                     pj["cmd"] = "period";
                     pj["period"] = period_;
+                    pj["day"] = periodDay_;
                     client_.Send(pj.dump());
                 }
             }
@@ -329,6 +331,7 @@ void App::Tick() {
         runtime_->Tick(now_);
         if (lastModelTick_ == 0 || now_ - lastModelTick_ >= 250ull) {
             lastModelTick_ = now_;
+            runtime_->SetCustomDay(periodDay_);
             runtime_->FillSnapshot(snap_.get(), now_, static_cast<Period>(period_));
             FromSnapshot(*snap_);
         }
@@ -352,12 +355,14 @@ void App::Tick() {
                     j["port"] = std::atoi(detailKey_.c_str());
                 }
                 j["period"] = period_;
+                j["day"] = periodDay_;
                 j["req"] = ++reqSeq_;
                 detailReq_ = reqSeq_;
                 SendCmd(j.dump());
             }
         } else if (runtime_) {
             const Period pp = static_cast<Period>(period_);
+            runtime_->SetCustomDay(periodDay_);
             if (detailKind_ == 1) ApplyDetailReply(runtime_->AppDetailJson(detailKey_, pp));
             else if (detailKind_ == 2) ApplyDetailReply(runtime_->IpDetailJson(detailKey_, pp));
             else ApplyDetailReply(runtime_->PortDetailJson(
@@ -418,7 +423,7 @@ void App::Tick() {
     HandleTray();
     // 托盘气泡告警：model_ 本帧已更新，内部按 500ms 节流判定，同一时刻最多弹一条。
     CheckNotifications();
-    // 托盘提示动态显示实时上下行速率（约 1.5 秒刷新一次；文本未变化不发 Shell_NotifyIcon）。
+    // 托盘提示动态显示实时上下载速率（约 1.5 秒刷新一次；文本未变化不发 Shell_NotifyIcon）。
     if (trayOk_ && now_ - trayTipTick_ >= 1500ull) {
         trayTipTick_ = now_;
         tray_.SetPaused(model_.paused);
@@ -485,7 +490,7 @@ void App::CheckNotifications() {
     }
     deniedWindow_ += deniedDelta;
 
-    // 流量突增：上下行合计速率需连续超阈值至少 3 秒。
+    // 流量突增：上下载合计速率需连续超阈值至少 3 秒。
     const std::uint64_t rate = model_.rxRate + model_.txRate;
     if (rate > kBurstRate) {
         if (burstSince_ == 0) burstSince_ = now_;
@@ -516,7 +521,7 @@ void App::CheckNotifications() {
     if (burstReady && (lastBurstNotify_ == 0 || now_ - lastBurstNotify_ >= kNotifyGapMs)) {
         lastBurstNotify_ = now_;
         burstSince_ = 0;  // 重新计时，同一波持续高峰只提示一次
-        tray_.Notify(TR("流量突增"), TR("上下行合计速率持续超过 10 MB/s，请留意异常传输。"),
+        tray_.Notify(TR("流量突增"), TR("上下载合计速率持续超过 10 MB/s，请留意异常传输。"),
                      false);
     }
 }
@@ -1258,7 +1263,8 @@ void App::LoadUiPrefs() {
             const std::string l = j.value("lang", std::string("zh"));
             lang_ = (l == "en") ? 1 : 0;
             const int pv = j.value("period", 4);
-            period_ = (pv >= 0 && pv <= 4) ? pv : 4;
+            period_ = (pv >= 0 && pv < kPeriodCount) ? pv : 4;
+            periodDay_ = j.value("periodDay", static_cast<std::int64_t>(0));
             const int sv = j.value("scale", 0);
             scalePref_ = (sv == 0 || (sv >= 80 && sv <= 250)) ? sv : 0;
             csvDir_ = j.value("csvDir", std::string());
@@ -1326,10 +1332,26 @@ void App::LoadUiPrefs() {
                 loadCols(j, "colPorts", colPorts_);
                 loadCols(j, "colConns", colConns_);
                 loadCols(j, "colDomains", colDomains_);
+                auto loadHidden = [](const nlohmann::json& jj, const char* name, const char* visName,
+                                     ColWidthTable& t) {
+                    if (!jj.contains(name) || !jj.at(name).is_array()) return;
+                    for (const auto& e : jj.at(name)) {
+                        if (!e.is_number_integer()) continue;
+                        const int k = e.get<int>();
+                        if (k >= 0) t.SetHidden(k, true);
+                    }
+                    t.visCustom = jj.value(visName, false);
+                };
+                loadHidden(j, "colAppsHidden", "colAppsVis", colApps_);
+                loadHidden(j, "colIpsHidden", "colIpsVis", colIps_);
+                loadHidden(j, "colPortsHidden", "colPortsVis", colPorts_);
+                loadHidden(j, "colConnsHidden", "colConnsVis", colConns_);
+                loadHidden(j, "colDomainsHidden", "colDomainsVis", colDomains_);
             }
         } catch (...) {
         }
     }
+    ApplyDefaultHiddenCols();
     ui::SetTheme(theme_);
     SetLang(lang_ == 1 ? Lang::En : Lang::Zh);
 }
@@ -1340,6 +1362,7 @@ void App::SaveUiPrefs() {
     j["lang"] = lang_ == 1 ? "en" : "zh";
     j["sortVersion"] = 2;
     j["period"] = period_;
+    j["periodDay"] = periodDay_;
     j["scale"] = scalePref_;
     j["csvDir"] = csvDir_;
     j["appFilterInc"] = appFilterInc_;
@@ -1375,11 +1398,26 @@ void App::SaveUiPrefs() {
             for (int i = 0; i < t.n; ++i) a.push_back({ t.key[i], t.w[i] });
             return a;
         };
+        auto dumpHidden = [](ColWidthTable& t) {
+            nlohmann::json a = nlohmann::json::array();
+            for (int i = 0; i < t.nHidden; ++i) a.push_back(t.hidden[i]);
+            return a;
+        };
         j["colApps"] = dumpCols(colApps_);
         j["colIps"] = dumpCols(colIps_);
         j["colPorts"] = dumpCols(colPorts_);
         j["colConns"] = dumpCols(colConns_);
         j["colDomains"] = dumpCols(colDomains_);
+        j["colAppsHidden"] = dumpHidden(colApps_);
+        j["colIpsHidden"] = dumpHidden(colIps_);
+        j["colPortsHidden"] = dumpHidden(colPorts_);
+        j["colConnsHidden"] = dumpHidden(colConns_);
+        j["colDomainsHidden"] = dumpHidden(colDomains_);
+        j["colAppsVis"] = colApps_.visCustom;
+        j["colIpsVis"] = colIps_.visCustom;
+        j["colPortsVis"] = colPorts_.visCustom;
+        j["colConnsVis"] = colConns_.visCustom;
+        j["colDomainsVis"] = colDomains_.visCustom;
     }
     std::string err;
     Store::AtomicWrite((std::filesystem::path(defaultRoot_) / "ui.json").string(), j.dump(2), &err);
@@ -1469,11 +1507,13 @@ void App::OnDataDirChanged(const std::string& newRoot, bool ok, const std::strin
     model_.dataDir = newRoot;
 }
 
-void App::DoSetPeriod(int p) {
+void App::ApplyPeriod(int p, std::int64_t dayKey) {
     if (p < 0) p = 0;
-    if (p > 4) p = 4;
-    if (p == period_) return;
+    if (p >= kPeriodCount) p = kPeriodCount - 1;
+    if (dayKey < 0) dayKey = 0;
+    if (p == period_ && dayKey == periodDay_) return;
     period_ = p;
+    periodDay_ = dayKey;
     appsScroll_ = ipsScroll_ = statsScroll_ = portsScroll_ = domainsScroll_ = 0.0f;
     briefCache_.clear();  // 悬浮简报按周期取数，换周期后旧缓存立即作废
     briefReq_ = 0;        // 在途的旧周期简报回包同样作废
@@ -1482,8 +1522,10 @@ void App::DoSetPeriod(int p) {
         nlohmann::json j;
         j["cmd"] = "period";
         j["period"] = p;
+        j["day"] = periodDay_;
         SendCmd(j.dump());
     } else if (runtime_) {
+        runtime_->SetCustomDay(periodDay_);
         runtime_->SetPeriod(static_cast<Period>(p));
     }
     if (detailKind_ != 0) {
@@ -1494,6 +1536,10 @@ void App::DoSetPeriod(int p) {
     lastModelTick_ = 0;
     SaveUiPrefs();  // 周期偏好持久化到 ui.json
 }
+
+void App::DoSetPeriod(int p) { ApplyPeriod(p, periodDay_); }
+
+void App::DoSetPeriodDay(std::int64_t dayKey) { ApplyPeriod(5, dayKey); }
 
 void App::SwitchPage(int p) {
     if (p < 0) p = 0;
@@ -2042,10 +2088,30 @@ bool App::DragCols(ColWidthTable& t, int tableId, int n, const int* keys, const 
         for (int i = 0; i + 1 <= n; ++i) {
             const float bx = colX[i + 1];
             if (in_.mx < bx - 4.0f || in_.mx > bx + 4.0f) continue;
+            // 双击边界：清除该列的用户宽度覆盖，恢复按内容设计的默认列宽。
+            const std::uint64_t nowMs = GetTickCount64();
+            const bool dbl = (lastColBoundaryTable_ == tableId && lastColBoundaryKey_ == keys[i] &&
+                              nowMs - lastColBoundaryMs_ <= 400);
+            lastColBoundaryMs_ = nowMs;
+            lastColBoundaryTable_ = tableId;
+            lastColBoundaryKey_ = keys[i];
+            if (dbl) {
+                t.Set(keys[i], 0.0f);
+                SaveUiPrefs();
+                pressId_ = ui::kIdColDrag;
+                return true;
+            }
             dragTable_ = tableId;
             dragKey_ = keys[i];
             dragStartX_ = in_.mx;
             dragStartW_ = cw[i];
+            if (i + 1 < n) {
+                dragKey2_ = keys[i + 1];
+                dragStartW2_ = cw[i + 1];
+            } else {
+                dragKey2_ = -1;
+                dragStartW2_ = 0.0f;
+            }
             pressId_ = ui::kIdColDrag;  // 吞掉本次按下，避免触发表头排序或行点击
             return true;
         }
@@ -2053,24 +2119,149 @@ bool App::DragCols(ColWidthTable& t, int tableId, int n, const int* keys, const 
     if (!dragging && in_.my >= hdrY && in_.my <= hdrY + hdrH) {
         for (int i = 0; i + 1 <= n; ++i) {
             if (in_.mx >= colX[i + 1] - 4.0f && in_.mx <= colX[i + 1] + 4.0f) {
-                hand_ = true;  // 分隔线可拖拽
+                resize_ = true;  // 分隔线可拖拽：横向缩放光标
+                colHotX_ = colX[i + 1];
                 break;
             }
         }
     }
     if (dragging) {
+        resize_ = true;
+        colHotX_ = in_.mx;  // 拖拽中分隔线跟随光标
         if (in_.mouseDown && !in_.released) {
+            constexpr float kMin = 36.0f;
             float nw = dragStartW_ + (in_.mx - dragStartX_);
-            if (nw < 36.0f) nw = 36.0f;
-            if (nw > 2000.0f) nw = 2000.0f;
-            t.Set(dragKey_, nw);
+            if (dragKey2_ >= 0) {
+                // Excel 式：右侧相邻列反向让出等量宽度，总宽不变，两列都不低于最小宽度。
+                const float maxW = std::max(kMin, dragStartW_ + dragStartW2_ - kMin);
+                nw = std::clamp(nw, kMin, maxW);
+                t.Set(dragKey_, nw);
+                t.Set(dragKey2_, std::max(kMin, dragStartW_ + dragStartW2_ - nw));
+            } else {
+                nw = std::clamp(nw, kMin, 2000.0f);
+                t.Set(dragKey_, nw);
+            }
             return true;
         }
         dragTable_ = 0;
         dragKey_ = -1;
+        dragKey2_ = -1;
         SaveUiPrefs();  // 松手即持久化
     }
     return false;
+}
+
+int App::BuildVisibleCols(const ColDef* all, const bool* opt, int nAll, const ColWidthTable& t, float inner,
+                          int flexIdx, float flexMin, int flexKey, ColDef* cols, float* cw, int* keys,
+                          int* flexOut) {
+    constexpr int kMax = 32;
+    bool vis[kMax] = {};
+    float fixed = 0.0f;
+    const bool showAll = t.visCustom;
+    for (int i = 0; i < nAll && i < kMax; ++i) {
+        if (i == flexIdx) {
+            vis[i] = true;  // 主列（弹性列）始终显示
+            continue;
+        }
+        if (opt[i] && !showAll && inner - (fixed + all[i].w) < flexMin) continue;
+        if (t.IsHidden(all[i].key)) continue;
+        vis[i] = true;
+        fixed += all[i].w;
+    }
+    int nc = 0;
+    int flex = -1;
+    for (int i = 0; i < nAll && i < kMax; ++i) {
+        if (!vis[i]) continue;
+        cols[nc] = all[i];
+        if (i == flexIdx) {
+            cw[nc] = std::max(flexMin, inner - fixed);
+            keys[nc] = flexKey;
+            flex = nc;
+        } else {
+            cw[nc] = all[i].w;
+            keys[nc] = all[i].key;
+        }
+        ++nc;
+    }
+    if (flexOut) *flexOut = flex;
+    return nc;
+}
+
+void App::RegisterCols(ColWidthTable* t, const ColDef* all, int nAll, int flexIdx, float hx, float hy, float hw,
+                       float hh) {
+    colRegTable_ = t;
+    colRegCols_.assign(all, all + nAll);
+    colRegFlex_ = flexIdx;
+    colRegX_ = hx;
+    colRegY_ = hy;
+    colRegW_ = hw;
+    colRegH_ = hh;
+}
+
+void App::ApplyDefaultHiddenCols() {
+    // 应用页默认不显示「文件位置」列（key 12）：路径改由「应用」列悬浮提示显示。
+    // 仅在用户未自定义显示项时生效；用户一旦在右键菜单里改过，就以用户选择为准。
+    if (!colApps_.visCustom) colApps_.HideDefault(12);
+}
+
+void App::RenderColMenu(Painter& p) {
+    if (!colMenuOpen_ || !colMenuTable_ || colMenuCols_.empty()) return;
+    ColWidthTable& t = *colMenuTable_;
+    const float rowH = 30.0f;
+    const float mw = 220.0f;
+    const int n = static_cast<int>(colMenuCols_.size());
+    const float totalH = 6.0f + static_cast<float>(n) * rowH + 9.0f + rowH * 2.0f + 6.0f;
+    float mx = colMenuX_;
+    float my = colMenuY_;
+    if (mx + mw > w_ - 8.0f) mx = w_ - mw - 8.0f;
+    if (my + totalH > h_ - 8.0f) my = h_ - totalH - 8.0f;
+    if (mx < 8.0f) mx = 8.0f;
+    if (my < 8.0f) my = 8.0f;
+    if (in_.pressed && !Hover(mx, my, mw, totalH)) {
+        colMenuOpen_ = false;
+        pressId_ = ui::kIdColMenuSwallow;  // 吞掉这次按下，避免同时触发下层行点击
+        return;
+    }
+    p.FillRoundRect(mx, my + 3.0f, mw, totalH, 10.0f, kShadow);
+    p.FillRoundRect(mx, my, mw, totalH, 10.0f, kCard);
+    p.StrokeRoundRect(mx, my, mw, totalH, 10.0f, 1.0f, kBorderHi);
+    float ry = my + 6.0f;
+    for (int i = 0; i < n; ++i) {
+        const ColDef& c = colMenuCols_[static_cast<std::size_t>(i)];
+        const bool locked = (i == colMenuFlex_);
+        const bool hidden = t.IsHidden(c.key);
+        const bool hit = !locked && Hover(mx + 4.0f, ry, mw - 8.0f, rowH - 2.0f);
+        if (hit) p.FillRoundRect(mx + 4.0f, ry, mw - 8.0f, rowH - 2.0f, 7.0f, kSurface2);
+        const float bx = mx + 14.0f;
+        const float by = ry + (rowH - 14.0f) * 0.5f;
+        p.StrokeRoundRect(bx, by, 14.0f, 14.0f, 4.0f, 1.0f, hidden ? kBorder : kAccent);
+        if (!hidden) p.FillRoundRect(bx + 3.0f, by + 3.0f, 8.0f, 8.0f, 2.0f, kAccent);
+        std::string lab = TR(c.title);
+        if (locked) lab += TR("（主列）");
+        p.DrawText(Font::Small, p.Fit(Font::Small, lab, mw - 52.0f), mx + 38.0f,
+                   ry + (rowH - p.TextHeight(Font::Small)) * 0.5f, locked ? kFaint : (hidden ? kDim : kText));
+        if (!locked && Clickable(ui::kIdColMenu + i, mx + 4.0f, ry, mw - 8.0f, rowH - 2.0f)) {
+            t.SetHidden(c.key, !hidden);
+            SaveUiPrefs();
+        }
+        ry += rowH;
+    }
+    p.FillRect(mx + 12.0f, ry + 4.0f, mw - 24.0f, 1.0f, WithA(kBorder, 170));
+    ry += 9.0f;
+    if (Clickable(ui::kIdColMenuAll, mx + 4.0f, ry, mw - 8.0f, rowH - 2.0f)) {
+        t.nHidden = 0;
+        t.visCustom = true;
+        SaveUiPrefs();
+    }
+    p.DrawText(Font::Small, TR("全部显示"), mx + 14.0f, ry + (rowH - p.TextHeight(Font::Small)) * 0.5f, kText);
+    ry += rowH;
+    if (Clickable(ui::kIdColMenuReset, mx + 4.0f, ry, mw - 8.0f, rowH - 2.0f)) {
+        t.Clear();
+        ApplyDefaultHiddenCols();  // 恢复默认时重新套用默认隐藏列
+        SaveUiPrefs();
+    }
+    p.DrawText(Font::Small, TR("恢复默认列宽与显示项"), mx + 14.0f,
+               ry + (rowH - p.TextHeight(Font::Small)) * 0.5f, kDim);
 }
 
 void App::DoDenyRule(const CtxTarget& t) {
@@ -2214,8 +2405,22 @@ void App::OnRightClick(float x, float y) {
     in_.mx = x;
     in_.my = y;
     if (OnboardingActive()) return;  // 引导弹窗打开时不打开/关闭下层右键菜单
+    if (colMenuOpen_) {
+        colMenuOpen_ = false;
+        return;
+    }
     if (ctxOpen_) {
         ctxOpen_ = false;
+        return;
+    }
+    if (colRegTable_ != nullptr && !colRegCols_.empty() && x >= colRegX_ && x <= colRegX_ + colRegW_ &&
+        y >= colRegY_ && y <= colRegY_ + colRegH_) {
+        colMenuOpen_ = true;
+        colMenuTable_ = colRegTable_;
+        colMenuCols_ = colRegCols_;
+        colMenuFlex_ = colRegFlex_;
+        colMenuX_ = x;
+        colMenuY_ = y;
         return;
     }
     OpenCtxMenu();
@@ -2307,6 +2512,7 @@ void App::DoExportHistoryEx(bool filtered) {
         j["cmd"] = "export_history";
         j["dir"] = dir;
         j["period"] = period_;
+        j["day"] = periodDay_;
         j["range"] = histCsvRange_;
         j["scope"] = scope;
         j["search"] = search;
@@ -2324,6 +2530,7 @@ void App::DoExportHistoryEx(bool filtered) {
         return;
     }
     std::string msg;
+    runtime_->SetCustomDay(periodDay_);
     const bool ok = runtime_->ExportHistoryCsv(dir, &msg, period_, histCsvRange_, scope, search, inc, exc);
     histExportMsg_ = msg;
     Toast(histExportMsg_);
@@ -2754,9 +2961,11 @@ bool App::DrawDetailNav(Painter& p, float x, float y, float w, const std::string
             cx += p.TextWidth(Font::Small, "›") + 6.0f;
         }
     }
-    static const char* const kPeriods[5] = { "今日", "本周", "本月", "本年", "全部" };
-    const int pi = period_ < 0 ? 0 : (period_ > 4 ? 4 : period_);
-    const std::string tail = std::string(TR(" · 周期：")) + TR(kPeriods[pi]);
+    static const char* const kPeriods[kPeriodCount] = { "今日", "本周", "本月", "本年", "全部", "指定日期" };
+    const int pi = period_ < 0 ? 0 : (period_ >= kPeriodCount ? kPeriodCount - 1 : period_);
+    const std::string tail = std::string(TR(" · 周期：")) +
+                             (pi == 5 ? DayKeyText(periodDay_ > 0 ? periodDay_ : TodayDayKey())
+                                      : std::string(TR(kPeriods[pi])));
     if (cx + p.TextWidth(Font::Small, tail) < maxX) p.DrawText(Font::Small, tail, cx, ty, kFaint);
     return false;
 }
@@ -2779,12 +2988,14 @@ void App::RequestDetail(bool force) {
                 j["port"] = std::atoi(detailKey_.c_str());
             }
             j["period"] = period_;
+            j["day"] = periodDay_;
             j["req"] = ++reqSeq_;
             detailReq_ = reqSeq_;
             SendCmd(j.dump());
         }
     } else if (runtime_) {
         const Period pp = static_cast<Period>(period_);
+        runtime_->SetCustomDay(periodDay_);
         if (detailKind_ == 1) ApplyDetailReply(runtime_->AppDetailJson(detailKey_, pp));
         else if (detailKind_ == 2) ApplyDetailReply(runtime_->IpDetailJson(detailKey_, pp));
         else ApplyDetailReply(runtime_->PortDetailJson(
@@ -3700,6 +3911,25 @@ void App::Toggle(Painter& p, int id, float x, float y, bool on, bool* changed) {
     if (clicked && changed) *changed = true;
 }
 
+// 联网控制页的权限开关：比通用 Toggle 更大，授权为绿（kAllow）、关闭为灰，带悬停描边与滑块投影。
+void App::NetSwitch(Painter& p, int id, float x, float y, bool on, bool* changed) {
+    const float w = 40.0f, h = 22.0f;
+    const bool hov = Hover(x - 3.0f, y - 3.0f, w + 6.0f, h + 6.0f);
+    if (hov) {
+        hoverId_ = id;
+        hand_ = true;
+    }
+    const bool clicked = Clickable(id, x - 3.0f, y - 3.0f, w + 6.0f, h + 6.0f);
+    p.FillRoundRect(x, y, w, h, h * 0.5f, on ? kAllow : kToggleOff);
+    if (hov) p.StrokeRoundRect(x, y, w, h, h * 0.5f, 1.0f, on ? kAllow : kBorderHi);
+    const float kr = h * 0.5f - 3.0f;
+    const float kx = on ? (x + w - h * 0.5f) : (x + h * 0.5f);
+    const float ky = y + h * 0.5f;
+    p.FillCircle(kx, ky + 1.0f, kr, WithA(kShadow, 110));
+    p.FillCircle(kx, ky, kr, Hex(0xFFFFFF));
+    if (clicked && changed) *changed = true;
+}
+
 void App::TextField(Painter& p, int id, float x, float y, float w, float h, std::string* text,
                     const std::string& hint, bool clearable) {
     const bool hit = Hover(x, y, w, h);
@@ -4062,8 +4292,12 @@ void App::Render(Painter* p, float w, float h) {
     p_ = p;
     w_ = w;
     h_ = h;
+    colRegTable_ = nullptr;  // 本帧未渲染主表时清掉表头登记，避免其它页面误命中旧区域
+    pathTip_.clear();
     PumpIcons();
     hand_ = false;
+    resize_ = false;
+    colHotX_ = -1.0f;
     hoverId_ = 0;
     hoverTarget_ = CtxTarget();
     // hover 过渡步长（120ms 走完）：按真实帧间隔折算，只影响本帧绘制的控件。
@@ -4077,8 +4311,8 @@ void App::Render(Painter* p, float w, float h) {
     // 渲染最上层弹窗前再恢复真实输入，避免弹窗点击穿透到下层控件。
     const bool obActive = OnboardingActive();
     const bool modalLayer = limitOpen_ || quotaOpen_ || schedOpen_ || netModalOpen_ || ctxOpen_ ||
-                            paletteOpen_ || modeOpen_ || dropOpen_ != 0 || !model_.prompts.empty() ||
-                            demoPrompt_;
+                            paletteOpen_ || modeOpen_ || dropOpen_ != 0 || calOpen_ || colMenuOpen_ ||
+                            !model_.prompts.empty() || demoPrompt_;
     const bool shieldBase = obActive || modalLayer;
     const UiInput frameIn = in_;
     if (shieldBase) {
@@ -4161,18 +4395,22 @@ void App::Render(Painter* p, float w, float h) {
     if (obActive) tipKind_ = 0;  // 引导打开时不显示被遮住的悬浮明细
     if (!obActive && modalLayer) {
         tipKind_ = 0;
+        pathTip_.clear();
         hoverId_ = 0;
         hand_ = false;
         in_ = frameIn;  // 恢复真实输入供最上层弹窗交互
     }
     RenderHoverTip(*p);
+    if (!pathTip_.empty() && tipKind_ == 0) RenderPathTip(*p);
     if (dropOpen_ != 0) RenderDropPopup(*p);
+    if (calOpen_) RenderCalPopup(*p);
     if (modeOpen_) RenderModePopup(*p, modeBtnX_, modeBtnY_ + modeBtnH_ + 6.0f, modeBtnW_);
     RenderLimitModal(*p, w, h);
     RenderQuotaModal(*p, w, h);
     RenderSchedModal(*p, w, h);
     RenderNetModal(*p, w, h);
     RenderContextMenu(*p, w, h);
+    if (colMenuOpen_) RenderColMenu(*p);
     RenderPromptModal(*p, w, h);
     RenderPalette(*p, w, h);
     if (obActive) {
@@ -4898,6 +5136,7 @@ void App::RequestBrief(int kind, const std::string& key) {
         j["kind"] = kind;
         j["key"] = key;
         j["period"] = period_;
+        j["day"] = periodDay_;
         j["req"] = ++reqSeq_;
         briefReq_ = reqSeq_;
         briefPendingKey_ = ck;
@@ -4905,6 +5144,7 @@ void App::RequestBrief(int kind, const std::string& key) {
         SendCmd(j.dump());
     } else if (runtime_) {
         bc.loading = true;
+        runtime_->SetCustomDay(periodDay_);
         ApplyBriefJson(runtime_->BriefJson(kind, key, static_cast<Period>(period_)));
     }
 }
@@ -5426,6 +5666,115 @@ void App::RenderToast(Painter& p, float w, float h) {
     p.FillRoundRect(x, y, tw, 34.0f, 10.0f, kSurface2);
     p.StrokeRoundRect(x, y, tw, 34.0f, 10.0f, 1.0f, kBorderHi);
     p.DrawText(Font::Body, toast_, x + 16.0f, y + (34.0f - p.TextHeight(Font::Body)) * 0.5f, kText);
+}
+
+void App::RenderPathTip(Painter& p) {
+    const float maxW = 420.0f;
+    const float pad = 10.0f, lineH = 18.0f;
+    // 完整路径按可用宽度折行：先按宽度截断，再回退到目录分隔符处断行，避免把目录名劈开。
+    std::vector<std::string> lines;
+    std::string rest = pathTip_;
+    while (!rest.empty()) {
+        if (p.TextWidth(Font::Small, rest) <= maxW) {
+            lines.push_back(rest);
+            break;
+        }
+        std::size_t cut = rest.size();
+        while (cut > 1 && p.TextWidth(Font::Small, rest.substr(0, cut)) > maxW) --cut;
+        for (std::size_t i = cut; i > 1; --i) {
+            if (rest[i - 1] == '\\' || rest[i - 1] == '/') {
+                cut = i;
+                break;
+            }
+        }
+        lines.push_back(rest.substr(0, cut));
+        rest.erase(0, cut);
+    }
+    if (lines.empty()) return;
+    float tw = 0.0f;
+    for (const std::string& l : lines) tw = std::max(tw, p.TextWidth(Font::Small, l));
+    const float bw = tw + pad * 2.0f;
+    const float bh = pad * 2.0f + static_cast<float>(lines.size()) * lineH;
+    float bx = in_.mx + 16.0f;
+    float by = in_.my + 18.0f;
+    if (bx + bw > w_ - 8.0f) bx = w_ - bw - 8.0f;
+    if (by + bh > h_ - 8.0f) by = h_ - bh - 8.0f;
+    if (bx < 8.0f) bx = 8.0f;
+    if (by < 8.0f) by = 8.0f;
+    p.FillRoundRect(bx, by + 3.0f, bw, bh, 8.0f, kShadow);
+    p.FillRoundRect(bx, by, bw, bh, 8.0f, kCard);
+    p.StrokeRoundRect(bx, by, bw, bh, 8.0f, 1.0f, kBorderHi);
+    for (std::size_t i = 0; i < lines.size(); ++i) {
+        p.DrawText(Font::Small, lines[i], bx + pad, by + pad + static_cast<float>(i) * lineH, kText);
+    }
+}
+
+std::int64_t TodayDayKey() {
+    return HistoryDb::LocalDayKey(static_cast<std::int64_t>(std::time(nullptr)));
+}
+
+std::string DayKeyText(std::int64_t dayKey) {
+    const std::time_t t = static_cast<std::time_t>(HistoryDb::DayToUnix(dayKey));
+    std::tm tm{};
+#ifdef _WIN32
+    localtime_s(&tm, &t);
+#else
+    localtime_r(&t, &tm);
+#endif
+    char buf[16];
+    std::snprintf(buf, sizeof(buf), "%04d-%02d-%02d", tm.tm_year + 1900, tm.tm_mon + 1, tm.tm_mday);
+    return std::string(buf);
+}
+
+int DayKeyYm(std::int64_t dayKey) {
+    const std::time_t t = static_cast<std::time_t>(HistoryDb::DayToUnix(dayKey));
+    std::tm tm{};
+#ifdef _WIN32
+    localtime_s(&tm, &t);
+#else
+    localtime_r(&t, &tm);
+#endif
+    return (tm.tm_year + 1900) * 12 + tm.tm_mon;
+}
+
+std::string SvchostTag(const std::string& name) {
+    if (!IsTaggedAppName(name)) return std::string();
+    const std::size_t b = name.find('(');
+    if (b == std::string::npos || name.back() != ')') return std::string();
+    return name.substr(b + 1, name.size() - b - 2);
+}
+
+std::string AppTitle(const std::string& name, const std::string& friendly) {
+    const std::string tag = SvchostTag(name);
+    if (tag.empty()) return friendly.empty() ? name : friendly;
+    const std::string base = friendly.empty() ? std::string("svchost.exe") : friendly;
+    if (base.find(tag) != std::string::npos) return base;
+    return base + " · " + tag;
+}
+
+std::string FitDir(Painter& p, const std::string& dir, float maxW) {
+    if (dir.empty() || p.TextWidth(Font::Small, dir) <= maxW) return dir;
+    const std::size_t head = std::min<std::size_t>(3, dir.size());
+    const std::string prefix = dir.substr(0, head);
+    std::string best = prefix + "…";
+    for (std::size_t tail = 1; head + tail <= dir.size(); ++tail) {
+        std::string cand = prefix + "…" + dir.substr(dir.size() - tail);
+        if (p.TextWidth(Font::Small, cand) > maxW) break;
+        best = cand;
+    }
+    if (p.TextWidth(Font::Small, best) > maxW) return p.Fit(Font::Small, dir, maxW);
+    return best;
+}
+
+std::int64_t YmdToDayKey(int year, int month, int day) {
+    std::tm tm{};
+    tm.tm_year = year - 1900;
+    tm.tm_mon = month - 1;
+    tm.tm_mday = day;
+    tm.tm_hour = 12;
+    tm.tm_isdst = -1;
+    const std::time_t t = std::mktime(&tm);
+    return HistoryDb::LocalDayKey(static_cast<std::int64_t>(t));
 }
 
 }  // namespace ssn

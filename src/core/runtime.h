@@ -58,6 +58,9 @@ public:
     // 否则多个界面客户端会互相覆盖统计周期。
     void SetPeriod(Period p) { period_ = p; }
     Period GetPeriod() const { return period_; }
+    // 指定日期（Period::Day 生效；本地日键，0=今天）。
+    void SetCustomDay(std::int64_t dayKey);
+    std::int64_t GetCustomDay() const { return customDay_; }
     // 限速（KB/s，0=不限；两者都为 0 表示移除）。kind: 0=应用 1=目标 IP 2=远端端口。
     bool SetAppLimit(const std::string& path, std::uint32_t rxKBps, std::uint32_t txKBps,
                      std::string* msg);
@@ -203,6 +206,7 @@ private:
     std::vector<ConnRow> conns_;
     std::vector<TrafficDelta> deltaScratch_;
     Period period_ = Period::All;
+    std::int64_t customDay_ = 0;
     // 限速节流状态：1 秒周期内的占空比脉冲（不再一次 BLOCK 180 秒的“断网式限速”）。
     struct PaceState {
         std::uint64_t cycleStart = 0;   // 当前周期起点（毫秒）

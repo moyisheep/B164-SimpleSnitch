@@ -251,6 +251,7 @@ const char* PeriodName(Period p) {
     case Period::Week: return "week";
     case Period::Month: return "month";
     case Period::Year: return "year";
+    case Period::Day: return "day";
     default: return "all";
     }
 }
@@ -260,6 +261,7 @@ Period PeriodFromName(const std::string& s) {
     if (s == "week") return Period::Week;
     if (s == "month") return Period::Month;
     if (s == "year") return Period::Year;
+    if (s == "day") return Period::Day;
     return Period::All;
 }
 
@@ -271,7 +273,7 @@ std::int64_t PeriodStartDay(Period p, std::int64_t nowSec) {
     tm.tm_min = 0;
     tm.tm_sec = 0;
     tm.tm_isdst = -1;
-    if (p == Period::Today) return static_cast<std::int64_t>(std::mktime(&tm)) / 86400;
+    if (p == Period::Today || p == Period::Day) return static_cast<std::int64_t>(std::mktime(&tm)) / 86400;
     if (p == Period::Week) {
         const int off = (tm.tm_wday + 6) % 7;  // 周一为一周起点
         tm.tm_mday -= off;
@@ -300,6 +302,26 @@ std::int64_t HistoryDb::LocalDayKey(std::int64_t unixSec) {
 
 
 std::int64_t HistoryDb::DayToUnix(std::int64_t dayKey) { return DayKeyToMidnight(dayKey); }
+
+void HistoryDb::SetCustomDay(std::int64_t dayKey) {
+    if (customDay_ == dayKey) return;
+    customDay_ = dayKey;
+    InvalidateAggCache();
+}
+
+std::int64_t HistoryDb::QueryFromDay(Period p, std::int64_t sec) const {
+    if (p == Period::Day) return customDay_ > 0 ? customDay_ : LocalDayKey(sec);
+    return PeriodStartDay(p, sec);
+}
+
+bool HistoryDb::PendingIncluded(Period p, std::int64_t sec) const {
+    if (p != Period::Day) return true;
+    return QueryFromDay(p, sec) == LocalDayKey(sec);
+}
+
+static std::string DayCmp(Period p, const char* col, int param) {
+    return std::string(col) + (p == Period::Day ? "=" : ">=") + "?" + std::to_string(param);
+}
 bool HistoryDb::Exec(const char* sql) {
     if (!db_) return false;
     char* msg = nullptr;
@@ -1442,29 +1464,34 @@ const std::vector<HistoryAppTotal>& HistoryDb::AppTotalsView(int limit, Period p
     if (limit < 1) limit = 1;
     if (limit > 1024) limit = 1024;
     const std::int64_t sec = static_cast<std::int64_t>(std::time(nullptr));
-    const std::int64_t fromDay = PeriodStartDay(period, sec);
+    const std::int64_t fromDay = QueryFromDay(period, sec);
+    const bool exact = period == Period::Day;
+    const bool pend = PendingIncluded(period, sec);
     const std::int64_t today = LocalDayKey(sec);
     const std::uint64_t nowMs = NowMs();
     // 缓存与 pending 都没变：直接复用上次的合并结果（零拷贝，快照每 0.5s 都走这条路）。
     if (appOutValid_ && appOutGen_ == pendingGen_ && appOutFromDay_ == fromDay &&
-        appOutLimit_ == limit && appOutToday_ == today) {
+        appOutExact_ == exact && appOutLimit_ == limit && appOutToday_ == today) {
         ++perfCacheHits_;
         if (ok) *ok = true;
         return appOut_;
     }
-    if (appCacheValid_ && appCacheFromDay_ == fromDay && appCacheLimit_ == limit &&
-        nowMs - appCacheStampMs_ < kAggCacheMs) {
+    if (appCacheValid_ && appCacheFromDay_ == fromDay && appCacheExact_ == exact &&
+        appCacheLimit_ == limit && nowMs - appCacheStampMs_ < kAggCacheMs) {
         ++perfCacheHits_;
     } else {
         ++perfCacheMisses_;
         appCache_.clear();
-        Stmt q(db_,
-               "SELECT a.name, a.path, COALESCE(SUM(d.rx),0), COALESCE(SUM(d.tx),0),"
-               " COALESCE(SUM(d.denied),0), COALESCE(MAX(d.day),0),"
-               " COALESCE((SELECT d2.top_port FROM app_day d2 WHERE d2.app_id=d.app_id AND d2.day>=?2"
-               " ORDER BY d2.day DESC LIMIT 1),0)"
-               " FROM app_day d JOIN app a ON a.id=d.app_id WHERE d.day>=?2"
-               " GROUP BY d.app_id ORDER BY SUM(d.rx+d.tx) DESC LIMIT ?1");
+        const std::string sql =
+            "SELECT a.name, a.path, COALESCE(SUM(d.rx),0), COALESCE(SUM(d.tx),0),"
+            " COALESCE(SUM(d.denied),0), COALESCE(MAX(d.day),0),"
+            " COALESCE((SELECT d2.top_port FROM app_day d2 WHERE d2.app_id=d.app_id AND " +
+            DayCmp(period, "d2.day", 2) +
+            " ORDER BY d2.day DESC LIMIT 1),0)"
+            " FROM app_day d JOIN app a ON a.id=d.app_id WHERE " +
+            DayCmp(period, "d.day", 2) +
+            " GROUP BY d.app_id ORDER BY SUM(d.rx+d.tx) DESC LIMIT ?1";
+        Stmt q(db_, sql.c_str());
         q.BindI64(1, limit);
         q.BindI64(2, fromDay);
         while (q.Step()) {
@@ -1482,6 +1509,7 @@ const std::vector<HistoryAppTotal>& HistoryDb::AppTotalsView(int limit, Period p
         if (q.Ok()) {
             appCacheValid_ = true;
             appCacheFromDay_ = fromDay;
+            appCacheExact_ = exact;
             appCacheLimit_ = limit;
             appCacheStampMs_ = nowMs;
         }
@@ -1491,7 +1519,7 @@ const std::vector<HistoryAppTotal>& HistoryDb::AppTotalsView(int limit, Period p
     appOutKeys_.clear();
     appOutKeys_.reserve(appOut_.size() + pendingApps_.size() + 16);
     // 合并尚未落盘的当前分钟增量：索引键用 string_view 指向 appOutKeys_（已预留容量，不会扩容）。
-    if (!pendingApps_.empty()) {
+    if (pend && !pendingApps_.empty()) {
         std::unordered_map<std::string_view, std::size_t> idx;
         idx.reserve(appOut_.size() * 2 + 8);
         for (std::size_t i = 0; i < appOut_.size(); ++i) {
@@ -1537,6 +1565,7 @@ const std::vector<HistoryAppTotal>& HistoryDb::AppTotalsView(int limit, Period p
     appOutValid_ = true;
     appOutGen_ = pendingGen_;
     appOutFromDay_ = fromDay;
+    appOutExact_ = exact;
     appOutLimit_ = limit;
     appOutToday_ = today;
     if (ok) *ok = true;
@@ -1557,28 +1586,33 @@ const std::vector<HistoryTargetTotal>& HistoryDb::TargetTotalsView(int limit, Pe
     if (limit < 1) limit = 1;
     if (limit > 1024) limit = 1024;
     const std::int64_t sec = static_cast<std::int64_t>(std::time(nullptr));
-    const std::int64_t fromDay = PeriodStartDay(period, sec);
+    const std::int64_t fromDay = QueryFromDay(period, sec);
+    const bool exact = period == Period::Day;
+    const bool pend = PendingIncluded(period, sec);
     const std::int64_t today = LocalDayKey(sec);
     const std::uint64_t nowMs = NowMs();
     if (targetOutValid_ && targetOutGen_ == pendingGen_ && targetOutFromDay_ == fromDay &&
-        targetOutLimit_ == limit && targetOutToday_ == today) {
+        targetOutExact_ == exact && targetOutLimit_ == limit && targetOutToday_ == today) {
         ++perfCacheHits_;
         if (ok) *ok = true;
         return targetOut_;
     }
-    if (targetCacheValid_ && targetCacheFromDay_ == fromDay && targetCacheLimit_ == limit &&
-        nowMs - targetCacheStampMs_ < kAggCacheMs) {
+    if (targetCacheValid_ && targetCacheFromDay_ == fromDay && targetCacheExact_ == exact &&
+        targetCacheLimit_ == limit && nowMs - targetCacheStampMs_ < kAggCacheMs) {
         ++perfCacheHits_;
     } else {
         ++perfCacheMisses_;
         targetCache_.clear();
-        Stmt q(db_,
-               "SELECT t.ip, t.host, COALESCE(SUM(d.rx),0), COALESCE(SUM(d.tx),0),"
-               " COALESCE(SUM(d.denied),0), COALESCE(MAX(d.day),0),"
-               " COALESCE((SELECT d2.top_port FROM target_day d2 WHERE d2.target_id=d.target_id"
-               " AND d2.day>=?2 ORDER BY d2.day DESC LIMIT 1),0)"
-               " FROM target_day d JOIN target t ON t.id=d.target_id WHERE d.day>=?2"
-               " GROUP BY d.target_id ORDER BY SUM(d.rx+d.tx) DESC LIMIT ?1");
+        const std::string sql =
+            "SELECT t.ip, t.host, COALESCE(SUM(d.rx),0), COALESCE(SUM(d.tx),0),"
+            " COALESCE(SUM(d.denied),0), COALESCE(MAX(d.day),0),"
+            " COALESCE((SELECT d2.top_port FROM target_day d2 WHERE d2.target_id=d.target_id"
+            " AND " + DayCmp(period, "d2.day", 2) +
+            " ORDER BY d2.day DESC LIMIT 1),0)"
+            " FROM target_day d JOIN target t ON t.id=d.target_id WHERE " +
+            DayCmp(period, "d.day", 2) +
+            " GROUP BY d.target_id ORDER BY SUM(d.rx+d.tx) DESC LIMIT ?1";
+        Stmt q(db_, sql.c_str());
         q.BindI64(1, limit);
         q.BindI64(2, fromDay);
         while (q.Step()) {
@@ -1596,6 +1630,7 @@ const std::vector<HistoryTargetTotal>& HistoryDb::TargetTotalsView(int limit, Pe
         if (q.Ok()) {
             targetCacheValid_ = true;
             targetCacheFromDay_ = fromDay;
+            targetCacheExact_ = exact;
             targetCacheLimit_ = limit;
             targetCacheStampMs_ = nowMs;
         }
@@ -1603,7 +1638,7 @@ const std::vector<HistoryTargetTotal>& HistoryDb::TargetTotalsView(int limit, Pe
     targetOut_ = targetCache_;
     // 预留容量：idx 的键是 targetOut_ 元素的 string_view，扩容会让它们悬空。
     targetOut_.reserve(targetCache_.size() + pendingTargets_.size() + 8);
-    if (!pendingTargets_.empty()) {
+    if (pend && !pendingTargets_.empty()) {
         std::unordered_map<std::string_view, std::size_t> idx;
         idx.reserve(targetOut_.size() * 2 + 8);
         for (std::size_t i = 0; i < targetOut_.size(); ++i)
@@ -1640,6 +1675,7 @@ const std::vector<HistoryTargetTotal>& HistoryDb::TargetTotalsView(int limit, Pe
     targetOutValid_ = true;
     targetOutGen_ = pendingGen_;
     targetOutFromDay_ = fromDay;
+    targetOutExact_ = exact;
     targetOutLimit_ = limit;
     targetOutToday_ = today;
     if (ok) *ok = true;
@@ -1659,17 +1695,20 @@ bool HistoryDb::QueryAppTotal(const std::string& ident, Period period, HistoryAp
     bool found = false;
     if (db_ && schemaOk_) {
         const std::int64_t sec = static_cast<std::int64_t>(std::time(nullptr));
-        const std::int64_t fromDay = PeriodStartDay(period, sec);
+        const std::int64_t fromDay = QueryFromDay(period, sec);
+        const bool pend = PendingIncluded(period, sec);
         const std::int64_t today = LocalDayKey(sec);
         const std::int64_t id = FindAppId(ident);
         if (id != 0) {
-            Stmt q(db_,
-                   "SELECT a.name, a.path, COALESCE(SUM(d.rx),0), COALESCE(SUM(d.tx),0),"
-                   " COALESCE(SUM(d.denied),0), COALESCE(MAX(d.day),0),"
-                   " COALESCE((SELECT d2.top_port FROM app_day d2 WHERE d2.app_id=a.id AND d2.day>=?2"
-                   " ORDER BY d2.day DESC LIMIT 1),0)"
-                   " FROM app_day d JOIN app a ON a.id=d.app_id WHERE d.app_id=?1 AND d.day>=?2"
-                   " GROUP BY a.id LIMIT 1");
+            const std::string sql =
+                "SELECT a.name, a.path, COALESCE(SUM(d.rx),0), COALESCE(SUM(d.tx),0),"
+                " COALESCE(SUM(d.denied),0), COALESCE(MAX(d.day),0),"
+                " COALESCE((SELECT d2.top_port FROM app_day d2 WHERE d2.app_id=a.id AND " +
+                DayCmp(period, "d2.day", 2) +
+                " ORDER BY d2.day DESC LIMIT 1),0)"
+                " FROM app_day d JOIN app a ON a.id=d.app_id WHERE d.app_id=?1 AND " +
+                DayCmp(period, "d.day", 2) + " GROUP BY a.id LIMIT 1";
+            Stmt q(db_, sql.c_str());
             q.BindI64(1, id);
             q.BindI64(2, fromDay);
             if (q.Step()) {
@@ -1685,7 +1724,7 @@ bool HistoryDb::QueryAppTotal(const std::string& ident, Period period, HistoryAp
             }
         }
         const std::string low = LowerCopy(ident);
-        for (const auto& kv : pendingApps_) {
+        if (pend) for (const auto& kv : pendingApps_) {
             const EntDelta& e = kv.second;
             const std::string pkey = LowerCopy(AppIdentityKey(e.name, e.path));
             if (pkey != low && LowerCopy(e.name) != low) continue;
@@ -1710,17 +1749,21 @@ bool HistoryDb::QueryTargetTotal(const std::string& ip, Period period, HistoryTa
     bool found = false;
     if (db_ && schemaOk_) {
         const std::int64_t sec = static_cast<std::int64_t>(std::time(nullptr));
-        const std::int64_t fromDay = PeriodStartDay(period, sec);
+        const std::int64_t fromDay = QueryFromDay(period, sec);
+        const bool pend = PendingIncluded(period, sec);
         const std::int64_t today = LocalDayKey(sec);
         const std::int64_t id = FindTargetId(ip);
         if (id != 0) {
-            Stmt q(db_,
-                   "SELECT t.ip, t.host, COALESCE(SUM(d.rx),0), COALESCE(SUM(d.tx),0),"
-                   " COALESCE(SUM(d.denied),0), COALESCE(MAX(d.day),0),"
-                   " COALESCE((SELECT d2.top_port FROM target_day d2 WHERE d2.target_id=t.id"
-                   " AND d2.day>=?2 ORDER BY d2.day DESC LIMIT 1),0)"
-                   " FROM target_day d JOIN target t ON t.id=d.target_id"
-                   " WHERE d.target_id=?1 AND d.day>=?2 GROUP BY t.id LIMIT 1");
+            const std::string sql =
+                "SELECT t.ip, t.host, COALESCE(SUM(d.rx),0), COALESCE(SUM(d.tx),0),"
+                " COALESCE(SUM(d.denied),0), COALESCE(MAX(d.day),0),"
+                " COALESCE((SELECT d2.top_port FROM target_day d2 WHERE d2.target_id=t.id"
+                " AND " + DayCmp(period, "d2.day", 2) +
+                " ORDER BY d2.day DESC LIMIT 1),0)"
+                " FROM target_day d JOIN target t ON t.id=d.target_id"
+                " WHERE d.target_id=?1 AND " + DayCmp(period, "d.day", 2) +
+                " GROUP BY t.id LIMIT 1";
+            Stmt q(db_, sql.c_str());
             q.BindI64(1, id);
             q.BindI64(2, fromDay);
             if (q.Step()) {
@@ -1735,7 +1778,7 @@ bool HistoryDb::QueryTargetTotal(const std::string& ip, Period period, HistoryTa
                 found = true;
             }
         }
-        auto it = pendingTargets_.find(ip);
+        auto it = pend ? pendingTargets_.find(ip) : pendingTargets_.end();
         if (it != pendingTargets_.end()) {
             const EntDelta& e = it->second;
             if (!found) {
@@ -1760,28 +1803,32 @@ const std::vector<HistoryPortTotal>& HistoryDb::PortTotalsView(int limit, Period
     if (limit < 1) limit = 1;
     if (limit > 256) limit = 256;
     const std::int64_t sec = static_cast<std::int64_t>(std::time(nullptr));
-    const std::int64_t fromDay = PeriodStartDay(period, sec);
+    const std::int64_t fromDay = QueryFromDay(period, sec);
+    const bool exact = period == Period::Day;
+    const bool pend = PendingIncluded(period, sec);
     const std::int64_t today = LocalDayKey(sec);
     const std::uint64_t nowMs = NowMs();
     if (portOutValid_ && portOutGen_ == pendingGen_ && portOutFromDay_ == fromDay &&
-        portOutLimit_ == limit && portOutToday_ == today) {
+        portOutExact_ == exact && portOutLimit_ == limit && portOutToday_ == today) {
         ++perfCacheHits_;
         if (ok) *ok = true;
         return portOut_;
     }
-    if (portCacheValid_ && portCacheFromDay_ == fromDay && portCacheLimit_ == limit &&
-        nowMs - portCacheStampMs_ < kAggCacheMs) {
+    if (portCacheValid_ && portCacheFromDay_ == fromDay && portCacheExact_ == exact &&
+        portCacheLimit_ == limit && nowMs - portCacheStampMs_ < kAggCacheMs) {
         ++perfCacheHits_;
     } else {
         ++perfCacheMisses_;
         portCache_.clear();
         // apps 子查询依赖 idx_apd_port(port, day, app_id) 索引，避免全表扫描 × 端口数。
-        Stmt q(db_,
-               "SELECT port, COALESCE(SUM(rx),0), COALESCE(SUM(tx),0), COALESCE(SUM(denied),0),"
-               " COALESCE(MAX(day),0),"
-               " COALESCE((SELECT COUNT(DISTINCT p.app_id) FROM app_port_day p"
-               " WHERE p.port=port_day.port AND p.day>=?2),0)"
-               " FROM port_day WHERE day>=?2 GROUP BY port ORDER BY SUM(rx+tx) DESC LIMIT ?1");
+        const std::string sql =
+            "SELECT port, COALESCE(SUM(rx),0), COALESCE(SUM(tx),0), COALESCE(SUM(denied),0),"
+            " COALESCE(MAX(day),0),"
+            " COALESCE((SELECT COUNT(DISTINCT p.app_id) FROM app_port_day p"
+            " WHERE p.port=port_day.port AND " + DayCmp(period, "p.day", 2) + "),0)"
+            " FROM port_day WHERE " + DayCmp(period, "port_day.day", 2) +
+            " GROUP BY port ORDER BY SUM(rx+tx) DESC LIMIT ?1";
+        Stmt q(db_, sql.c_str());
         q.BindI64(1, limit);
         q.BindI64(2, fromDay);
         while (q.Step()) {
@@ -1798,13 +1845,14 @@ const std::vector<HistoryPortTotal>& HistoryDb::PortTotalsView(int limit, Period
         if (q.Ok()) {
             portCacheValid_ = true;
             portCacheFromDay_ = fromDay;
+            portCacheExact_ = exact;
             portCacheLimit_ = limit;
             portCacheStampMs_ = nowMs;
         }
     }
     portOut_ = portCache_;
     portOut_.reserve(portCache_.size() + pendingPorts_.size() + 8);
-    if (!pendingPorts_.empty()) {
+    if (pend && !pendingPorts_.empty()) {
         std::unordered_map<std::uint16_t, std::size_t> idx;
         idx.reserve(portOut_.size() * 2 + 8);
         for (std::size_t i = 0; i < portOut_.size(); ++i) idx.emplace(portOut_[i].port, i);
@@ -1837,6 +1885,7 @@ const std::vector<HistoryPortTotal>& HistoryDb::PortTotalsView(int limit, Period
     portOutValid_ = true;
     portOutGen_ = pendingGen_;
     portOutFromDay_ = fromDay;
+    portOutExact_ = exact;
     portOutLimit_ = limit;
     portOutToday_ = today;
     if (ok) *ok = true;
@@ -1856,17 +1905,19 @@ bool HistoryDb::QueryPortTotal(std::uint16_t port, Period period, HistoryPortTot
     out->port = port;
     if (!db_ || !schemaOk_) return false;
     const std::int64_t sec = static_cast<std::int64_t>(std::time(nullptr));
-    const std::int64_t fromDay = PeriodStartDay(period, sec);
+    const std::int64_t fromDay = QueryFromDay(period, sec);
+    const bool pend = PendingIncluded(period, sec);
     const std::int64_t today = LocalDayKey(sec);
     bool found = false;
     // COUNT(*) 用来区分「库里没有该端口的行」与「有行但字节为 0」：没有数据时必须返回 false，
     // 否则详情页会把零值当成有效结果（恒 ok=true、流量全 0）。
-    Stmt q(db_,
-           "SELECT COUNT(*), COALESCE(SUM(rx),0), COALESCE(SUM(tx),0), COALESCE(SUM(denied),0),"
-           " COALESCE(MAX(day),0),"
-           " COALESCE((SELECT COUNT(DISTINCT p.app_id) FROM app_port_day p"
-           " WHERE p.port=port_day.port AND p.day>=?2),0)"
-           " FROM port_day WHERE port=?1 AND day>=?2");
+    const std::string sql =
+        "SELECT COUNT(*), COALESCE(SUM(rx),0), COALESCE(SUM(tx),0), COALESCE(SUM(denied),0),"
+        " COALESCE(MAX(day),0),"
+        " COALESCE((SELECT COUNT(DISTINCT p.app_id) FROM app_port_day p"
+        " WHERE p.port=port_day.port AND " + DayCmp(period, "p.day", 2) + "),0)"
+        " FROM port_day WHERE port=?1 AND " + DayCmp(period, "port_day.day", 2);
+    Stmt q(db_, sql.c_str());
     q.BindI64(1, static_cast<std::int64_t>(port));
     q.BindI64(2, fromDay);
     if (q.Step()) {
@@ -1877,7 +1928,7 @@ bool HistoryDb::QueryPortTotal(std::uint16_t port, Period period, HistoryPortTot
         out->lastDay = q.ColI64(4);
         out->apps = static_cast<std::uint32_t>(q.ColI64(5));
     }
-    const auto pit = pendingPorts_.find(port);
+    const auto pit = pend ? pendingPorts_.find(port) : pendingPorts_.end();
     if (pit != pendingPorts_.end()) {
         out->rx += pit->second.rx;
         out->tx += pit->second.tx;
@@ -1896,14 +1947,16 @@ bool HistoryDb::QueryPortApps(std::uint16_t port, int limit, Period period,
     if (limit < 1) limit = 1;
     if (limit > 64) limit = 64;
     const std::int64_t sec = static_cast<std::int64_t>(std::time(nullptr));
-    const std::int64_t fromDay = PeriodStartDay(period, sec);
+    const std::int64_t fromDay = QueryFromDay(period, sec);
+    const bool pend = PendingIncluded(period, sec);
     const std::int64_t today = LocalDayKey(sec);
     {
-        Stmt q(db_,
-               "SELECT a.name, a.path, COALESCE(SUM(d.rx+d.tx),0), COALESCE(MAX(d.day),0)"
-               " FROM app_port_day d JOIN app a ON a.id=d.app_id"
-               " WHERE d.port=?1 AND d.day>=?2 GROUP BY d.app_id"
-               " ORDER BY SUM(d.rx+d.tx) DESC LIMIT ?3");
+        const std::string sql =
+            "SELECT a.name, a.path, COALESCE(SUM(d.rx+d.tx),0), COALESCE(MAX(d.day),0)"
+            " FROM app_port_day d JOIN app a ON a.id=d.app_id"
+            " WHERE d.port=?1 AND " + DayCmp(period, "d.day", 2) + " GROUP BY d.app_id"
+            " ORDER BY SUM(d.rx+d.tx) DESC LIMIT ?3";
+        Stmt q(db_, sql.c_str());
         q.BindI64(1, static_cast<std::int64_t>(port));
         q.BindI64(2, fromDay);
         q.BindI64(3, limit);
@@ -1917,7 +1970,7 @@ bool HistoryDb::QueryPortApps(std::uint16_t port, int limit, Period period,
         }
     }
     // 合并当前分钟未落盘增量（app_port_day 的字节累计记在 rx 列）。
-    for (const auto& kv : pendingAppPorts_) {
+    if (pend) for (const auto& kv : pendingAppPorts_) {
         const AppPortDelta& e = kv.second;
         if (e.port != port) continue;
         const std::string low = LowerCopy(AppIdentityKey(e.appName, e.appPath));
@@ -1956,18 +2009,21 @@ bool HistoryDb::QueryAppTargets(const std::string& ident, int limit, Period peri
     if (limit > 512) limit = 512;
     if (!db_ || !schemaOk_) return false;
     const std::int64_t sec = static_cast<std::int64_t>(std::time(nullptr));
-    const std::int64_t fromDay = PeriodStartDay(period, sec);
+    const std::int64_t fromDay = QueryFromDay(period, sec);
+    const bool pend = PendingIncluded(period, sec);
     const std::int64_t today = LocalDayKey(sec);
     const std::int64_t aid = FindAppId(ident);
     if (aid != 0) {
-        Stmt q(db_,
-               "SELECT t.ip, t.host, COALESCE(SUM(d.rx),0), COALESCE(SUM(d.tx),0),"
-               " COALESCE(SUM(d.denied),0), COALESCE(MAX(d.day),0),"
-               " COALESCE((SELECT d2.top_port FROM app_target_day d2 WHERE d2.app_id=d.app_id"
-               " AND d2.target_id=d.target_id AND d2.day>=?3 ORDER BY d2.day DESC LIMIT 1),0)"
-               " FROM app_target_day d JOIN target t ON t.id=d.target_id"
-               " WHERE d.app_id=?1 AND d.day>=?3 GROUP BY d.target_id"
-               " ORDER BY SUM(d.rx+d.tx) DESC LIMIT ?2");
+        const std::string sql =
+            "SELECT t.ip, t.host, COALESCE(SUM(d.rx),0), COALESCE(SUM(d.tx),0),"
+            " COALESCE(SUM(d.denied),0), COALESCE(MAX(d.day),0),"
+            " COALESCE((SELECT d2.top_port FROM app_target_day d2 WHERE d2.app_id=d.app_id"
+            " AND d2.target_id=d.target_id AND " + DayCmp(period, "d2.day", 3) +
+            " ORDER BY d2.day DESC LIMIT 1),0)"
+            " FROM app_target_day d JOIN target t ON t.id=d.target_id"
+            " WHERE d.app_id=?1 AND " + DayCmp(period, "d.day", 3) +
+            " GROUP BY d.target_id ORDER BY SUM(d.rx+d.tx) DESC LIMIT ?2";
+        Stmt q(db_, sql.c_str());
         q.BindI64(1, aid);
         q.BindI64(2, limit);
         q.BindI64(3, fromDay);
@@ -1985,7 +2041,7 @@ bool HistoryDb::QueryAppTargets(const std::string& ident, int limit, Period peri
         }
     }
     const std::string low = LowerCopy(ident);
-    for (const auto& kv : pendingPairs_) {
+    if (pend) for (const auto& kv : pendingPairs_) {
         const PairDelta& e = kv.second;
         if (LowerCopy(e.appPath.empty() ? e.appName : e.appPath) != low &&
             LowerCopy(e.appName) != low && e.appKey != low)
@@ -2029,18 +2085,21 @@ bool HistoryDb::QueryTargetApps(const std::string& ip, int limit, Period period,
     if (limit > 512) limit = 512;
     if (!db_ || !schemaOk_) return false;
     const std::int64_t sec = static_cast<std::int64_t>(std::time(nullptr));
-    const std::int64_t fromDay = PeriodStartDay(period, sec);
+    const std::int64_t fromDay = QueryFromDay(period, sec);
+    const bool pend = PendingIncluded(period, sec);
     const std::int64_t today = LocalDayKey(sec);
     const std::int64_t tid = FindTargetId(ip);
     if (tid != 0) {
-        Stmt q(db_,
-               "SELECT a.name, a.path, COALESCE(SUM(d.rx),0), COALESCE(SUM(d.tx),0),"
-               " COALESCE(SUM(d.denied),0), COALESCE(MAX(d.day),0),"
-               " COALESCE((SELECT d2.top_port FROM app_target_day d2 WHERE d2.app_id=d.app_id"
-               " AND d2.target_id=d.target_id AND d2.day>=?3 ORDER BY d2.day DESC LIMIT 1),0)"
-               " FROM app_target_day d JOIN app a ON a.id=d.app_id"
-               " WHERE d.target_id=?1 AND d.day>=?3 GROUP BY d.app_id"
-               " ORDER BY SUM(d.rx+d.tx) DESC LIMIT ?2");
+        const std::string sql =
+            "SELECT a.name, a.path, COALESCE(SUM(d.rx),0), COALESCE(SUM(d.tx),0),"
+            " COALESCE(SUM(d.denied),0), COALESCE(MAX(d.day),0),"
+            " COALESCE((SELECT d2.top_port FROM app_target_day d2 WHERE d2.app_id=d.app_id"
+            " AND d2.target_id=d.target_id AND " + DayCmp(period, "d2.day", 3) +
+            " ORDER BY d2.day DESC LIMIT 1),0)"
+            " FROM app_target_day d JOIN app a ON a.id=d.app_id"
+            " WHERE d.target_id=?1 AND " + DayCmp(period, "d.day", 3) +
+            " GROUP BY d.app_id ORDER BY SUM(d.rx+d.tx) DESC LIMIT ?2";
+        Stmt q(db_, sql.c_str());
         q.BindI64(1, tid);
         q.BindI64(2, limit);
         q.BindI64(3, fromDay);
@@ -2057,7 +2116,7 @@ bool HistoryDb::QueryTargetApps(const std::string& ip, int limit, Period period,
             out->push_back(std::move(t));
         }
     }
-    for (const auto& kv : pendingPairs_) {
+    if (pend) for (const auto& kv : pendingPairs_) {
         const PairDelta& e = kv.second;
         if (e.ip != ip) continue;
         bool found = false;
@@ -2101,12 +2160,15 @@ bool HistoryDb::QueryAppPorts(const std::string& ident, int limit, Period period
     if (limit > 64) limit = 64;
     if (!db_ || !schemaOk_) return false;
     const std::int64_t sec = static_cast<std::int64_t>(std::time(nullptr));
-    const std::int64_t fromDay = PeriodStartDay(period, sec);
+    const std::int64_t fromDay = QueryFromDay(period, sec);
+    const bool pend = PendingIncluded(period, sec);
     const std::int64_t aid = FindAppId(ident);
     if (aid != 0) {
-        Stmt q(db_,
-               "SELECT port, COALESCE(SUM(rx+tx),0), COALESCE(SUM(denied),0) FROM app_port_day"
-               " WHERE app_id=?1 AND day>=?3 GROUP BY port ORDER BY SUM(rx+tx) DESC LIMIT ?2");
+        const std::string sql =
+            "SELECT port, COALESCE(SUM(rx+tx),0), COALESCE(SUM(denied),0) FROM app_port_day"
+            " WHERE app_id=?1 AND " + DayCmp(period, "day", 3) +
+            " GROUP BY port ORDER BY SUM(rx+tx) DESC LIMIT ?2";
+        Stmt q(db_, sql.c_str());
         q.BindI64(1, aid);
         q.BindI64(2, limit);
         q.BindI64(3, fromDay);
@@ -2121,9 +2183,11 @@ bool HistoryDb::QueryAppPorts(const std::string& ident, int limit, Period period
         // 旧版历史库没有 app_port_day（升级前的数据）：退回用每日主端口 top_port 汇总，
         // 让历史应用也能看到端口记录（字节为对应日总流量的近似值）。
         if (out->empty()) {
-            Stmt q2(db_, "SELECT top_port, COALESCE(SUM(rx+tx),0), COALESCE(SUM(denied),0) FROM app_day"
-                         " WHERE app_id=?1 AND day>=?3 AND top_port<>0"
-                         " GROUP BY top_port ORDER BY SUM(rx+tx) DESC LIMIT ?2");
+            const std::string sql2 =
+                "SELECT top_port, COALESCE(SUM(rx+tx),0), COALESCE(SUM(denied),0) FROM app_day"
+                " WHERE app_id=?1 AND " + DayCmp(period, "day", 3) + " AND top_port<>0"
+                " GROUP BY top_port ORDER BY SUM(rx+tx) DESC LIMIT ?2";
+            Stmt q2(db_, sql2.c_str());
             q2.BindI64(1, aid);
             q2.BindI64(2, limit);
             q2.BindI64(3, fromDay);
@@ -2138,7 +2202,7 @@ bool HistoryDb::QueryAppPorts(const std::string& ident, int limit, Period period
         }
     }
     const std::string low = LowerCopy(ident);
-    for (const auto& kv : pendingAppPorts_) {
+    if (pend) for (const auto& kv : pendingAppPorts_) {
         const AppPortDelta& e = kv.second;
         if (LowerCopy(e.appPath.empty() ? e.appName : e.appPath) != low &&
             LowerCopy(e.appName) != low && e.appKey != low)
@@ -2175,13 +2239,15 @@ bool HistoryDb::QueryTargetPorts(const std::string& ip, int limit, Period period
     if (limit > 64) limit = 64;
     if (!db_ || !schemaOk_) return false;
     const std::int64_t sec = static_cast<std::int64_t>(std::time(nullptr));
-    const std::int64_t fromDay = PeriodStartDay(period, sec);
+    const std::int64_t fromDay = QueryFromDay(period, sec);
+    const bool pend = PendingIncluded(period, sec);
     const std::int64_t tid = FindTargetId(ip);
     if (tid != 0) {
-        Stmt q(db_,
-               "SELECT top_port, COALESCE(SUM(rx+tx),0), COALESCE(SUM(denied),0)"
-               " FROM app_target_day WHERE target_id=?1 AND day>=?3 AND top_port<>0"
-               " GROUP BY top_port ORDER BY SUM(rx+tx) DESC LIMIT ?2");
+        const std::string sql =
+            "SELECT top_port, COALESCE(SUM(rx+tx),0), COALESCE(SUM(denied),0)"
+            " FROM app_target_day WHERE target_id=?1 AND " + DayCmp(period, "day", 3) +
+            " AND top_port<>0 GROUP BY top_port ORDER BY SUM(rx+tx) DESC LIMIT ?2";
+        Stmt q(db_, sql.c_str());
         q.BindI64(1, tid);
         q.BindI64(2, limit);
         q.BindI64(3, fromDay);
@@ -2194,7 +2260,7 @@ bool HistoryDb::QueryTargetPorts(const std::string& ip, int limit, Period period
             out->push_back(t);
         }
     }
-    for (const auto& kv : pendingPairs_) {
+    if (pend) for (const auto& kv : pendingPairs_) {
         const PairDelta& e = kv.second;
         if (e.ip != ip || e.port == 0) continue;
         bool found = false;
@@ -2227,11 +2293,14 @@ bool HistoryDb::PeriodTotals(Period p, std::uint64_t* rx, std::uint64_t* tx,
     if (denied) *denied = 0;
     if (!db_ || !schemaOk_) return false;
     const std::int64_t sec = static_cast<std::int64_t>(std::time(nullptr));
-    const std::int64_t fromDay = PeriodStartDay(p, sec);
+    const std::int64_t fromDay = QueryFromDay(p, sec);
+    const bool exact = p == Period::Day;
     std::uint64_t r = 0, t = 0, d = 0;
     {
-        Stmt q(db_, "SELECT COALESCE(SUM(rx),0), COALESCE(SUM(tx),0), COALESCE(SUM(denied),0)"
-                    " FROM day WHERE ts>=?1");
+        const std::string sql =
+            std::string("SELECT COALESCE(SUM(rx),0), COALESCE(SUM(tx),0), COALESCE(SUM(denied),0)"
+                        " FROM day WHERE ts") + (exact ? "=?" : ">=?") + "1";
+        Stmt q(db_, sql.c_str());
         q.BindI64(1, fromDay);
         if (q.Step()) {
             r = static_cast<std::uint64_t>(q.ColI64(0));
@@ -2239,7 +2308,7 @@ bool HistoryDb::PeriodTotals(Period p, std::uint64_t* rx, std::uint64_t* tx,
             d = static_cast<std::uint64_t>(q.ColI64(2));
         }
     }
-    if (started_ && curDay_ >= fromDay) {
+    if (started_ && PendingIncluded(p, sec) && curDay_ >= fromDay) {
         r += minDelta_.rx;
         t += minDelta_.tx;
         d += minDelta_.denied;
@@ -2258,13 +2327,17 @@ bool HistoryDb::QueryHourly(Period p, std::uint64_t rx[24], std::uint64_t tx[24]
     }
     if (!db_ || !schemaOk_) return false;
     const std::int64_t sec = static_cast<std::int64_t>(std::time(nullptr));
+    const bool exact = p == Period::Day;
     std::int64_t fromHour = 0;
+    std::int64_t toHour = 0;
     if (p != Period::All) {
-        const std::int64_t fromDay = PeriodStartDay(p, sec);
+        const std::int64_t fromDay = QueryFromDay(p, sec);
         fromHour = DayKeyToMidnight(fromDay) / 3600;
+        if (exact) toHour = DayKeyToMidnight(fromDay + 1) / 3600;
     }
     const std::uint64_t nowMs = NowMs();
-    if (hourCacheValid_ && hourCacheFromHour_ == fromHour && nowMs - hourCacheStampMs_ < kAggCacheMs) {
+    if (hourCacheValid_ && hourCacheFromHour_ == fromHour && hourCacheToHour_ == toHour &&
+        nowMs - hourCacheStampMs_ < kAggCacheMs) {
         ++perfCacheHits_;
     } else {
         ++perfCacheMisses_;
@@ -2276,6 +2349,7 @@ bool HistoryDb::QueryHourly(Period p, std::uint64_t rx[24], std::uint64_t tx[24]
         q.BindI64(1, fromHour);
         while (q.Step()) {
             const std::int64_t hourTs = q.ColI64(0);
+            if (exact && hourTs >= toHour) continue;
             std::tm tm;
             LocalTm(hourTs * 3600, &tm);
             if (tm.tm_hour >= 0 && tm.tm_hour < 24) {
@@ -2286,6 +2360,7 @@ bool HistoryDb::QueryHourly(Period p, std::uint64_t rx[24], std::uint64_t tx[24]
         if (q.Ok()) {
             hourCacheValid_ = true;
             hourCacheFromHour_ = fromHour;
+            hourCacheToHour_ = toHour;
             hourCacheStampMs_ = nowMs;
         }
     }
@@ -2294,9 +2369,9 @@ bool HistoryDb::QueryHourly(Period p, std::uint64_t rx[24], std::uint64_t tx[24]
         tx[i] = hourCacheTx_[i];
     }
     // 当前小时尚未落盘的增量每次实时合并，不受缓存影响。
-    if (started_) {
+    if (started_ && PendingIncluded(p, sec)) {
         const std::int64_t curHour = sec / 3600;
-        if (curHour >= fromHour) {
+        if (curHour >= fromHour && (!exact || curHour < toHour)) {
             std::tm tm;
             LocalTm(curHour * 3600, &tm);
             if (tm.tm_hour >= 0 && tm.tm_hour < 24) {

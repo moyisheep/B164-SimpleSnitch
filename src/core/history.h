@@ -67,10 +67,10 @@ struct HistoryTargetTotal {
 };
 
 // 统计周期（应用页/目标页/详情页筛选按钮）。默认 All（全部）。
-enum class Period : std::uint8_t { Today = 0, Week = 1, Month = 2, Year = 3, All = 4 };
-constexpr int kPeriodCount = 5;
+enum class Period : std::uint8_t { Today = 0, Week = 1, Month = 2, Year = 3, All = 4, Day = 5 };
+constexpr int kPeriodCount = 6;
 
-const char* PeriodName(Period p);                 // "today" / "week" / "month" / "year" / "all"
+const char* PeriodName(Period p);                 // "today" / "week" / "month" / "year" / "all" / "day"
 Period PeriodFromName(const std::string& s);      // 未知返回 All
 std::int64_t PeriodStartDay(Period p, std::int64_t nowSec);
 
@@ -219,6 +219,9 @@ public:
     // 快照每 0.5s 可能解析出几十条新域名，逐条 UPDATE + 失效会让 30s 聚合缓存彻底失效。
     void UpdateTargetHosts(const std::vector<std::pair<std::string, std::string>>& items);
 
+    // 指定日期（本地日键）用于 Period::Day；0 表示今天。切换后聚合缓存失效。
+    void SetCustomDay(std::int64_t dayKey);
+    std::int64_t CustomDayKey() const { return customDay_; }
     // 周期总量（全局 day 表 + 未落盘增量）。
     bool PeriodTotals(Period p, std::uint64_t* rx, std::uint64_t* tx, std::uint64_t* denied) const;
     // 周期内 24 小时活跃分布（本地时间 0~23 时）。
@@ -324,6 +327,9 @@ private:
     std::string err_;
     bool schemaOk_ = false;
     bool autoCompress_ = true;
+    std::int64_t customDay_ = 0;
+    std::int64_t QueryFromDay(Period p, std::int64_t sec) const;
+    bool PendingIncluded(Period p, std::int64_t sec) const;
 
     // 当前累计
     bool started_ = false;
@@ -352,21 +358,25 @@ private:
     static constexpr std::uint64_t kAggCacheMs = 30000ull;
     mutable bool appCacheValid_ = false;
     mutable std::int64_t appCacheFromDay_ = -1;
+    mutable bool appCacheExact_ = false;
     mutable int appCacheLimit_ = 0;
     mutable std::uint64_t appCacheStampMs_ = 0;
     mutable std::vector<HistoryAppTotal> appCache_;
     mutable bool targetCacheValid_ = false;
     mutable std::int64_t targetCacheFromDay_ = -1;
+    mutable bool targetCacheExact_ = false;
     mutable int targetCacheLimit_ = 0;
     mutable std::uint64_t targetCacheStampMs_ = 0;
     mutable std::vector<HistoryTargetTotal> targetCache_;
     mutable bool portCacheValid_ = false;
     mutable std::int64_t portCacheFromDay_ = -1;
+    mutable bool portCacheExact_ = false;
     mutable int portCacheLimit_ = 0;
     mutable std::uint64_t portCacheStampMs_ = 0;
     mutable std::vector<HistoryPortTotal> portCache_;
     mutable bool hourCacheValid_ = false;
     mutable std::int64_t hourCacheFromHour_ = -1;
+    mutable std::int64_t hourCacheToHour_ = -1;
     mutable std::uint64_t hourCacheStampMs_ = 0;
     mutable std::uint64_t hourCacheRx_[24] = {};
     mutable std::uint64_t hourCacheTx_[24] = {};
@@ -401,6 +411,7 @@ private:
     mutable bool appOutValid_ = false;
     mutable std::uint64_t appOutGen_ = 0;
     mutable std::int64_t appOutFromDay_ = -1;
+    mutable bool appOutExact_ = false;
     mutable std::int64_t appOutToday_ = -1;
     mutable int appOutLimit_ = 0;
     mutable std::vector<HistoryAppTotal> appOut_;
@@ -408,12 +419,14 @@ private:
     mutable bool targetOutValid_ = false;
     mutable std::uint64_t targetOutGen_ = 0;
     mutable std::int64_t targetOutFromDay_ = -1;
+    mutable bool targetOutExact_ = false;
     mutable std::int64_t targetOutToday_ = -1;
     mutable int targetOutLimit_ = 0;
     mutable std::vector<HistoryTargetTotal> targetOut_;
     mutable bool portOutValid_ = false;
     mutable std::uint64_t portOutGen_ = 0;
     mutable std::int64_t portOutFromDay_ = -1;
+    mutable bool portOutExact_ = false;
     mutable std::int64_t portOutToday_ = -1;
     mutable int portOutLimit_ = 0;
     mutable std::vector<HistoryPortTotal> portOut_;

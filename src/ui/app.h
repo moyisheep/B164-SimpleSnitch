@@ -19,6 +19,19 @@
 
 namespace ssn {
 
+// 本地日键（HistoryDb 的天键）与日期文本的界面侧小工具。
+std::int64_t TodayDayKey();
+std::string DayKeyText(std::int64_t dayKey);
+int DayKeyYm(std::int64_t dayKey);
+std::int64_t YmdToDayKey(int year, int month, int day);
+
+// 应用显示名：svchost 按托管服务拆分后名字形如 "svchost.exe (Dnscache)"，
+// 界面统一显示「友好名 / 进程名 · 服务名」，否则同一 svchost 的多行看不出区别。
+std::string SvchostTag(const std::string& name);
+std::string AppTitle(const std::string& name, const std::string& friendly);
+// 目录过长时保留盘符与最后一级目录、中间省略（比尾部截断更容易看出程序装在哪）。
+std::string FitDir(Painter& p, const std::string& dir, float maxW);
+
 // 表格列描述（主页列表与详情页子列表共用同一套表头）：
 // 标题、宽度、右对齐、排序键、首次点击是否降序（数值列默认降序，文本列默认升序）。
 struct ColDef {
@@ -64,6 +77,7 @@ public:
     void Emergency();
     bool Silent() const { return silent_; }
     bool HandCursor() const { return hand_; }
+    bool ResizeCursor() const { return resize_; }  // 表头列分隔线：横向缩放光标
     int ScalePref() const { return scalePref_; }
     bool TakeScaleChanged() { const bool r = scaleChanged_; scaleChanged_ = false; return r; }
     // 主循环快捷键（F8/F9/F10、Ctrl+K）据此屏蔽：引导会话未结束期间一律走 App::OnKey。
@@ -303,11 +317,37 @@ private:
         bool enabled = true, allowLan = true, allowInternet = true;
         std::vector<NetIpRow> ips;
     };
-    // 列宽记忆：按「列排序键」记录用户拖拽后的宽度（0=未覆盖，用默认布局）。
+    // 列宽与显示项记忆：按「列排序键」记录用户拖拽后的宽度（0=未覆盖，用默认布局），
+    // 以及被右键菜单隐藏的列；visCustom 为真表示用户改过显示项（可选列不再按宽度自动隐藏）。
     struct ColWidthTable {
-        int key[12] = {};
-        float w[12] = {};
+        static constexpr int kCap = 24;
+        int key[kCap] = {};
+        float w[kCap] = {};
         int n = 0;
+        int hidden[kCap] = {};
+        int nHidden = 0;
+        bool visCustom = false;
+        bool IsHidden(int k) const {
+            for (int i = 0; i < nHidden; ++i)
+                if (hidden[i] == k) return true;
+            return false;
+        }
+        void SetHidden(int k, bool on) {
+            visCustom = true;
+            for (int i = 0; i < nHidden; ++i) {
+                if (hidden[i] != k) continue;
+                if (on) return;
+                for (int j = i; j + 1 < nHidden; ++j) hidden[j] = hidden[j + 1];
+                --nHidden;
+                return;
+            }
+            if (on && nHidden < kCap) hidden[nHidden++] = k;
+        }
+        // 默认隐藏（不置 visCustom）：用户未改过显示项时生效；一旦用户自定义即被其选择覆盖。
+        void HideDefault(int k) {
+            if (IsHidden(k)) return;
+            if (nHidden < kCap) hidden[nHidden++] = k;
+        }
         float Get(int k) const {
             for (int i = 0; i < n; ++i)
                 if (key[i] == k) return w[i];
@@ -332,13 +372,17 @@ private:
                     return;
                 }
             }
-            if (n < 12) {
+            if (n < kCap) {
                 key[n] = k;
                 w[n] = v;
                 ++n;
             }
         }
-        void Clear() { n = 0; }
+        void Clear() {
+            n = 0;
+            nHidden = 0;
+            visCustom = false;
+        }
     };
     // 诊断页数据（来源：本地 Runtime::DiagnosticsJson 或服务端 diagnose 回包）
     struct DiagCheck {
@@ -403,6 +447,9 @@ private:
     void DoSetResolve(bool on);
     void DoSetObserve(bool on);
     void DoSetPeriod(int p);
+    // 指定日期（本地日键，0=今天）：切到 Period::Day 并立即同步到数据源。
+    void DoSetPeriodDay(std::int64_t dayKey);
+    void ApplyPeriod(int p, std::int64_t dayKey);
     void DoSetScale(int pref);
     void DoSetDbCompress(bool on);
     void DoCompactDb();
@@ -436,10 +483,21 @@ private:
     void RenderNetModal(Painter& p, float w, float h);
     // 历史数据页：长期历史趋势、每日明细与数据库治理
     void RenderHistory(Painter& p, float x, float y, float w, float h);
-    // 列宽拖拽与记忆（四张表共用）
+    // 列宽拖拽与记忆（五张表共用）
     void FitCols(ColWidthTable& t, int n, const int* keys, float* cw, float inner, int flex);
     bool DragCols(ColWidthTable& t, int tableId, int n, const int* keys, const float* colX, const float* cw,
                   float hdrY, float hdrH);
+    // 由完整列清单生成可见列：可选列（opt=true）默认按宽度决定是否显示，用户改过显示项后全部显示；
+    // 隐藏列直接剔除；弹性列（flexIdx）宽度取 inner - 其余列宽，keys 用 flexKey 以便单独记忆宽度。
+    int BuildVisibleCols(const ColDef* all, const bool* opt, int nAll, const ColWidthTable& t, float inner,
+                         int flexIdx, float flexMin, int flexKey, ColDef* cols, float* cw, int* keys,
+                         int* flexOut);
+    // 记录本帧主表的表头区域与完整列清单，表头右键据此弹出「显示列」菜单。
+    void RegisterCols(ColWidthTable* t, const ColDef* all, int nAll, int flexIdx, float hx, float hy, float hw,
+                      float hh);
+    void RenderColMenu(Painter& p);
+    // 各表默认隐藏列（用户未自定义显示项时生效）：应用页默认不显示「文件位置」列，路径改由应用列悬浮提示。
+    void ApplyDefaultHiddenCols();
     void OpenCtxMenu();
     void RenderContextMenu(Painter& p, float w, float h);
     void SwitchPage(int p);
@@ -481,6 +539,7 @@ private:
     void RequestBrief(int kind, const std::string& key);
     void ApplyBriefJson(const std::string& raw);
     void RenderHoverTip(Painter& p);
+    void RenderPathTip(Painter& p);
     void RequestDetail(bool force);
     void ApplyDetailReply(const std::string& json);
     void RequestDiagnostics();
@@ -503,6 +562,7 @@ private:
                    const char* const* opts, const std::vector<std::string>& subs, int n, int sel);
     void RenderDropPopup(Painter& p);
     float PeriodChip(Painter& p, float x, float y);
+    void RenderCalPopup(Painter& p);
     std::string PeriodRangeText(int period) const;
     std::string PeriodSumText() const;
     void RenderHeader(Painter& p, float x, float w, float h);
@@ -567,6 +627,7 @@ private:
                 Color bg, Color fg, bool ghost = false);
     void Card(Painter& p, float x, float y, float w, float h);
     void Toggle(Painter& p, int id, float x, float y, bool on, bool* changed);
+    void NetSwitch(Painter& p, int id, float x, float y, bool on, bool* changed);
     void TextField(Painter& p, int id, float x, float y, float w, float h, std::string* text,
                    const std::string& hint, bool clearable = false);
     void StatCard(Painter& p, float x, float y, float w, float h, const std::string& label,
@@ -609,6 +670,8 @@ private:
     bool attention_ = false;
     bool hadPrompts_ = false;
     bool hand_ = false;
+    bool resize_ = false;        // 本帧鼠标悬停在表头列分隔线上（横向缩放光标）
+    float colHotX_ = -1.0f;      // 本帧悬停/拖拽中的列分隔线 x（<0 表示无），供表头高亮
     bool modeOpen_ = false;
     bool serviceBusy_ = false;
     bool demoPrompt_ = false;
@@ -719,7 +782,11 @@ private:
     bool connsSortDesc_ = false;
     int portsSortCol_ = 9;
     bool portsSortDesc_ = true;
-    int period_ = 4;  // 周期筛选：0 今日 1 本周 2 本月 3 本年 4 全部（默认全部）
+    int period_ = 4;  // 周期筛选：0 今日 1 本周 2 本月 3 本年 4 全部 5 指定日期（默认全部）
+    std::int64_t periodDay_ = 0;  // 指定日期的本地日键（0 表示今天）
+    bool calOpen_ = false;        // 日历弹窗
+    float calX_ = 0.0f, calY_ = 0.0f;
+    int calYm_ = -1;              // 日历当前显示的月份：year*12 + (month-1)
     // 行筛选（procmon 风格：仅显示 / 排除）
     std::string appFilterInc_, appFilterExc_;
     std::string ipFilterInc_, ipFilterExc_;
@@ -779,7 +846,21 @@ private:
     ColWidthTable colApps_, colIps_, colPorts_, colConns_, colDomains_;
     int dragTable_ = 0;
     int dragKey_ = -1;
-    float dragStartX_ = 0.0f, dragStartW_ = 0.0f;
+    int dragKey2_ = -1;  // 右侧相邻列：Excel 式拖拽时反向让出等量宽度
+    float dragStartX_ = 0.0f, dragStartW_ = 0.0f, dragStartW2_ = 0.0f;
+    // 双击列边界：恢复该列默认（按内容设计的自适应）宽度
+    std::uint64_t lastColBoundaryMs_ = 0;
+    int lastColBoundaryTable_ = 0, lastColBoundaryKey_ = -1;
+    // 表头右键「显示列」菜单
+    ColWidthTable* colRegTable_ = nullptr;
+    std::vector<ColDef> colRegCols_;
+    int colRegFlex_ = -1;
+    float colRegX_ = 0.0f, colRegY_ = 0.0f, colRegW_ = 0.0f, colRegH_ = 0.0f;
+    bool colMenuOpen_ = false;
+    ColWidthTable* colMenuTable_ = nullptr;
+    std::vector<ColDef> colMenuCols_;
+    int colMenuFlex_ = -1;
+    float colMenuX_ = 0.0f, colMenuY_ = 0.0f;
     // 导出筛选：0=全部 1=应用 2=目标 3=端口
     int expScope_ = 0;
     // hover 过渡动画（固定容量，无堆分配）
@@ -946,6 +1027,7 @@ private:
     // 悬浮明细状态
     std::unordered_map<std::string, BriefCache> briefCache_;
     int tipKind_ = 0, tipMetric_ = 0;
+    std::string pathTip_;  // 悬浮「文件位置」单元格时显示的完整路径
     std::string tipKey_, tipTitle_;
     int briefReq_ = 0;
     std::string briefPendingKey_;
