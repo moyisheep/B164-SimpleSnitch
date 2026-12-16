@@ -205,7 +205,7 @@ int main(int argc, char** argv) {
         else if (a == "--log" && i + 1 < argc) logPath = argv[++i];
         else if (a == "--minimized") minimized = true;
         else if (a == "--demo") demo = true;
-        else if (a == "--page" && i + 1 < argc) startPage = std::clamp(std::atoi(argv[++i]), 0, 9);
+        else if (a == "--page" && i + 1 < argc) startPage = std::clamp(std::atoi(argv[++i]), 0, 11);
         else if (a == "--demo-prompt") demoPrompt = true;
         else if (a == "--backup" && i + 1 < argc) backupFile = argv[++i];
         else if (a == "--restore" && i + 1 < argc) restoreFile = argv[++i];

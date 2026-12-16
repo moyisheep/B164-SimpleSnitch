@@ -333,27 +333,33 @@ bool DirExistsUtf8(const std::string& path) {
 // 周期起始日（口径与 HistoryDb::PeriodStartDay 一致：周一为周起点）；全部返回「不限时间」。
 std::string App::PeriodRangeText(int period) const {
     if (period >= 4) return TR("不限时间");
-    const std::time_t t = static_cast<std::time_t>(now_ / 1000ull);
-    std::tm tm;
+    // 用墙上时间（而非 now_ 单调时钟）计算自然日/周/月/年起点，避免日期错位。
+    std::time_t t = std::time(nullptr);
+    std::tm tm{};
 #ifdef _WIN32
     localtime_s(&tm, &t);
 #else
     localtime_r(&t, &tm);
 #endif
-    if (period == 1) tm.tm_mday -= (tm.tm_wday + 6) % 7;
-    else if (period == 2) tm.tm_mday = 1;
-    else if (period == 3) { tm.tm_mon = 0; tm.tm_mday = 1; }
-    tm.tm_hour = tm.tm_min = tm.tm_sec = 0;
-    tm.tm_isdst = -1;
-    const std::time_t n = std::mktime(&tm);  // 周起点可能落到上个月，交给 mktime 归一化
-    std::tm nt;
+    if (period == 1) {
+        const int days = (tm.tm_wday + 6) % 7;  // 周一=0
+        t -= static_cast<std::time_t>(days) * 86400;
+    } else if (period == 2) {
+        t -= static_cast<std::time_t>(tm.tm_mday - 1) * 86400;
+    } else if (period == 3) {
+        static const int kCumDays[12] = { 0, 31, 59, 90, 120, 151, 181, 212, 243, 273, 304, 334 };
+        int doy = kCumDays[tm.tm_mon % 12] + (tm.tm_mday - 1);
+        const int y = tm.tm_year + 1900;
+        if (tm.tm_mon > 1 && ((y % 4 == 0 && y % 100 != 0) || y % 400 == 0)) ++doy;
+        t -= static_cast<std::time_t>(doy) * 86400;
+    }
 #ifdef _WIN32
-    localtime_s(&nt, &n);
+    localtime_s(&tm, &t);
 #else
-    localtime_r(&nt, &n);
+    localtime_r(&t, &tm);
 #endif
     char buf[16];
-    std::strftime(buf, sizeof(buf), "%m-%d", &nt);
+    std::snprintf(buf, sizeof(buf), "%02d-%02d", tm.tm_mon + 1, tm.tm_mday);
     return std::string(TR("自 ")) + buf;
 }
 

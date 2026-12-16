@@ -1721,16 +1721,7 @@ void App::ApplyNetPoliciesJson(const std::string& raw) {
 }
 
 void App::DoGetNetApps() {
-    if (remote_) {
-        if (client_.Connected()) {
-            nlohmann::json j;
-            j["cmd"] = "list_apps";
-            j["req"] = ++reqSeq_;
-            netReq_ = reqSeq_;
-            SendCmd(j.dump());
-        }
-        return;
-    }
+    // 先立即用本机枚举填充（旧版服务未实现 list_apps 时也不会一直停在“正在加载”）。
     netApps_.clear();
     for (const InstalledApp& a : EnumerateApps()) {
         NetAppRow r;
@@ -1741,6 +1732,15 @@ void App::DoGetNetApps() {
         netApps_.push_back(std::move(r));
     }
     netAppsLoaded_ = true;
+    if (remote_) {
+        if (client_.Connected()) {
+            nlohmann::json j;
+            j["cmd"] = "list_apps";
+            j["req"] = ++reqSeq_;
+            netReq_ = reqSeq_;
+            SendCmd(j.dump());
+        }
+    }
 }
 
 void App::ApplyNetAppsJson(const std::string& raw) {
@@ -4092,16 +4092,6 @@ void App::Render(Painter* p, float w, float h) {
     case 10: RenderNetControl(*p, x0, contentY_, cw, ch); break;
     case 11: RenderHistory(*p, x0, contentY_, cw, ch); break;
     default: RenderSettings(*p, x0, contentY_, cw, ch); break;
-    }
-
-    // 页面切换淡入：只在淡入窗口（约 150ms）内对「当前可见内容区」叠一层随时间衰减的底色，
-    // 不逐项改 alpha（文本纹理按颜色缓存，逐项 alpha 会每帧新增纹理）。
-    {
-        const std::uint64_t el = (pageEnterTick_ != 0 && now_ > pageEnterTick_) ? (now_ - pageEnterTick_) : 1000ull;
-        if (el < 150ull) {
-            const int a = static_cast<int>(255.0f * (1.0f - static_cast<float>(el) / 150.0f));
-            if (a > 0) p->FillRect(x0, contentY_, cw, ch, WithA(kBg, a));
-        }
     }
 
     if (obActive) tipKind_ = 0;  // 引导打开时不显示被遮住的悬浮明细
