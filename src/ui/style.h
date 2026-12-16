@@ -107,6 +107,10 @@ enum : int {
     // 联网控制页
     kIdNetSearch = 5100,
     kIdNetRefresh = 5101,
+    kIdNetSelAll = 5102,      // 全选复选框
+    kIdNetBatchAllow = 5103,  // 批量允许
+    kIdNetBatchBlock = 5104,  // 批量阻止
+    kIdNetBatchClear = 5105,  // 清空选择
     kIdNetFilter = 5130,     // +0 全部 +1 运行中 +2 已自定义 +3 已阻止
     kIdNetModal = 5110,
     kIdNetIpInput = 5111,

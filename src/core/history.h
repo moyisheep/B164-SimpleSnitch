@@ -171,6 +171,8 @@ public:
     bool QueryDays(int days, std::vector<HistoryDayPoint>* out) const;
     // 按应用查询最近 days 天（ident 可为路径或 exe 名）。
     bool QueryAppDays(const std::string& ident, int days, std::vector<HistoryDayPoint>* out) const;
+    // 指定日期区间内「有流量记录」的日键（升序）。用于日历标记哪些天有数据。
+    bool DaysWithData(std::int64_t fromDay, std::int64_t toDay, std::vector<std::int64_t>* out) const;
 
     // 历史累计 Top N 应用 / 目标 / 端口（按 rx+tx 降序，按周期过滤）。
     // 会合并尚未落盘的当前分钟增量（今日始终包含在内）。

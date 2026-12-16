@@ -141,6 +141,8 @@ public:
     std::string BriefJson(int kind, const std::string& key);                 // 使用 period_
     std::string BriefJson(int kind, const std::string& key, Period period);  // 按请求方周期
     std::string HistorySummaryJson();
+    // 指定日期区间内「有流量记录」的日键列表：{"kind":"daysData","days":[...]}。
+    std::string DaysWithDataJson(std::int64_t fromDay, std::int64_t toDay);
 
     const Paths& PathsRef() const { return paths_; }
     bool Elevated() const;

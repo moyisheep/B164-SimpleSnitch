@@ -305,6 +305,15 @@ void App::Tick() {
                                 netReq_ = 0;
                                 ApplyNetAppsJson(reply);
                             }
+                        } else if (kind == "daysData") {
+                            if (req == 0 || req == daysReq_) {
+                                daysReq_ = 0;
+                                calDaysData_.clear();
+                                if (j.contains("days") && j.at("days").is_array()) {
+                                    for (const auto& x : j.at("days"))
+                                        calDaysData_.push_back(x.get<std::int64_t>());
+                                }
+                            }
                         } else if (kind == "quota") {
                             quotasReq_ = 0;
                             if (!msg.empty()) Toast(msg);
@@ -1813,6 +1822,29 @@ void App::DoGetNetApps() {
             netReq_ = reqSeq_;
             SendCmd(j.dump());
         }
+    }
+}
+
+void App::DoGetDaysWithData(std::int64_t fromDay, std::int64_t toDay) {
+    if (remote_) {
+        if (!client_.Connected()) return;
+        nlohmann::json j;
+        j["cmd"] = "days_with_data";
+        j["from"] = fromDay;
+        j["to"] = toDay;
+        j["req"] = ++reqSeq_;
+        daysReq_ = reqSeq_;
+        SendCmd(j.dump());
+        return;
+    }
+    if (!runtime_) return;
+    calDaysData_.clear();
+    try {
+        const nlohmann::json j = nlohmann::json::parse(runtime_->DaysWithDataJson(fromDay, toDay));
+        if (j.contains("days") && j.at("days").is_array()) {
+            for (const auto& x : j.at("days")) calDaysData_.push_back(x.get<std::int64_t>());
+        }
+    } catch (...) {
     }
 }
 

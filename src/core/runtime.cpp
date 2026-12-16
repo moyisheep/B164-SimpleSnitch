@@ -3632,4 +3632,13 @@ std::string Runtime::HistorySummaryJson() {
     return j.dump();
 }
 
+std::string Runtime::DaysWithDataJson(std::int64_t fromDay, std::int64_t toDay) {
+    std::vector<std::int64_t> days;
+    history_.DaysWithData(fromDay, toDay, &days);
+    nlohmann::json j;
+    j["kind"] = "daysData";
+    j["days"] = days;
+    return j.dump();
+}
+
 }  // namespace ssn

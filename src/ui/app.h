@@ -474,6 +474,7 @@ private:
     void DoGetNetPolicies();
     void ApplyNetPoliciesJson(const std::string& raw);
     void DoGetNetApps();
+    void DoGetDaysWithData(std::int64_t fromDay, std::int64_t toDay);  // 日历：查区间内有数据的日期
     void ApplyNetAppsJson(const std::string& raw);
     void DoSetNetPolicy(const std::string& path, bool enabled, bool allowLan, bool allowInternet,
                         const std::vector<NetIpRow>& ips);
@@ -787,6 +788,11 @@ private:
     bool calOpen_ = false;        // 日历弹窗
     float calX_ = 0.0f, calY_ = 0.0f;
     int calYm_ = -1;              // 日历当前显示的月份：year*12 + (month-1)
+    int calDataYm_ = -999999;     // 已查询过「有数据日期」的月份
+    int daysReq_ = 0;             // days_with_data 在途请求号
+    std::vector<std::int64_t> calDaysData_;  // 当前月份有流量记录的日键
+    std::vector<std::string> netSel_;        // 联网控制页批量选中的程序路径（小写）
+    std::string netFocus_;                   // 联网控制页右栏当前查看的程序路径（小写）
     // 行筛选（procmon 风格：仅显示 / 排除）
     std::string appFilterInc_, appFilterExc_;
     std::string ipFilterInc_, ipFilterExc_;

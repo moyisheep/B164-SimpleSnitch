@@ -492,6 +492,8 @@ void App::RenderCalPopup(Painter& p) {
         pressId_ = ui::kIdCalSwallow;  // 吞掉这次按下，避免同时触发下层行点击
         return;
     }
+    // 浮层遮罩：明确这是临时选择层，而不是"日历盖住了图表"。
+    p.FillRect(0.0f, 0.0f, w_, h_, WithA(kShadow, 88));
     p.FillRoundRect(x, y + 3.0f, cw, h, 10.0f, kShadow);
     p.FillRoundRect(x, y, cw, h, 10.0f, kCard);
     p.StrokeRoundRect(x, y, cw, h, 10.0f, 1.0f, kBorderHi);
@@ -543,12 +545,20 @@ void App::RenderCalPopup(Painter& p) {
         days = d;
     }
 
-    // 近 30 天有流量的日期（模型日表），日历里用底部小圆点标出，方便挑有数据的日子。
+    // 切换月份时向数据源查询「本月哪些天有流量记录」：本机直查历史库，远程走管道命令。
+    // 这样日历标记不再局限于近 30 天，任意有数据的历史月份都能标出来。
+    if (ym != calDataYm_) {
+        calDataYm_ = ym;
+        DoGetDaysWithData(YmdToDayKey(year, month, 1), YmdToDayKey(year, month, days));
+    }
+    // 日历里用底部小圆点标出有数据的日子：模型日表（近 30 天）+ 本月查询结果。
     const auto hasData = [&](std::int64_t dayKey) {
         for (std::size_t i = 0; i < model_.histDailyDay.size(); ++i)
             if (model_.histDailyDay[i] == dayKey &&
                 model_.histDailyRx[i] + model_.histDailyTx[i] > 0)
                 return true;
+        for (std::int64_t d : calDaysData_)
+            if (d == dayKey) return true;
         return false;
     };
 
@@ -1612,16 +1622,41 @@ void App::RenderAppDetail(Painter& p, float x, float y, float w, float h) {
     Card(p, x, cy, w, hChart);
     const bool useDaily = d.hist.size() >= 2;
     p.DrawText(Font::Medium, TR("流量趋势"), x + pad, cy + 13.0f, kText);
-    p.DrawText(Font::Small, useDaily ? TR("近 14 天每日流量（下载 / 上传）") : TR("近 120 秒速率（下载 / 上传）"),
+    p.DrawText(Font::Small, useDaily ? TR("近 14 天每日流量 · 上传在上 / 下载在下") : TR("近 120 秒速率（下载 / 上传）"),
                x + pad + 84.0f, cy + 16.0f, kFaint);
     {
-        std::vector<float> rx, tx;
+        const float gx = x + pad, gy = cy + 46.0f, gw = w - pad * 2.0f, gh = hChart - 46.0f - 22.0f;
         if (useDaily) {
+            // 历史每日流量：发散柱状图，以中线为轴——上传向上、下载向下。
+            const int n = static_cast<int>(d.hist.size());
+            std::uint64_t peak = 1;
             for (const auto& e : d.hist) {
-                rx.push_back(static_cast<float>(e.first));
-                tx.push_back(static_cast<float>(e.second));
+                peak = std::max(peak, e.first);
+                peak = std::max(peak, e.second);
+            }
+            const float mid = gy + gh * 0.5f;
+            const float half = gh * 0.5f - 3.0f;
+            p.FillRect(gx, mid, gw, 1.0f, WithA(kBorder, 170));
+            p.DrawText(Font::Small, TR("↑ 上传"), gx, gy - 2.0f, kTeal);
+            p.DrawText(Font::Small, TR("↓ 下载"), gx, mid + 4.0f, kAccent);
+            const float slot = gw / static_cast<float>(std::max(1, n));
+            const float bw = std::max(3.0f, slot - 3.0f);
+            int hoverI = -1;
+            if (Hover(gx, gy, gw, gh)) {
+                hoverI = static_cast<int>((in_.mx - gx) / slot);
+                hoverI = std::max(0, std::min(n - 1, hoverI));
+            }
+            for (int i = 0; i < n; ++i) {
+                const std::pair<std::uint64_t, std::uint64_t>& e = d.hist[static_cast<std::size_t>(i)];
+                const float bx = gx + static_cast<float>(i) * slot + (slot - bw) * 0.5f;
+                const float upH = half * static_cast<float>(e.second) / static_cast<float>(peak);
+                const float dnH = half * static_cast<float>(e.first) / static_cast<float>(peak);
+                const bool hl = (i == hoverI);
+                if (upH > 0.5f) p.FillRoundRect(bx, mid - upH, bw, upH, 2.0f, hl ? kWarn : kTeal);
+                if (dnH > 0.5f) p.FillRoundRect(bx, mid + 1.0f, bw, dnH, 2.0f, hl ? kWarn : kAccent);
             }
         } else {
+            std::vector<float> rx, tx;
             const AppRow* row = nullptr;
             for (const AppRow& a : model_.apps) {
                 if (a.path == detailKey_ || a.name == detailKey_) {
@@ -1635,22 +1670,21 @@ void App::RenderAppDetail(Painter& p, float x, float y, float w, float h) {
                     tx.push_back(static_cast<float>(row->sparkTx[i]));
                 }
             }
-        }
-        float peak = 0.0f;
-        for (std::size_t i = 0; i < rx.size(); ++i) {
-            peak = std::max(peak, rx[i]);
-            peak = std::max(peak, tx[i]);
-        }
-        const float gx = x + pad, gy = cy + 46.0f, gw = w - pad * 2.0f, gh = hChart - 46.0f - 22.0f;
-        for (int i = 0; i <= 2; ++i) {
-            const float ly = gy + gh * static_cast<float>(i) / 2.0f;
-            p.FillRect(gx, ly, gw, 1.0f, WithA(kBorder, 140));
-        }
-        if (rx.size() >= 2 && peak > 0.0f) {
-            p.AreaChart(gx, gy, gw, gh, rx.data(), tx.data(), static_cast<int>(rx.size()), peak * 1.1f, kAccent,
-                        kTeal);
-        } else {
-            p.DrawTextCenter(Font::Small, TR("暂无趋势数据"), gx + gw * 0.5f, gy + gh * 0.5f - 8.0f, kFaint);
+            float peak = 0.0f;
+            for (std::size_t i = 0; i < rx.size(); ++i) {
+                peak = std::max(peak, rx[i]);
+                peak = std::max(peak, tx[i]);
+            }
+            for (int i = 0; i <= 2; ++i) {
+                const float ly = gy + gh * static_cast<float>(i) / 2.0f;
+                p.FillRect(gx, ly, gw, 1.0f, WithA(kBorder, 140));
+            }
+            if (rx.size() >= 2 && peak > 0.0f) {
+                p.AreaChart(gx, gy, gw, gh, rx.data(), tx.data(), static_cast<int>(rx.size()), peak * 1.1f,
+                            kAccent, kTeal);
+            } else {
+                p.DrawTextCenter(Font::Small, TR("暂无趋势数据"), gx + gw * 0.5f, gy + gh * 0.5f - 8.0f, kFaint);
+            }
         }
     }
     cy += hChart + gap;
@@ -4407,6 +4441,18 @@ void App::RenderStatsV2(Painter& p, float x, float y, float w, float h) {
                 p.DrawText(Font::Small, mbuf, gx + 4.0f, ly + 2.0f, kFaint);
             }
             p.AreaChart(gx, gy, gw, gh, rx.data(), tx.data(), hn, maxV, kAccent, kTeal);
+            // 所选日期在趋势图上高亮：切日期时图表给出明确反馈。
+            if (period_ == 5 && periodDay_ > 0) {
+                for (int i = 0; i < hn; ++i) {
+                    if (model_.histDailyDay[static_cast<std::size_t>(i)] == periodDay_) {
+                        const float sx =
+                            gx + gw * static_cast<float>(i) / static_cast<float>(std::max(1, hn - 1));
+                        p.FillRect(sx - 1.0f, gy, 2.0f, gh, kWarn);
+                        p.DrawTextCenter(Font::Small, TR("所选日期"), sx, gy - 2.0f, kWarn);
+                        break;
+                    }
+                }
+            }
             p.DrawText(Font::Small, TR("30 天前"), gx, gy + gh + 4.0f, kFaint);
             p.DrawTextCenter(Font::Small, TR("15 天前"), gx + gw * 0.5f, gy + gh + 4.0f, kFaint);
             p.DrawTextRight(Font::Small, TR("今天"), gx + gw, gy + gh + 4.0f, kFaint);
@@ -4484,6 +4530,7 @@ void App::RenderStatsV2(Painter& p, float x, float y, float w, float h) {
     const float protoX = narrow ? x : px2;
     const float protoW = narrow ? cw : colW;
     p.DrawText(Font::Medium, TR("协议与判决"), protoX + pad, protoY + 13.0f, kText);
+    p.DrawTextRight(Font::Small, TR("协议明细按本次运行累计"), protoX + protoW - pad, protoY + 16.0f, kFaint);
     {
         const float bx = protoX + pad;
         const float bw = protoW - pad * 2.0f;
@@ -4709,10 +4756,15 @@ void App::RenderNetControl(Painter& p, float x, float y, float w, float h) {
     const float gap = 10.0f;
     const bool showSum = (cw >= 780.0f);
     const float sumW = showSum ? 200.0f : 0.0f;
-    float fieldW = cw - filtersTotal - rbW - sumW - gap * 3.0f;
-    fieldW = std::min(320.0f, std::max(150.0f, fieldW));
-    TextField(p, ui::kIdNetSearch, x, y, fieldW, tbH, &netSearch_, TR("搜索程序名或路径"), true);
-    float fx = x + fieldW + gap;
+    // 全选复选框（批量操作入口）占位：搜索框整体右移。
+    const float cbS = 16.0f;
+    const float cbX = x + 2.0f;
+    const float cbY = y + (tbH - cbS) * 0.5f;
+    const float searchX = cbX + cbS + 10.0f;
+    float fieldW = cw - (searchX - x) - filtersTotal - rbW - sumW - gap * 3.0f;
+    fieldW = std::min(300.0f, std::max(140.0f, fieldW));
+    TextField(p, ui::kIdNetSearch, searchX, y, fieldW, tbH, &netSearch_, TR("搜索程序名或路径"), true);
+    float fx = searchX + fieldW + gap;
     for (int i = 0; i < 4; ++i) {
         const float fw = filterW[i];
         const float fy = y + (tbH - 30.0f) * 0.5f;
@@ -4808,49 +4860,103 @@ void App::RenderNetControl(Painter& p, float x, float y, float w, float h) {
         return Lower(a->name) < Lower(b->name);
     });
 
-    // —— 卡片式列表（无表头）：按运行状态分组，每张卡片含 图标/名称/路径/流量/主开关/权限入口 ——
-    const float rowH = 64.0f;   // 卡片高度
-    const float secH = 24.0f;   // 分组标题高度
-    const float padX = 18.0f;
-    const float inner = cw - padX * 2.0f;
+    // —— 全选复选框：勾选 / 取消当前可见列表 ——
+    {
+        bool allSel = !view.empty();
+        for (const Row* r : view) {
+            if (std::find(netSel_.begin(), netSel_.end(), lowerKey(r->path)) == netSel_.end()) {
+                allSel = false;
+                break;
+            }
+        }
+        const bool hov = Hover(cbX, cbY, cbS, cbS);
+        if (hov) hand_ = true;
+        p.FillRoundRect(cbX, cbY, cbS, cbS, 4.0f, allSel ? kAccent : (hov ? kSurface2 : kCard));
+        p.StrokeRoundRect(cbX, cbY, cbS, cbS, 4.0f, 1.0f, allSel ? kAccent : kBorderHi);
+        if (Clickable(ui::kIdNetSelAll, cbX, cbY, cbS, cbS)) {
+            if (allSel) {
+                for (const Row* r : view) {
+                    const std::string k = lowerKey(r->path);
+                    netSel_.erase(std::remove(netSel_.begin(), netSel_.end(), k), netSel_.end());
+                }
+            } else {
+                for (const Row* r : view) {
+                    const std::string k = lowerKey(r->path);
+                    if (std::find(netSel_.begin(), netSel_.end(), k) == netSel_.end())
+                        netSel_.push_back(k);
+                }
+            }
+        }
+    }
+
+    // —— 批量操作条（仅在有选中项时出现）——
+    const float batchH = netSel_.empty() ? 0.0f : 34.0f;
+    if (!netSel_.empty()) {
+        const float by = y + 42.0f, bh = 28.0f;
+        p.FillRoundRect(x, by, cw, bh, 8.0f, WithA(kAccent, 28));
+        p.DrawText(Font::Small, TR("已选 ") + std::to_string(netSel_.size()) + TR(" 项"), x + 12.0f,
+                   by + (bh - p.TextHeight(Font::Small)) * 0.5f, kText);
+        auto applyBatch = [&](bool en) {
+            for (const Row& r : rows) {
+                const std::string k = lowerKey(r.path);
+                if (std::find(netSel_.begin(), netSel_.end(), k) == netSel_.end()) continue;
+                DoSetNetPolicy(r.path, en, r.allowLan, r.allowInternet, r.ips);
+            }
+            Toast(TR(en ? "已批量允许所选程序联网" : "已批量阻止所选程序联网"));
+            netSel_.clear();
+        };
+        if (Button(p, ui::kIdNetBatchAllow, x + 120.0f, by + 2.0f, 88.0f, bh - 4.0f, TR("批量允许"), kAllow,
+                   kOnAccent))
+            applyBatch(true);
+        if (Button(p, ui::kIdNetBatchBlock, x + 216.0f, by + 2.0f, 88.0f, bh - 4.0f, TR("批量阻止"), kDeny,
+                   kOnAccent))
+            applyBatch(false);
+        if (Button(p, ui::kIdNetBatchClear, x + 312.0f, by + 2.0f, 76.0f, bh - 4.0f, TR("清空选择"), kSurface2,
+                   kText))
+            netSel_.clear();
+    }
+
+    // —— 左右分栏：左栏程序列表（勾选/图标/名称/流量/主开关），右栏选中程序的联网策略详情 ——
+    const float rowH = 52.0f;   // 行高
+    const float secH = 22.0f;   // 分组标题高度
+    const float padX = 14.0f;
     bool hasRun = false, hasNot = false;
     for (const Row* r : view) {
         if (r->running) hasRun = true;
         else hasNot = true;
     }
     const int numSec = (hasRun ? 1 : 0) + (hasNot ? 1 : 0);
-    const float listTop = y + 48.0f;
+    const float paneGap = 14.0f;
+    const float listTop = y + 48.0f + batchH;
+    const float paneH = std::max(80.0f, h - 48.0f - batchH);
+    const float leftW = std::max(300.0f, (cw - paneGap) * 0.58f);
+    const float rightW = cw - paneGap - leftW;
+    const float rightX = x + leftW + paneGap;
     const float contentH = numSec * secH + static_cast<float>(view.size()) * rowH + 16.0f;
-    const float viewH = std::max(80.0f, h - 48.0f);
-    const float maxScroll = std::max(0.0f, contentH - viewH);
-    if (Hover(x, listTop, cw, viewH)) netScroll_ -= in_.wheel * 52.0f;
+    const float maxScroll = std::max(0.0f, contentH - paneH);
+    if (Hover(x, listTop, leftW, paneH)) netScroll_ -= in_.wheel * 52.0f;
     if (netScroll_ < 0.0f) netScroll_ = 0.0f;
     if (netScroll_ > maxScroll) netScroll_ = maxScroll;
 
-    p.PushClip(x - 4.0f, listTop, cw + 8.0f, viewH);
-    Card(p, x, listTop, cw, contentH);
-    // 应用 → 周期流量（按路径索引），用于卡片内展示下载/上传。
+    // 应用 → 周期流量（按路径索引），用于行内与右栏展示下载/上传。
     std::unordered_map<std::string, const AppRow*> appTraffic;
     for (const AppRow& a : model_.apps)
         if (!a.path.empty()) appTraffic[lowerKey(a.path)] = &a;
 
-    // 右侧控件组几何（右对齐）：主开关 + 状态标签 + 权限按钮。
-    const float iconS = 32.0f;
+    // ===== 左栏：程序列表 =====
+    const float iconS = 26.0f;
     const float swW = 40.0f, swH = 22.0f;
-    const float gearW = 80.0f;
-    const float groupRight = x + cw - padX;
-    const float gearX = groupRight - gearW;
-    const float swX = groupRight - gearW - 12.0f - 92.0f;  // 主开关（右控件组最左）
-    const float lblX = swX + swW + 8.0f;                    // 状态标签（左对齐，紧跟开关）
+    const float swX = x + leftW - padX - swW;
+    p.PushClip(x - 4.0f, listTop, leftW + 8.0f, paneH);
+    Card(p, x, listTop, leftW, contentH);
 
     if (!netAppsLoaded_ && netApps_.empty()) {
-        p.DrawTextCenter(Font::Small, TR("正在加载已安装程序…"), x + cw * 0.5f, listTop + 120.0f, kFaint);
+        p.DrawTextCenter(Font::Small, TR("正在加载已安装程序…"), x + leftW * 0.5f, listTop + 120.0f, kFaint);
     } else if (view.empty()) {
         p.DrawTextCenter(Font::Small,
                          netSearch_.empty() && netFilter_ == 0 ? TR("没有可显示的程序") : TR("没有匹配的程序"),
-                         x + cw * 0.5f, listTop + 120.0f, kFaint);
+                         x + leftW * 0.5f, listTop + 120.0f, kFaint);
     }
-    // 卡片循环：按运行状态分组（运行中 / 已安装未运行）；已阻止卡片淡红 + 红条。
     const float dotR = 3.5f;
     float off = 0.0f;
     bool curRun = false, haveCur = false;
@@ -4858,10 +4964,10 @@ void App::RenderNetControl(Painter& p, float x, float y, float w, float h) {
         const Row& r = *view[i];
         if (!haveCur || r.running != curRun) {
             const float sy = listTop + off - netScroll_;
-            if (sy + secH >= listTop && sy <= listTop + viewH) {
+            if (sy + secH >= listTop && sy <= listTop + paneH) {
                 p.DrawText(Font::Small, TR(r.running ? "运行中" : "已安装 / 未运行"), x + padX + 4.0f,
-                           sy + 5.0f, kFaint);
-                p.FillRect(x + padX, sy + secH - 5.0f, inner, 1.0f, WithA(kBorder, 120));
+                           sy + 4.0f, kFaint);
+                p.FillRect(x + padX, sy + secH - 5.0f, leftW - padX * 2.0f, 1.0f, WithA(kBorder, 120));
             }
             off += secH;
             curRun = r.running;
@@ -4869,52 +4975,64 @@ void App::RenderNetControl(Painter& p, float x, float y, float w, float h) {
         }
         const float ry = listTop + off - netScroll_;
         off += rowH;
-        if (ry + rowH < listTop || ry > listTop + viewH) continue;
-        const bool hit = Hover(x + 6.0f, ry, cw - 12.0f, rowH - 2.0f);
+        if (ry + rowH < listTop || ry > listTop + paneH) continue;
+        const bool hit = Hover(x + 4.0f, ry, leftW - 8.0f, rowH - 2.0f);
         const bool blocked = !r.enabled;
         const bool customPolicy = r.hasPolicy || blocked || !r.allowLan || !r.allowInternet || !r.ips.empty();
+        const std::string key = lowerKey(r.path);
+        const bool focused = (key == netFocus_);
         const int idBase = ui::kIdNetRow + static_cast<int>(i) * 8;
         const float cy = ry + rowH * 0.5f;
 
-        // 卡片底（已阻止淡红）
-        p.FillRoundRect(x + 6.0f, ry + 3.0f, cw - 12.0f, rowH - 8.0f, 10.0f,
-                        hit ? kCardHover : (blocked ? WithA(kDeny, 22) : kSurface2));
+        // 行底：选中态高亮；已阻止淡红；自定义策略左侧色条
+        p.FillRoundRect(x + 4.0f, ry + 2.0f, leftW - 8.0f, rowH - 4.0f, 8.0f,
+                        focused ? WithA(kAccent, 44)
+                                : (hit ? kCardHover : (blocked ? WithA(kDeny, 22) : kSurface2)));
         if (blocked)
-            p.FillRoundRect(x + 6.0f, ry + 3.0f, 3.0f, rowH - 8.0f, 1.5f, kDeny);
+            p.FillRoundRect(x + 4.0f, ry + 2.0f, 3.0f, rowH - 4.0f, 1.5f, kDeny);
         else if (customPolicy)
-            p.FillRoundRect(x + 6.0f, ry + 3.0f, 3.0f, rowH - 8.0f, 1.5f, kAccent);
+            p.FillRoundRect(x + 4.0f, ry + 2.0f, 3.0f, rowH - 4.0f, 1.5f, kAccent);
 
-        // 图标 + 运行状态点
-        const float iconX = x + padX + 6.0f;
-        DrawAppIcon(p, iconX, ry + (rowH - iconS) * 0.5f, r.path, r.name, iconS);
-        const float dotX = iconX + iconS + 10.0f;
-        p.FillCircle(dotX + dotR, ry + 15.0f, dotR, r.running ? kAllow : kFaint);
-
-        // 名称 / 路径 / 流量（三行）
-        const float textX = dotX + dotR * 2.0f + 8.0f;
-        const float tw = std::max(60.0f, swX - 14.0f - textX);
-        const std::string title = AppTitle(r.name, std::string());
-        p.DrawText(Font::Medium, p.Fit(Font::Medium, title, tw), textX, ry + 8.0f, kText);
-        if (!r.path.empty()) {
-            p.DrawText(Font::Small, FitDir(p, r.path, tw), textX, ry + 28.0f, kFaint);
-            if (Hover(iconX, ry, textX + tw - iconX, rowH - 4.0f)) pathTip_ = r.path;
-        }
+        // 批量勾选框（行内）
         {
-            auto it = appTraffic.find(lowerKey(r.path));
-            if (it != appTraffic.end() && (it->second->rx > 0 || it->second->tx > 0)) {
-                const std::string tf = std::string("↓ ") + FmtBytes(it->second->rx) + "  ·  ↑ " +
-                                       FmtBytes(it->second->tx);
-                p.DrawText(Font::Small, p.Fit(Font::Small, tf, tw), textX, ry + 44.0f, kDim);
+            const float rcbX = x + padX, rcbY = cy - 8.0f;
+            const bool sel = std::find(netSel_.begin(), netSel_.end(), key) != netSel_.end();
+            const bool cbHov = Hover(rcbX, rcbY, 16.0f, 16.0f);
+            if (cbHov) hand_ = true;
+            p.FillRoundRect(rcbX, rcbY, 16.0f, 16.0f, 4.0f, sel ? kAccent : (cbHov ? kSurface2 : kCard));
+            p.StrokeRoundRect(rcbX, rcbY, 16.0f, 16.0f, 4.0f, 1.0f, sel ? kAccent : kBorderHi);
+            if (Clickable(idBase + 5, rcbX, rcbY, 16.0f, 16.0f)) {
+                auto it = std::find(netSel_.begin(), netSel_.end(), key);
+                if (it != netSel_.end()) netSel_.erase(it);
+                else netSel_.push_back(key);
             }
         }
 
-        // 主开关 + 状态标签（允许 / 已阻止）
+        // 图标 + 运行状态点
+        const float iconX = x + padX + 24.0f;
+        DrawAppIcon(p, iconX, ry + (rowH - iconS) * 0.5f, r.path, r.name, iconS);
+        const float dotX = iconX + iconS + 8.0f;
+        p.FillCircle(dotX + dotR, ry + 14.0f, dotR, r.running ? kAllow : kFaint);
+
+        // 名称 + 流量（两行）
+        const float textX = dotX + dotR * 2.0f + 8.0f;
+        const float tw = std::max(60.0f, swX - 12.0f - textX);
+        p.DrawText(Font::Medium, p.Fit(Font::Medium, AppTitle(r.name, std::string()), tw), textX, ry + 8.0f,
+                   kText);
+        {
+            auto it = appTraffic.find(key);
+            const std::string tf =
+                (it != appTraffic.end())
+                    ? std::string("↓ ") + FmtBytes(it->second->rx) + "  ·  ↑ " + FmtBytes(it->second->tx)
+                    : std::string(TR("无流量"));
+            p.DrawText(Font::Small, p.Fit(Font::Small, tf, tw), textX, ry + 28.0f, kDim);
+        }
+
+        // 主开关
         {
             const float cellY = cy - swH * 0.5f;
             bool chg = false;
             NetSwitch(p, idBase, swX, cellY, r.enabled, &chg);
-            p.DrawText(Font::Small, TR(blocked ? "已阻止" : "允许"), lblX, cellY + 2.0f,
-                       blocked ? kDeny : kAllow);
             if (chg) {
                 const bool en = !r.enabled;
                 DoSetNetPolicy(r.path, en, r.allowLan, r.allowInternet, r.ips);
@@ -4922,20 +5040,111 @@ void App::RenderNetControl(Painter& p, float x, float y, float w, float h) {
             }
         }
 
-        // 权限入口 → 局域网 / 互联网 / 特定 IP 弹窗
-        {
-            std::string pl;
-            if (!r.ips.empty()) pl = std::to_string(r.ips.size()) + TR(" 条");
-            else if (customPolicy) pl = TR("已限制");
-            else pl = TR("设置");
-            if (Button(p, idBase + 1, gearX, cy - 14.0f, gearW, 28.0f, pl,
-                       customPolicy ? WithA(kAccent, 44) : kSurface2, customPolicy ? kAccent : kDim)) {
+        // 点击整行 → 右栏查看该程序策略
+        if (Clickable(idBase + 6, x + 4.0f, ry, leftW - 8.0f, rowH - 2.0f)) netFocus_ = key;
+    }
+    p.PopClip();
+    Scrollbar(p, x + leftW - 5.0f, listTop, paneH, contentH, paneH, netScroll_);
+
+    // ===== 右栏：选中程序的联网策略 =====
+    Card(p, rightX, listTop, rightW, paneH);
+    {
+        const Row* fr = nullptr;
+        for (const Row& r : rows)
+            if (lowerKey(r.path) == netFocus_) {
+                fr = &r;
+                break;
+            }
+        if (!fr) {
+            p.DrawTextCenter(Font::Medium, TR("未选择程序"), rightX + rightW * 0.5f, listTop + paneH * 0.4f,
+                             kDim);
+            p.DrawTextCenter(Font::Small, TR("在左侧点击任意程序，查看并编辑它的联网策略"),
+                             rightX + rightW * 0.5f, listTop + paneH * 0.4f + 24.0f, kFaint);
+        } else {
+            const Row& r = *fr;
+            const float rx = rightX + 18.0f;
+            const float rw = rightW - 36.0f;
+            float dy = listTop + 18.0f;
+
+            DrawAppIcon(p, rx, dy, r.path, r.name, 40.0f);
+            const std::string title = AppTitle(r.name, std::string());
+            p.DrawText(Font::Title, p.Fit(Font::Title, title, rw - 52.0f), rx + 52.0f, dy + 2.0f, kText);
+            p.DrawText(Font::Small, r.running ? TR("运行中") : TR("未运行"), rx + 52.0f, dy + 28.0f,
+                       r.running ? kAllow : kFaint);
+            dy += 46.0f;
+            if (!r.path.empty()) {
+                p.DrawText(Font::Small, FitDir(p, r.path, rw), rx, dy, kFaint);
+                dy += 18.0f;
+            }
+            if (!r.publisher.empty()) {
+                p.DrawText(Font::Small, p.Fit(Font::Small, std::string(TR("发布者：")) + r.publisher, rw), rx, dy,
+                           kFaint);
+                dy += 18.0f;
+            }
+            {
+                auto it = appTraffic.find(netFocus_);
+                const std::uint64_t rxB = it != appTraffic.end() ? it->second->rx : 0;
+                const std::uint64_t txB = it != appTraffic.end() ? it->second->tx : 0;
+                p.DrawText(Font::Small,
+                           std::string(TR("周期流量  ↓ ")) + FmtBytes(rxB) + TR("  ·  ↑ ") + FmtBytes(txB), rx,
+                           dy, kText);
+                dy += 22.0f;
+            }
+            p.FillRect(rx, dy, rw, 1.0f, WithA(kBorder, 150));
+            dy += 12.0f;
+
+            p.DrawText(Font::Medium, TR("联网策略"), rx, dy, kText);
+            dy += 26.0f;
+            // field：0=总开关 1=局域网 2=互联网；改动立即生效
+            auto policyRow = [&](int id, const char* label, bool on, int field) {
+                p.DrawText(Font::Body, TR(label), rx, dy + 2.0f, kText);
+                bool chg = false;
+                NetSwitch(p, id, rx + rw - swW, dy, on, &chg);
+                if (chg) {
+                    bool en = r.enabled, lan = r.allowLan, net = r.allowInternet;
+                    if (field == 0) en = !en;
+                    else if (field == 1) lan = !lan;
+                    else net = !net;
+                    DoSetNetPolicy(r.path, en, lan, net, r.ips);
+                    Toast(TR("策略已更新"));
+                }
+                dy += 30.0f;
+            };
+            policyRow(5106, "允许联网", r.enabled, 0);
+            policyRow(5107, "允许局域网", r.allowLan, 1);
+            policyRow(5108, "允许互联网", r.allowInternet, 2);
+
+            p.FillRect(rx, dy, rw, 1.0f, WithA(kBorder, 150));
+            dy += 12.0f;
+
+            p.DrawText(Font::Medium, TR("IP 规则"), rx, dy, kText);
+            p.DrawTextRight(Font::Small, std::to_string(r.ips.size()) + TR(" 条"), rx + rw, dy + 2.0f, kFaint);
+            dy += 26.0f;
+            if (r.ips.empty()) {
+                p.DrawText(Font::Small, TR("未设置特定 IP 规则"), rx, dy, kFaint);
+                dy += 22.0f;
+            } else {
+                const int n = std::min<int>(6, static_cast<int>(r.ips.size()));
+                for (int i = 0; i < n; ++i) {
+                    const NetIpRow& ip = r.ips[static_cast<std::size_t>(i)];
+                    p.FillCircle(rx + 5.0f, dy + 7.0f, 4.0f, ip.allow ? kAllow : kDeny);
+                    p.DrawText(Font::Body, p.Fit(Font::Body, ip.ip, rw - 70.0f), rx + 16.0f, dy, kText);
+                    p.DrawTextRight(Font::Small, ip.allow ? TR("允许") : TR("拒绝"), rx + rw, dy + 2.0f,
+                                    ip.allow ? kAllow : kDeny);
+                    dy += 22.0f;
+                }
+                if (static_cast<int>(r.ips.size()) > n) {
+                    p.DrawText(Font::Small, std::string("… ") + std::to_string(r.ips.size() - n) + TR(" 条"), rx,
+                               dy, kFaint);
+                    dy += 22.0f;
+                }
+            }
+            dy += 6.0f;
+            if (Button(p, 5109, rx, dy, rw, 30.0f, TR("管理 IP 规则…"), kSurface2, kText)) {
                 OpenNetIpDialog(r.path, r.name, r.enabled, r.allowLan, r.allowInternet, r.ips);
             }
         }
     }
-    p.PopClip();
-    Scrollbar(p, x + cw - 5.0f, listTop, viewH, contentH, viewH, netScroll_);
 }
 
 void App::RenderNetModal(Painter& p, float w, float h) {

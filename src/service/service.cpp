@@ -580,6 +580,9 @@ private:
                 replyJson(rt->BriefJson(j.value("kind", 0), j.value("key", std::string()), p));
             } else if (cmd == "history") {
                 replyJson(rt->HistorySummaryJson());
+            } else if (cmd == "days_with_data") {
+                replyJson(rt->DaysWithDataJson(j.value("from", static_cast<std::int64_t>(0)),
+                                                j.value("to", static_cast<std::int64_t>(0))));
             } else if (cmd == "set_data_dir") {
                 std::string dir = j.value("dir", std::string());
                 const std::string base = g_svcHomeOverride.empty() ? ServiceHome() : g_svcHomeOverride;

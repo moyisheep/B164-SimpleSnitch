@@ -1424,6 +1424,23 @@ bool HistoryDb::QueryDays(int days, std::vector<HistoryDayPoint>* out) const {
     return true;
 }
 
+bool HistoryDb::DaysWithData(std::int64_t fromDay, std::int64_t toDay,
+                             std::vector<std::int64_t>* out) const {
+    if (!out) return false;
+    out->clear();
+    if (!db_ || !schemaOk_) return false;
+    if (toDay < fromDay) {
+        const std::int64_t t = fromDay;
+        fromDay = toDay;
+        toDay = t;
+    }
+    Stmt q(db_, "SELECT ts FROM day WHERE ts>=?1 AND ts<=?2 AND (rx>0 OR tx>0 OR denied>0) ORDER BY ts ASC");
+    q.BindI64(1, fromDay);
+    q.BindI64(2, toDay);
+    while (q.Step()) out->push_back(q.ColI64(0));
+    return true;
+}
+
 bool HistoryDb::QueryAppDays(const std::string& ident, int days,
                              std::vector<HistoryDayPoint>* out) const {
     if (!out) return false;
