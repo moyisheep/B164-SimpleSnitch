@@ -1198,6 +1198,8 @@ void App::DoSetPeriod(int p) {
     period_ = p;
     appsScroll_ = ipsScroll_ = statsScroll_ = portsScroll_ = 0.0f;
     briefCache_.clear();  // 悬浮简报按周期取数，换周期后旧缓存立即作废
+    briefReq_ = 0;        // 在途的旧周期简报回包同样作废
+    briefPendingKey_.clear();
     if (remote_) {
         nlohmann::json j;
         j["cmd"] = "period";
@@ -1363,6 +1365,10 @@ void App::DoSetQuota(int kind, const std::string& key, std::uint64_t dayBytes, s
         Toast(TR("请先填写配额对象"));
         return;
     }
+    if (remote_ && !client_.Connected()) {
+        Toast(TR("后台服务未连接"));  // 配额涉及拦截，不能在未下发时提示成功
+        return;
+    }
     if (remote_) {
         nlohmann::json j;
         j["cmd"] = "set_quota";
@@ -1463,6 +1469,10 @@ void App::PushSchedules() {
     }
     root["items"] = std::move(items);
     const std::string json = root.dump();
+    if (remote_ && !client_.Connected()) {
+        Toast(TR("后台服务未连接"));
+        return;
+    }
     if (remote_) {
         nlohmann::json j;
         j["cmd"] = "set_schedules";
@@ -1530,7 +1540,9 @@ void App::FitCols(ColWidthTable& t, int n, const int* keys, float* cw, float inn
         for (int i = 0; i < n; ++i) cw[i] = std::max(32.0f, cw[i] * k);
         return;
     }
-    if (flex >= 0 && flex < n) cw[flex] += inner - sum;
+    // 弹性列只有在用户没拖过时才吃掉富余宽度；否则拖拽结果会被立刻加回去，等于拖不动。
+    const bool flexFixed = (flex >= 0 && flex < n && t.Get(keys[flex]) > 0.0f);
+    if (flex >= 0 && flex < n && !flexFixed) cw[flex] += inner - sum;
 }
 
 // 表头分隔线拖拽：命中返回 true（调用方须跳过同帧的表头排序点击）。
@@ -1699,6 +1711,10 @@ void App::OpenLimitDialog(int kind, const std::string& key, const std::string& n
 
 void App::DoSetLimit(int kind, const std::string& key, std::uint32_t rxKBps, std::uint32_t txKBps) {
     if (key.empty()) return;
+    if (remote_ && !client_.Connected()) {
+        Toast(TR("后台服务未连接"));  // SendCmd 会静默丢弃，不能再提示「已保存」
+        return;
+    }
     if (remote_) {
         nlohmann::json j;
         j["cmd"] = "set_limit";
@@ -3494,6 +3510,7 @@ void App::RenderContextMenu(Painter& p, float w, float h) {
     items.push_back({ 2, "禁止联网", true });
     items.push_back({ 8, "新建允许规则", false });
     if (ctxTarget_.kind == 1) items.push_back({ 9, "查看该应用全部连接", false });
+    if (ctxTarget_.kind == 1 || ctxTarget_.kind == 2) items.push_back({ 10, "设置流量配额", false });
     items.push_back({ -1, "", false });
     items.push_back({ 3, "仅显示此项", false });
     items.push_back({ 4, "排除此项", false });
@@ -3560,6 +3577,35 @@ void App::RenderContextMenu(Painter& p, float w, float h) {
             }
             case 2: DoDenyRule(t); break;
             case 8: DoAllowRule(t); break;
+            case 10: {
+                // 预填该对象已有的配额（应用按路径、目标按 IP），没有则新建。
+                const int qk = (t.kind == 1) ? 0 : 1;
+                const std::string key = (t.kind == 1) ? (t.path.empty() ? t.key : t.path) : t.key;
+                auto sameKey = [&](const std::string& a, const std::string& b) {
+                    if (a.size() != b.size()) return false;
+                    for (std::size_t i = 0; i < a.size(); ++i) {
+                        if (std::tolower(static_cast<unsigned char>(a[i])) !=
+                            std::tolower(static_cast<unsigned char>(b[i])))
+                            return false;
+                    }
+                    return true;
+                };
+                std::uint64_t day = 0, month = 0;
+                int act = 0;
+                bool en = true;
+                for (const QuotaRow& q : quotasList_) {
+                    if (q.kind == qk && sameKey(q.key, key)) {
+                        day = q.day;
+                        month = q.month;
+                        act = q.action;
+                        en = q.enabled;
+                        break;
+                    }
+                }
+                DoGetQuotas();  // 后台刷新一次，避免用过期列表预填
+                OpenQuotaDialog(qk, key, t.label, day, month, act, en);
+                break;
+            }
             case 9: {
                 // 跳到连接页并按该应用名筛选（连接页搜索框大小写不敏感子串匹配）。
                 const std::string name = t.label.empty() ? t.key : t.label;
@@ -3735,14 +3781,23 @@ void App::RenderQuotaModal(Painter& p, float w, float h) {
     };
 
     p.DrawText(Font::Small, TR("类型"), px, cy + 6.0f, kDim);
-    if (chip(ui::kIdQuotaKind + 0, px + 44.0f, cy, 72.0f, "应用", quotaKind_ == 0)) quotaKind_ = 0;
-    if (chip(ui::kIdQuotaKind + 1, px + 124.0f, cy, 84.0f, "目标 IP", quotaKind_ == 1)) quotaKind_ = 1;
+    if (quotaNew_) {
+        if (chip(ui::kIdQuotaKind + 0, px + 44.0f, cy, 72.0f, "应用", quotaKind_ == 0)) quotaKind_ = 0;
+        if (chip(ui::kIdQuotaKind + 1, px + 124.0f, cy, 84.0f, "目标 IP", quotaKind_ == 1)) quotaKind_ = 1;
+    } else {
+        // 编辑态锁定类型与对象：改 key 会另存一条、旧的残留在库里。
+        p.DrawText(Font::Small, TR(quotaKind_ == 0 ? "应用" : "目标 IP"), px + 44.0f, cy + 6.0f, kText);
+    }
     cy += 36.0f;
 
     p.DrawText(Font::Small, TR("对象（应用路径 / 目标 IP）"), px, cy, kDim);
     cy += 19.0f;
-    TextField(p, ui::kIdQuotaKey, px, cy, fw, 32.0f, &quotaKey_,
-              quotaKind_ == 0 ? TR("例如 C:\\Program Files\\App\\app.exe") : TR("例如 1.2.3.4"), false);
+    if (quotaNew_) {
+        TextField(p, ui::kIdQuotaKey, px, cy, fw, 32.0f, &quotaKey_,
+                  quotaKind_ == 0 ? TR("例如 C:\\Program Files\\App\\app.exe") : TR("例如 1.2.3.4"), false);
+    } else {
+        p.DrawText(Font::Small, p.Fit(Font::Small, quotaKey_, fw), px, cy + 8.0f, kText);
+    }
     cy += 40.0f;
 
     p.DrawText(Font::Small, TR("每日上限（MB，0 或留空 = 不限）"), px, cy, kDim);
@@ -3758,6 +3813,8 @@ void App::RenderQuotaModal(Painter& p, float w, float h) {
     p.DrawText(Font::Small, TR("超限动作"), px, cy + 6.0f, kDim);
     if (chip(ui::kIdQuotaAct + 0, px + 64.0f, cy, 84.0f, "静默拒绝", quotaAction_ == 0)) quotaAction_ = 0;
     if (chip(ui::kIdQuotaAct + 1, px + 156.0f, cy, 72.0f, "仅告警", quotaAction_ == 1)) quotaAction_ = 1;
+    // 启用开关：停用的配额不参与判定，但必须能从界面恢复。
+    if (chip(ui::kIdQuotaEnable, px + 244.0f, cy, 84.0f, "启用", quotaEnabled_)) quotaEnabled_ = !quotaEnabled_;
     cy += 38.0f;
 
     auto parseMb = [](const std::string& s) -> std::uint64_t {
@@ -3782,9 +3839,10 @@ void App::RenderQuotaModal(Painter& p, float w, float h) {
         return;
     }
     if (Button(p, ui::kIdQuotaDel, px + bwid + 8.0f, cy, bwid, 34.0f, TR("删除配额"), kDeny, kDeny, true)) {
-        const std::string key = TrimStr(quotaKey_);
-        // 协议：两者皆 0 且 enabled=false = 删除。
-        DoSetQuota(quotaKind_, key, 0, 0, quotaAction_, false);
+        if (!quotaNew_) {
+            // 协议：两者皆 0 且 enabled=false = 删除。新建态没有可删对象，直接关闭。
+            DoSetQuota(quotaKind_, TrimStr(quotaKey_), 0, 0, quotaAction_, false);
+        }
         quotaOpen_ = false;
         focusId_ = 0;
         return;

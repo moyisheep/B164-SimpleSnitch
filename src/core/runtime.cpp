@@ -386,8 +386,9 @@ void Runtime::PushDenyRules() {
             DenySpec d;
             if (q.kind == 0) {
                 // WFP 需要完整路径才能生成 appId blob；纯 exe 名无法下发。
-                if (q.key.find('\\') == std::string::npos && q.key.find('/') == std::string::npos) continue;
-                d.appPath = q.key;
+                const std::string& path = q.origKey.empty() ? q.key : q.origKey;
+                if (path.find('\\') == std::string::npos && path.find('/') == std::string::npos) continue;
+                d.appPath = path;  // 保留原始大小写：WFP 按文件名解析 appId
             } else {
                 IpAddr a;
                 if (!ParseIp(q.key, &a) || a.IsZero()) continue;
@@ -621,12 +622,17 @@ void Runtime::SetMode(AppMode m) {
     cfg_.mode = m;
     baseMode_ = m;  // 用户设定 = 基础模式（调度仍可覆盖）
     cfgDirty_ = true;
+    // 调度窗口内用户手动改模式：本次窗口让位给用户，避免「点了没反应」；
+    // 条件变化（不再命中或换成另一条规则）后自动恢复调度接管。
+    if (schedActive_ && schedHitIdx_ >= 0) {
+        schedSuspended_ = true;
+        schedSuspendedIdx_ = schedHitIdx_;
+    }
     engine_.SetMode(m);
     SyncBackendPolicy();
     PushDenyRules();
     AppendAudit(paths_, "mode", ToString(m));
     SSN_LOGI("mode=%s", ToString(m));
-    // 立即重算调度：若当前仍命中某条规则，则继续被覆盖（基础模式已更新）。
     ApplySchedule(NowMs());
 }
 
@@ -648,6 +654,9 @@ void Runtime::ReloadPolicyState() {
     schedActive_ = false;
     schedMode_ = -1;
     schedName_.clear();
+    schedHitIdx_ = -1;
+    schedSuspended_ = false;
+    schedSuspendedIdx_ = -1;
     schedHits_.assign(cfg_.schedules.size(), 0);
     RebuildQuotaIndex();
     quotaTick_ = 0;
@@ -668,6 +677,7 @@ void Runtime::RebuildQuotaIndex() {
         QuotaSlot s;
         s.kind = q.kind == 1 ? 1 : 0;
         s.key = (s.kind == 0) ? LowerKey(q.key) : q.key;
+        s.origKey = q.key;
         const auto it = old.find(std::to_string(s.kind) + "|" + s.key);
         if (it != old.end()) s.st = it->second;
         const std::size_t idx = quotaSlots_.size();
@@ -791,6 +801,18 @@ void Runtime::ApplySchedule(std::uint64_t now) {
             if (hit < 0) hit = static_cast<int>(i);  // 多条同时命中取第一条（确定性）
         }
     }
+    schedHitIdx_ = hit;
+    // 用户在调度窗口内手动改过模式：同一条规则仍命中时让位给用户，条件变化后恢复接管。
+    if (schedSuspended_) {
+        if (hit == schedSuspendedIdx_) {
+            schedActive_ = false;
+            schedMode_ = -1;
+            schedName_.clear();
+            return;
+        }
+        schedSuspended_ = false;
+        schedSuspendedIdx_ = -1;
+    }
     schedActive_ = hit >= 0;
     schedMode_ = hit >= 0 ? cfg_.schedules[static_cast<std::size_t>(hit)].mode : -1;
     schedName_ = hit >= 0 ? cfg_.schedules[static_cast<std::size_t>(hit)].name : std::string();
@@ -802,14 +824,16 @@ void Runtime::ApplySchedule(std::uint64_t now) {
     engine_.SetMode(want);
     SyncBackendPolicy();
     PushDenyRules();
+    // 自动切换拦截策略必须留审计痕迹（可能把静默放行改成静默拒绝）。
+    AppendAudit(paths_, "schedule", "rule=" + schedName_ + " mode=" + ToString(want));
     SSN_LOGI("schedule mode=%s rule=%s", ToString(want), schedName_.c_str());
 }
 
 bool Runtime::SetQuota(int kind, const std::string& keyIn, std::uint64_t dayBytes,
                        std::uint64_t monthBytes, int action, bool enabled, std::string* msg) {
     const int k = (kind == 1) ? 1 : 0;
-    std::string key = TrimPathText(keyIn);
-    if (k == 0) key = LowerKey(key);
+    std::string raw = TrimPathText(keyIn);   // 保留原始大小写（配置展示与 WFP appId 用）
+    std::string key = (k == 0) ? LowerKey(raw) : raw;  // 匹配键：应用统一小写
     if (key.empty()) {
         if (msg) *msg = (k == 0) ? "路径为空" : "目标为空";
         return false;
@@ -830,7 +854,7 @@ bool Runtime::SetQuota(int kind, const std::string& keyIn, std::uint64_t dayByte
             return true;
         }
         it->kind = k;
-        it->key = key;
+        it->key = raw;
         it->dayBytes = dayBytes;
         it->monthBytes = monthBytes;
         it->action = action;
@@ -851,7 +875,7 @@ bool Runtime::SetQuota(int kind, const std::string& keyIn, std::uint64_t dayByte
     }
     Quota q;
     q.kind = k;
-    q.key = key;
+    q.key = raw;
     q.dayBytes = dayBytes;
     q.monthBytes = monthBytes;
     q.action = action;
@@ -889,7 +913,8 @@ std::string Runtime::QuotasJson() const {
         items.push_back(std::move(x));
     }
     j["items"] = items;
-    return j.dump();
+    // 非法 UTF-8（客户端传来的坏字节）不能让它抛异常：否则 get_quotas 永远不回包。
+    return j.dump(-1, ' ', false, nlohmann::json::error_handler_t::replace);
 }
 
 std::string Runtime::SchedulesJson() const {
@@ -911,7 +936,7 @@ std::string Runtime::SchedulesJson() const {
         items.push_back(std::move(x));
     }
     j["items"] = items;
-    return j.dump();
+    return j.dump(-1, ' ', false, nlohmann::json::error_handler_t::replace);
 }
 
 bool Runtime::ReplaceSchedulesJson(const std::string& json, std::string* err) {

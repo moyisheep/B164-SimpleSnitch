@@ -76,6 +76,43 @@ constexpr std::size_t kMaxSchedules = 16;
 constexpr std::uint64_t kQuotaBytesMax = 1099511627776ull;  // 1 TiB
 constexpr std::size_t kMaxScheduleName = 63;
 
+// 按 UTF-8 码点边界截断，并把非法字节替换为 '?'。
+// 用户输入（规则名等）可能带坏字节或被按字节截断在字符中间，直接写进 JSON 会让 dump() 抛异常。
+inline void SanitizeUtf8(std::string& s, std::size_t maxBytes) {
+    std::string out;
+    out.reserve(s.size() < maxBytes ? s.size() : maxBytes);
+    std::size_t i = 0;
+    while (i < s.size() && out.size() < maxBytes) {
+        const unsigned char c = static_cast<unsigned char>(s[i]);
+        std::size_t len = 0;
+        if (c < 0x80) len = 1;
+        else if (c >= 0xC2 && c <= 0xDF) len = 2;
+        else if (c >= 0xE0 && c <= 0xEF) len = 3;
+        else if (c >= 0xF0 && c <= 0xF4) len = 4;
+        if (len == 0 || i + len > s.size()) {
+            out.push_back('?');
+            ++i;
+            continue;
+        }
+        bool ok = true;
+        for (std::size_t k = 1; k < len; ++k) {
+            if ((static_cast<unsigned char>(s[i + k]) & 0xC0) != 0x80) ok = false;
+        }
+        const unsigned char c1 = static_cast<unsigned char>(s[i + 1]);
+        if (ok && len == 3 && ((c == 0xE0 && c1 < 0xA0) || (c == 0xED && c1 >= 0xA0))) ok = false;  // 过长编码 / 代理区
+        if (ok && len == 4 && ((c == 0xF0 && c1 < 0x90) || (c == 0xF4 && c1 >= 0x90))) ok = false;
+        if (!ok) {
+            out.push_back('?');
+            ++i;
+            continue;
+        }
+        if (out.size() + len > maxBytes) break;  // 不在字符中间截断
+        out.append(s, i, len);
+        i += len;
+    }
+    s.swap(out);
+}
+
 struct Config {
     AppMode mode = AppMode::SilentAllow;  // 黑名单制：默认放行，只拦 Deny 规则
     FilterAction defaultFilter = FilterAction::Ask;
@@ -134,7 +171,7 @@ struct Config {
         }
         if (schedules.size() > kMaxSchedules) schedules.resize(kMaxSchedules);
         for (Schedule& s : schedules) {
-            if (s.name.size() > kMaxScheduleName) s.name.resize(kMaxScheduleName);
+            SanitizeUtf8(s.name, kMaxScheduleName);
             if (s.mode < 0 || s.mode > 4) s.mode = 1;
             s.daysMask &= 0x7Fu;
             if (s.startMin > 1439u) s.startMin = 1439u;

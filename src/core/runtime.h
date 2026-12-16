@@ -212,7 +212,8 @@ private:
     // ---- 流量配额运行态（与 cfg_.quotas 逐条对应；快照只读这里，不做 SQL）----
     struct QuotaSlot {
         int kind = 0;
-        std::string key;         // 应用=小写路径；目标=IP 文本
+        std::string key;         // 应用=小写路径；目标=IP 文本（匹配与索引用）
+        std::string origKey;     // 配置里的原始写法（下发 WFP appId 用，保留大小写）
         QuotaRuntimeState st;
     };
     std::vector<QuotaSlot> quotaSlots_;
@@ -228,6 +229,9 @@ private:
     int schedMode_ = -1;
     std::string schedName_;
     std::vector<char> schedHits_;              // 每条规则当前是否命中（与 cfg_.schedules 对应）
+    int schedHitIdx_ = -1;                     // 当前命中的第一条规则下标（-1=无）
+    bool schedSuspended_ = false;              // 用户在调度窗口内手动改过模式：本次窗口让位给用户
+    int schedSuspendedIdx_ = -1;               // 被挂起的规则下标
     std::uint32_t netEnv_ = kNetEnvUnknown;
     std::uint64_t schedTick_ = 0;
     std::function<std::uint32_t()> netEnvProbe_;

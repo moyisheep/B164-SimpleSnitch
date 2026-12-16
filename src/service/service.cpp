@@ -498,15 +498,15 @@ private:
                 reply("restore", ok, msg);
                 if (ok) pendingRules_ = rt->RulesJson();
             } else if (cmd == "app_detail") {
-                const int pv = j.value("period", static_cast<int>(rt->GetPeriod()));
+                const int pv = j.value("period", clientPeriod_);
                 const Period p = (pv >= 0 && pv < kPeriodCount) ? static_cast<Period>(pv) : Period::All;
                 replyJson(rt->AppDetailJson(j.value("ident", std::string()), p));
             } else if (cmd == "ip_detail") {
-                const int pv = j.value("period", static_cast<int>(rt->GetPeriod()));
+                const int pv = j.value("period", clientPeriod_);
                 const Period p = (pv >= 0 && pv < kPeriodCount) ? static_cast<Period>(pv) : Period::All;
                 replyJson(rt->IpDetailJson(j.value("ip", std::string()), p));
             } else if (cmd == "port_detail") {
-                const int pv = j.value("period", static_cast<int>(rt->GetPeriod()));
+                const int pv = j.value("period", clientPeriod_);
                 const Period p = (pv >= 0 && pv < kPeriodCount) ? static_cast<Period>(pv) : Period::All;
                 const int port = j.value("port", 0);
                 replyJson(rt->PortDetailJson(
@@ -537,7 +537,19 @@ private:
                 pendingReplies_.push_back(r.dump());
             }
         } catch (...) {
+            // 命令处理抛异常时也必须回包，否则界面侧按 req 等待的请求永远悬着。
             SSN_LOGW("bad pipe command");
+            int req = 0;
+            try {
+                req = nlohmann::json::parse(json).value("req", 0);
+            } catch (...) {
+            }
+            nlohmann::json r;
+            r["req"] = req;
+            r["kind"] = "error";
+            r["ok"] = false;
+            r["msg"] = "命令处理失败";
+            pendingReplies_.push_back(r.dump());
         }
     }
 

@@ -79,6 +79,7 @@ enum : int {
     kIdQuotaKind = 4653,   // +0 应用 +1 目标
     kIdQuotaAct = 4656,    // +0 静默拒绝 +1 仅告警
     kIdQuotaSave = 4658,
+    kIdQuotaEnable = 4661,  // 启用开关（切换）
     kIdQuotaDel = 4659,
     kIdQuotaCancel = 4660,
     // 定时/条件模式弹窗

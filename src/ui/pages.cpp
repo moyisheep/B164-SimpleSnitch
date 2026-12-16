@@ -1311,7 +1311,7 @@ void App::RenderApps(Painter& p, float x, float y, float w, float h) {
     float colX[13];
     int keys[12];
     cw[0] = nameW;
-    keys[0] = -1;  // 弹性列（名称）
+    keys[0] = 100;  // 弹性列（名称）：用独立键，才能拖拽与记忆宽度
     for (int i = 0; i < nc; ++i) {
         cw[i + 1] = cols[i].w;
         keys[i + 1] = cols[i].key;
@@ -1434,7 +1434,7 @@ void App::RenderApps(Painter& p, float x, float y, float w, float h) {
                 case 1: {
                     p.DrawTextRight(Font::Body, a.live > 0 ? std::to_string(a.live) : std::string("-"), rx, nty,
                                     a.live > 0 ? kAllow : kFaint);
-                    if (a.live > 0 && Hover(colX[c + 1], ry, cols[c].w, rowH - 2.0f)) {
+                    if (a.live > 0 && Hover(colX[c + 1], ry, cw[c + 1], rowH - 2.0f)) {
                         hand_ = true;
                         NoteHoverBrief(1, 0, a.path.empty() ? a.name : a.path, a.name + " · " + TR("连接数"));
                     }
@@ -1443,7 +1443,7 @@ void App::RenderApps(Painter& p, float x, float y, float w, float h) {
                 case 2: {
                     p.DrawTextRight(Font::Body, a.ips > 0 ? std::to_string(a.ips) : std::string("-"), rx, nty,
                                     a.ips > 0 ? dim : kFaint);
-                    if (a.ips > 0 && Hover(colX[c + 1], ry, cols[c].w, rowH - 2.0f)) {
+                    if (a.ips > 0 && Hover(colX[c + 1], ry, cw[c + 1], rowH - 2.0f)) {
                         hand_ = true;
                         NoteHoverBrief(1, 1, a.path.empty() ? a.name : a.path, a.name + " · " + TR("IP 数"));
                     }
@@ -1452,7 +1452,7 @@ void App::RenderApps(Painter& p, float x, float y, float w, float h) {
                 case 3: {
                     p.DrawTextRight(Font::Body, a.ports > 0 ? std::to_string(a.ports) : std::string("-"), rx, nty,
                                     a.ports > 0 ? dim : kFaint);
-                    if (a.ports > 0 && Hover(colX[c + 1], ry, cols[c].w, rowH - 2.0f)) {
+                    if (a.ports > 0 && Hover(colX[c + 1], ry, cw[c + 1], rowH - 2.0f)) {
                         hand_ = true;
                         NoteHoverBrief(1, 2, a.path.empty() ? a.name : a.path, a.name + " · " + TR("端口数"));
                     }
@@ -1473,7 +1473,7 @@ void App::RenderApps(Painter& p, float x, float y, float w, float h) {
                     else p.DrawTextRight(Font::Body, "-", rx, nty, kFaint);
                     break;
                 case 10:
-                    DrawSpark(p, colX[c + 1] + 4.0f, ry + 14.0f, cols[c].w - 16.0f, 18.0f, a.sparkRx, a.sparkTx,
+                    DrawSpark(p, colX[c + 1] + 4.0f, ry + 14.0f, cw[c + 1] - 16.0f, 18.0f, a.sparkRx, a.sparkTx,
                               SNAP_SPARK);
                     break;
                 default:
@@ -2006,7 +2006,7 @@ void App::RenderTargets(Painter& p, float x, float y, float w, float h) {
     float colX[12];
     int keys[11];
     cw[0] = nameW;
-    keys[0] = -1;  // 弹性列（域名 / IP）
+    keys[0] = 101;  // 弹性列（域名 / IP）：用独立键，才能拖拽与记忆宽度
     for (int i = 0; i < nc; ++i) {
         cw[i + 1] = cols[i].w;
         keys[i + 1] = cols[i].key;
@@ -2125,7 +2125,7 @@ void App::RenderTargets(Painter& p, float x, float y, float w, float h) {
                 case 3: {
                     p.DrawTextRight(Font::Body, a.apps > 0 ? std::to_string(a.apps) : std::string("-"), rx, nty,
                                     a.apps > 0 ? kDim : kFaint);
-                    if (a.apps > 0 && Hover(colX[c + 1], ry, cols[c].w, rowH - 2.0f)) {
+                    if (a.apps > 0 && Hover(colX[c + 1], ry, cw[c + 1], rowH - 2.0f)) {
                         hand_ = true;
                         NoteHoverBrief(2, 3, a.ip, main + " · " + TR("应用数"));
                     }
@@ -2134,7 +2134,7 @@ void App::RenderTargets(Painter& p, float x, float y, float w, float h) {
                 case 10: {
                     p.DrawTextRight(Font::Body, a.live > 0 ? std::to_string(a.live) : std::string("-"), rx, nty,
                                     a.live > 0 ? kAllow : kFaint);
-                    if (a.live > 0 && Hover(colX[c + 1], ry, cols[c].w, rowH - 2.0f)) {
+                    if (a.live > 0 && Hover(colX[c + 1], ry, cw[c + 1], rowH - 2.0f)) {
                         hand_ = true;
                         NoteHoverBrief(2, 0, a.ip, main + " · " + TR("连接数"));
                     }
@@ -2143,7 +2143,7 @@ void App::RenderTargets(Painter& p, float x, float y, float w, float h) {
                 case 11: {
                     p.DrawTextRight(Font::Body, a.portCount > 0 ? std::to_string(a.portCount) : std::string("-"), rx,
                                     nty, a.portCount > 0 ? kDim : kFaint);
-                    if (a.portCount > 0 && Hover(colX[c + 1], ry, cols[c].w, rowH - 2.0f)) {
+                    if (a.portCount > 0 && Hover(colX[c + 1], ry, cw[c + 1], rowH - 2.0f)) {
                         hand_ = true;
                         NoteHoverBrief(2, 2, a.ip, main + " · " + TR("端口数"));
                     }
