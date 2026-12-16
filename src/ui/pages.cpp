@@ -5039,6 +5039,23 @@ void App::RenderNetControl(Painter& p, float x, float y, float w, float h) {
                             std::to_string(netPolicies_.size()) + TR(" 条联网策略");
     p.DrawTextRight(Font::Small, p.Fit(Font::Small, sum, std::max(80.0f, cw - fieldW - rbW - 40.0f)),
                     x + cw - 4.0f, y + 10.0f, kFaint);
+    // 筛选分段：全部 / 运行中 / 已自定义 / 已阻止
+    {
+        static const char* const kFilter[4] = { "全部", "运行中", "已自定义", "已阻止" };
+        float fx = x;
+        for (int i = 0; i < 4; ++i) {
+            const float fw = p.TextWidth(Font::Small, TR(kFilter[i])) + 26.0f;
+            const bool sel = (netFilter_ == i);
+            const bool hit = Hover(fx, y + 44.0f, fw, 30.0f);
+            if (hit) hand_ = true;
+            if (Clickable(ui::kIdNetFilter + i, fx, y + 44.0f, fw, 30.0f)) netFilter_ = i;
+            p.FillRoundRect(fx, y + 44.0f, fw, 30.0f, 8.0f, sel ? kAccent : (hit ? kSurface2 : kCard));
+            if (!sel) p.StrokeRoundRect(fx, y + 44.0f, fw, 30.0f, 8.0f, 1.0f, hit ? kBorderHi : kBorder);
+            p.DrawTextCenter(Font::Small, TR(kFilter[i]), fx + fw * 0.5f,
+                             y + 44.0f + (30.0f - p.TextHeight(Font::Small)) * 0.5f, sel ? kOnAccent : kDim);
+            fx += fw + 8.0f;
+        }
+    }
 
     // 合并「已安装/运行程序」与「已有策略」（未安装但有策略的程序也要显示）
     struct Row {
@@ -5090,18 +5107,24 @@ void App::RenderNetControl(Painter& p, float x, float y, float w, float h) {
     view.reserve(rows.size());
     for (const Row& r : rows) {
         if (!netSearch_.empty() && !Contains(r.name, netSearch_) && !Contains(r.path, netSearch_)) continue;
+        if (netFilter_ == 1 && !r.running) continue;
+        if (netFilter_ == 2 && !r.hasPolicy) continue;
+        if (netFilter_ == 3 && (r.enabled && r.allowInternet && r.allowLan && r.ips.empty())) continue;
         view.push_back(&r);
     }
     std::sort(view.begin(), view.end(), [](const Row* a, const Row* b) {
         if (a->running != b->running) return a->running > b->running;
+        const bool ca = a->hasPolicy || !a->allowInternet || !a->allowLan || !a->enabled;
+        const bool cb = b->hasPolicy || !b->allowInternet || !b->allowLan || !b->enabled;
+        if (ca != cb) return ca > cb;
         return Lower(a->name) < Lower(b->name);
     });
 
     const float hdrH = 36.0f;
     const float rowH = 54.0f;
-    const float listTop = y + 48.0f;
+    const float listTop = y + 84.0f;
     const float contentH = hdrH + static_cast<float>(view.size()) * rowH + 14.0f;
-    const float viewH = std::max(80.0f, h - 48.0f);
+    const float viewH = std::max(80.0f, h - 84.0f);
     const float maxScroll = std::max(0.0f, contentH - viewH);
     if (Hover(x, listTop, cw, viewH)) netScroll_ -= in_.wheel * 52.0f;
     if (netScroll_ < 0.0f) netScroll_ = 0.0f;
@@ -5141,16 +5164,19 @@ void App::RenderNetControl(Painter& p, float x, float y, float w, float h) {
         p.DrawTextCenter(Font::Small, TR("正在加载已安装程序…"), x + cw * 0.5f, listTop + 120.0f, kFaint);
     } else if (view.empty()) {
         p.DrawTextCenter(Font::Small,
-                         netSearch_.empty() ? TR("没有可显示的程序") : TR("没有匹配的程序"),
+                         netSearch_.empty() && netFilter_ == 0 ? TR("没有可显示的程序") : TR("没有匹配的程序"),
                          x + cw * 0.5f, listTop + 120.0f, kFaint);
     }
     for (std::size_t i = 0; i < view.size(); ++i) {
         const Row& r = *view[i];
         const float ry = listTop + hdrH + static_cast<float>(i) * rowH - netScroll_;
         if (ry + rowH < listTop || ry > listTop + viewH) continue;
-        if (i % 2 == 1) p.FillRect(x + 1.0f, ry, cw - 2.0f, rowH, WithA(kSurface2, 70));
         const bool hit = Hover(x + 6.0f, ry, cw - 12.0f, rowH - 2.0f);
-        if (hit) p.FillRoundRect(x + 6.0f, ry, cw - 12.0f, rowH - 2.0f, 8.0f, kCardHover);
+        const bool customPolicy = r.hasPolicy || !r.enabled || !r.allowLan || !r.allowInternet || !r.ips.empty();
+        if (customPolicy) p.FillRoundRect(x + 6.0f, ry + 7.0f, 3.0f, rowH - 16.0f, 1.5f,
+                                         r.enabled ? kAccent : kDeny);
+        if (hit || (i % 2 == 1)) p.FillRoundRect(x + 6.0f, ry, cw - 12.0f, rowH - 2.0f, 8.0f,
+                                                 hit ? kCardHover : WithA(kSurface2, 70));
         const int idBase = ui::kIdNetRow + static_cast<int>(i) * 8;
         const float midY = ry + rowH * 0.5f - 1.0f;
         DrawStateCell(p, stateX, midY, r.running, "运行中", "未运行");
@@ -5463,20 +5489,31 @@ void App::RenderHistory(Painter& p, float x, float y, float w, float h) {
                              kFaint);
         } else {
             const std::time_t nowT = std::time(nullptr);
+            std::tm todayTm{};
+#ifdef _WIN32
+            localtime_s(&todayTm, &nowT);
+#else
+            localtime_r(&nowT, &todayTm);
+#endif
+            const int todayYmd = (todayTm.tm_year + 1900) * 10000 + (todayTm.tm_mon + 1) * 100 + todayTm.tm_mday;
             for (int i = 0; i < static_cast<int>(shown); ++i) {
                 const std::size_t idx = static_cast<std::size_t>(n - 1 - i);
                 const std::uint64_t rx = model_.histDailyRx[idx];
                 const std::uint64_t tx = model_.histDailyTx[idx];
                 const float ry = hy2 + 26.0f + static_cast<float>(i) * 30.0f;
-                const std::time_t dayT = nowT - static_cast<std::time_t>(i) * 86400;
+                // 使用历史库真实日期键，避免按索引倒推导致跨天/缺日标注错误。
+                const std::time_t dayT = idx < model_.histDailyDay.size() && model_.histDailyDay[idx] > 0
+                                              ? static_cast<std::time_t>(model_.histDailyDay[idx])
+                                              : nowT - static_cast<std::time_t>(i) * 86400;
                 std::tm tm{};
 #ifdef _WIN32
                 localtime_s(&tm, &dayT);
 #else
                 localtime_r(&dayT, &tm);
 #endif
+                const int ymd = (tm.tm_year + 1900) * 10000 + (tm.tm_mon + 1) * 100 + tm.tm_mday;
                 char dbuf[48];
-                if (i == 0) std::snprintf(dbuf, sizeof(dbuf), "%04d-%02d-%02d · 今天", tm.tm_year + 1900, tm.tm_mon + 1, tm.tm_mday);
+                if (ymd == todayYmd) std::snprintf(dbuf, sizeof(dbuf), "%04d-%02d-%02d · 今天", tm.tm_year + 1900, tm.tm_mon + 1, tm.tm_mday);
                 else std::snprintf(dbuf, sizeof(dbuf), "%04d-%02d-%02d", tm.tm_year + 1900, tm.tm_mon + 1, tm.tm_mday);
                 if (i % 2 == 1) p.FillRect(x + pad, ry - 2.0f, cw - pad * 2.0f, 28.0f, WithA(kSurface2, 70));
                 p.DrawText(Font::Body, p.Fit(Font::Body, dbuf, dateW - 12.0f), x + pad, ry, kText);

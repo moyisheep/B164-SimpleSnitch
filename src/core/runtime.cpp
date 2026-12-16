@@ -2672,6 +2672,7 @@ void Runtime::FillSnapshot(UiSnapshot* s, std::uint64_t now, Period period) {
             for (std::size_t i = 0; i < nd; ++i) {
                 s->histDailyRx[i] = dp[i].rx;
                 s->histDailyTx[i] = dp[i].tx;
+                s->histDailyDay[i] = HistoryDb::DayToUnix(dp[i].day);
             }
         }
     }

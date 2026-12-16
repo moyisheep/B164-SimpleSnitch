@@ -252,6 +252,7 @@ public:
     HistoryPerf TakePerf() const;
 
     static std::int64_t LocalDayKey(std::int64_t unixSec);
+    static std::int64_t DayToUnix(std::int64_t dayKey);
 
 private:
     struct Totals {

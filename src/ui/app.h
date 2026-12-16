@@ -174,6 +174,7 @@ private:
         std::uint32_t netEnv = 0;
         std::string schedName;
         std::vector<std::uint64_t> histDailyRx, histDailyTx;
+        std::vector<std::int64_t> histDailyDay;
         std::vector<float> histRx, histTx;
         std::vector<AppRow> apps;
         std::vector<IpRow> ips;
@@ -760,6 +761,7 @@ private:
     std::vector<NetAppRow> netApps_;
     std::vector<NetPolicyRow> netPolicies_;
     std::string netSearch_, netMsg_;
+    int netFilter_ = 0;  // 0 全部 1 运行中 2 已自定义 3 已阻止
     float netScroll_ = 0.0f;
     std::uint64_t netAppsTick_ = 0, netPoliciesTick_ = 0;
     int netReq_ = 0;

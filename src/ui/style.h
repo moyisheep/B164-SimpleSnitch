@@ -107,6 +107,7 @@ enum : int {
     // 联网控制页
     kIdNetSearch = 5100,
     kIdNetRefresh = 5101,
+    kIdNetFilter = 5130,     // +0 全部 +1 运行中 +2 已自定义 +3 已阻止
     kIdNetModal = 5110,
     kIdNetIpInput = 5111,
     kIdNetIpAllow = 5112,   // +0 拒绝 +1 放行

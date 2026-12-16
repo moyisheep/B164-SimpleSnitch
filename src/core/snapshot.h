@@ -7,7 +7,7 @@
 namespace ssn {
 
 constexpr std::uint32_t kSnapMagic = 0x53534E50u;  // 'SSNP'
-constexpr std::uint32_t kSnapVersion = 13u;
+constexpr std::uint32_t kSnapVersion = 14u;
 
 // 流量配额状态（按应用 / 按目标 IP 的日、月用量上限）。
 constexpr std::uint32_t kQuotaNone = 0;  // 未配置配额
@@ -182,6 +182,7 @@ struct UiSnapshot {
     std::uint32_t histDailyCount;
     std::uint64_t histDailyRx[30];  // 最近 30 天每日下行（从旧到新）
     std::uint64_t histDailyTx[30];
+    std::int64_t histDailyDay[30];  // 对应日期（本地零点 Unix 秒，用于正确标注日期）
     std::uint64_t weekRx;
     std::uint64_t weekTx;
     std::uint64_t monthRx;

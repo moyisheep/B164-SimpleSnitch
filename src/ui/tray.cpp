@@ -31,10 +31,20 @@ std::wstring W(const std::string& s) {
 }
 
 TrayIcon* g_tray = nullptr;  // 创建期单例：同一进程只有一个托盘宿主窗口
+HANDLE g_trayMutex = nullptr;  // 全局单托盘互斥：避免多实例/异常退出留下多个托盘图标
 
 }  // namespace
 
 bool TrayIcon::Create(HINSTANCE hinst, const char* tipUtf8, std::string* err) {
+    if (g_trayMutex == nullptr) {
+        g_trayMutex = CreateMutexW(nullptr, TRUE, L"Local\\SimpleSnitch_TrayIcon");
+        if (g_trayMutex != nullptr && GetLastError() == ERROR_ALREADY_EXISTS) {
+            CloseHandle(g_trayMutex);
+            g_trayMutex = nullptr;
+            if (err) *err = "已有托盘实例在运行";
+            return false;
+        }
+    }
     wnd_ = nullptr;
     uid_ = 0;
     silent_ = false;
@@ -101,6 +111,11 @@ void TrayIcon::Destroy() {
         icon_ = nullptr;
     }
     if (g_tray == this) g_tray = nullptr;
+    if (g_trayMutex != nullptr) {
+        ReleaseMutex(g_trayMutex);
+        CloseHandle(g_trayMutex);
+        g_trayMutex = nullptr;
+    }
 }
 
 void TrayIcon::SetTip(const std::string& tipUtf8) {

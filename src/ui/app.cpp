@@ -669,6 +669,7 @@ void App::FromSnapshot(const UiSnapshot& s) {
         const int dn = static_cast<int>(s.histDailyCount < 30 ? s.histDailyCount : 30);
         m.histDailyRx.assign(s.histDailyRx, s.histDailyRx + dn);
         m.histDailyTx.assign(s.histDailyTx, s.histDailyTx + dn);
+        m.histDailyDay.assign(s.histDailyDay, s.histDailyDay + dn);
     }
     const int hn = static_cast<int>(s.histCount < SNAP_HIST ? s.histCount : SNAP_HIST);
     m.histRx.assign(s.histRx, s.histRx + hn);

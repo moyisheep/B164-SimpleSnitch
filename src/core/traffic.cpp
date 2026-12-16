@@ -27,6 +27,28 @@ std::string LowerCopy(const std::string& s) {
     return out;
 }
 
+// 回环地址（127.0.0.0/8、::1、::ffff:127.x.x.x）：本机程序间通信同时产生
+// 发送与接收两条 ETW 事件，计入后会重复放大流量，统计时整体忽略。
+bool IsLoopbackAddr(const IpAddr& a) {
+    if (!a.v6) return a.b[0] == 127;
+    bool zero = true;
+    for (int i = 0; i < 15; ++i) {
+        if (a.b[i] != 0) {
+            zero = false;
+            break;
+        }
+    }
+    if (zero && a.b[15] == 1) return true;
+    bool mapped = true;
+    for (int i = 0; i < 10; ++i) {
+        if (a.b[i] != 0) {
+            mapped = false;
+            break;
+        }
+    }
+    return mapped && a.b[10] == 0xFF && a.b[11] == 0xFF && a.b[12] == 127;
+}
+
 class NullTrafficSource : public ITrafficSource {
 public:
     const char* Name() const override { return "none"; }
@@ -443,6 +465,7 @@ TrafficStore::PortEnt* TrafficStore::EnsurePort(std::uint16_t port, std::uint64_
 }
 
 void TrafficStore::Record(const TrafficDelta& d, std::uint64_t now) {
+    if (IsLoopbackAddr(d.raddr)) return;
     ProcEnt& pe = ProcOf(d.pid, now);
     AppEnt* a = EnsureAppForProc(pe, d.pid, now);
     IpEnt* ip = EnsureIp(d.raddr, now);
