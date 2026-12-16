@@ -35,6 +35,17 @@ constexpr std::uint64_t kDeniedMaxDelta = 1000;  // 单个判定周期内不可�
 constexpr std::uint64_t kBurstRate = 10ull * 1024 * 1024;
 constexpr std::uint64_t kBurstHoldMs = 3000;
 
+// 侧栏导航顺序：域名页（id 9）排在 IP 页之后，其余页面 id 保持不变（避免改动既有页面编号）。
+constexpr int kPageCount = 10;
+constexpr int kNavOrder[kPageCount] = { 0, 1, 2, 3, 9, 4, 5, 6, 7, 8 };
+
+int NavStep(int page, int dir) {
+    for (int i = 0; i < kPageCount; ++i) {
+        if (kNavOrder[i] == page) return kNavOrder[(i + dir + kPageCount) % kPageCount];
+    }
+    return kNavOrder[0];
+}
+
 std::wstring ToWide(const std::string& s) {
     if (s.empty()) return std::wstring();
     const int n = MultiByteToWideChar(CP_UTF8, 0, s.c_str(), static_cast<int>(s.size()), nullptr, 0);
@@ -723,6 +734,7 @@ void App::FromSnapshot(const UiSnapshot& s) {
     }
     model_ = std::move(m);
     SortModel();
+    RebuildDomains();
 }
 
 void App::RebuildIpGroups() {
@@ -779,6 +791,10 @@ void App::RebuildIpGroups() {
         if (r.apps > g.apps) g.apps = r.apps;
         if (r.portCount > g.portCount) g.portCount = r.portCount;
         if (r.lastTick > g.lastTick) g.lastTick = r.lastTick;
+        if (r.running) {
+            g.running = true;  // 组内任一 IP 有活动连接即视为活动中
+            if (g.liveApp.empty()) g.liveApp = r.liveApp;
+        }
         ++g.groupIps;
     }
     auto cmpv = [](auto x, auto y) { return (x < y) ? -1 : (x > y ? 1 : 0); };
@@ -803,6 +819,7 @@ void App::RebuildIpGroups() {
         case 9: cmp = cmpv(a.lastTick, b.lastTick); break;
         case 10: cmp = cmpv(a.live, b.live); break;
         case 11: cmp = cmpv(a.portCount, b.portCount); break;
+        case 12: cmp = cmpv(static_cast<int>(a.running), static_cast<int>(b.running)); break;
         default: cmp = cmpv(a.rx, b.rx); break;
         }
         return idesc ? (cmp > 0) : (cmp < 0);
@@ -852,6 +869,7 @@ void App::SortModel() {
         case 8: cmp = CmpNum(a.denied, b.denied); break;
         case 9: cmp = CmpNum(a.lastTick, b.lastTick); break;
         case 10: cmp = CmpNum(a.rxRate + a.txRate, b.rxRate + b.txRate); break;
+        case 11: cmp = CmpNum(static_cast<int>(a.running), static_cast<int>(b.running)); break;
         default: cmp = CmpNum(a.rx, b.rx); break;
         }
         return desc ? (cmp > 0) : (cmp < 0);
@@ -877,6 +895,7 @@ void App::SortModel() {
         case 9: cmp = CmpNum(a.lastTick, b.lastTick); break;
         case 10: cmp = CmpNum(a.live, b.live); break;
         case 11: cmp = CmpNum(a.portCount, b.portCount); break;
+        case 12: cmp = CmpNum(static_cast<int>(a.running), static_cast<int>(b.running)); break;
         default: cmp = CmpNum(a.rx, b.rx); break;
         }
         return idesc ? (cmp > 0) : (cmp < 0);
@@ -900,6 +919,127 @@ void App::SortModel() {
     });
     ++modelVersion_;  // 行顺序变化：各页视图缓存失效
     if (ipGroup_) RebuildIpGroups();
+}
+
+// 取域名的聚合键：mode 0 完整域名 1 主域名（顶级域名+1） 2 顶级域名；统一小写并去掉末尾根点。
+std::string App::DomainKey(const std::string& host, int mode) {
+    std::string h = host;
+    for (char& ch : h)
+        if (ch >= 'A' && ch <= 'Z') ch = static_cast<char>(ch - 'A' + 'a');
+    while (!h.empty() && h.back() == '.') h.pop_back();
+    if (mode == 0 || h.empty()) return h;
+    const std::size_t last = h.rfind('.');
+    if (last == std::string::npos) return h;  // 单标签（localhost 等）没有可聚合的后缀
+    if (mode == 2) return h.substr(last + 1);
+    const std::size_t prev = (last > 0) ? h.rfind('.', last - 1) : std::string::npos;
+    if (prev == std::string::npos) return h;  // 只有两级：example.com
+    // 常见两级公共后缀（com.cn / co.uk 等）主域名取三级，其余取两级。
+    static const char* const kTwoLevel[] = {
+        "com.cn", "net.cn", "org.cn", "gov.cn", "edu.cn", "ac.cn", "com.hk", "com.tw", "com.au",
+        "net.au", "org.au", "co.uk",  "org.uk", "ac.uk",  "gov.uk", "co.jp", "ne.jp",  "or.jp",
+        "co.kr",  "co.in",  "com.br", "com.sg", "com.mx", "com.ar", "com.tr", "co.nz",  "co.za",
+    };
+    const std::string tail2 = h.substr(prev + 1);
+    bool two = false;
+    for (const char* s : kTwoLevel) {
+        if (tail2 == s) {
+            two = true;
+            break;
+        }
+    }
+    if (!two) return h.substr(prev + 1);
+    const std::size_t prev2 = (prev > 0) ? h.rfind('.', prev - 1) : std::string::npos;
+    return prev2 == std::string::npos ? h : h.substr(prev2 + 1);
+}
+
+// 域名页聚合：把 model_.ips 按域名归并（流量累加、计数取最大、状态取任一活动）。
+void App::RebuildDomains() {
+    domains_.clear();
+    domUnresolved_ = 0;
+    ++modelVersion_;  // 域名行内容与顺序变化：域名页视图缓存失效
+    std::unordered_map<std::string, std::size_t> idx;
+    idx.reserve(model_.ips.size() * 2 + 8);
+    std::vector<std::uint64_t> mainBytes;  // 每组当前主 IP 自身的流量（不能用组累计值比较）
+    mainBytes.reserve(model_.ips.size());
+    for (const IpRow& r : model_.ips) {
+        const std::string key = DomainKey(r.host, domMode_);
+        if (key.empty()) {
+            ++domUnresolved_;  // 未解析域名的 IP 不参与域名聚合
+            continue;
+        }
+        const std::string full = DomainKey(r.host, 0);
+        auto it = idx.find(key);
+        if (it == idx.end()) {
+            DomainRow g;
+            g.domain = key;
+            g.mainIp = r.ip;
+            g.liveApp = r.liveApp;
+            g.running = r.running;
+            g.ips = 1;
+            g.hostCount = 1;
+            g.hostNames.push_back(full);
+            if (!r.ip.empty()) g.members.push_back(r.ip);
+            g.apps = r.apps;
+            g.ports = r.portCount;
+            g.live = r.live;
+            g.rx = r.rx;
+            g.tx = r.tx;
+            g.rxRate = r.rxRate;
+            g.txRate = r.txRate;
+            g.denied = r.denied;
+            g.lastTick = r.lastTick;
+            idx.emplace(key, domains_.size());
+            domains_.push_back(std::move(g));
+            mainBytes.push_back(r.rx + r.tx);
+            continue;
+        }
+        DomainRow& g = domains_[it->second];
+        if (r.rx + r.tx > mainBytes[it->second]) {
+            g.mainIp = r.ip;
+            mainBytes[it->second] = r.rx + r.tx;
+        }
+        if (!r.ip.empty()) g.members.push_back(r.ip);
+        if (std::find(g.hostNames.begin(), g.hostNames.end(), full) == g.hostNames.end()) {
+            g.hostNames.push_back(full);
+            ++g.hostCount;
+        }
+        ++g.ips;
+        g.rx += r.rx;
+        g.tx += r.tx;
+        g.rxRate += r.rxRate;
+        g.txRate += r.txRate;
+        g.denied += r.denied;
+        g.live += r.live;
+        if (r.apps > g.apps) g.apps = r.apps;
+        if (r.portCount > g.ports) g.ports = r.portCount;
+        if (r.lastTick > g.lastTick) g.lastTick = r.lastTick;
+        if (r.running) {
+            g.running = true;
+            if (g.liveApp.empty()) g.liveApp = r.liveApp;
+        }
+    }
+    const int c = domSortCol_;
+    const bool desc = domSortDesc_;
+    std::sort(domains_.begin(), domains_.end(), [c, desc](const DomainRow& a, const DomainRow& b) {
+        int cmp = 0;
+        switch (c) {
+        case 0: cmp = a.domain.compare(b.domain); break;
+        case 1: cmp = CmpNum(a.ips, b.ips); break;
+        case 2: cmp = CmpNum(a.hostCount, b.hostCount); break;
+        case 3: cmp = CmpNum(a.apps, b.apps); break;
+        case 4: cmp = CmpNum(a.ports, b.ports); break;
+        case 5: cmp = CmpNum(a.live, b.live); break;
+        case 7: cmp = CmpNum(a.tx, b.tx); break;
+        case 8: cmp = CmpNum(a.denied, b.denied); break;
+        case 9: cmp = CmpNum(a.lastTick, b.lastTick); break;
+        case 10: cmp = CmpNum(a.rxRate, b.rxRate); break;
+        case 11: cmp = CmpNum(a.txRate, b.txRate); break;
+        case 12: cmp = CmpNum(static_cast<int>(a.running), static_cast<int>(b.running)); break;
+        default: cmp = CmpNum(a.rx, b.rx); break;
+        }
+        if (cmp == 0) cmp = a.domain.compare(b.domain);
+        return desc ? (cmp > 0) : (cmp < 0);
+    });
 }
 
 void App::ApplyRulesText(const std::string& json) {
@@ -1028,16 +1168,20 @@ void App::LoadUiPrefs() {
             searchIps_ = j.value("searchIps", std::string());
             searchPorts_ = j.value("searchPorts", std::string());
             searchConns_ = j.value("searchConns", std::string());
-            appsSortCol_ = std::clamp(j.value("appsSortCol", appsSortCol_), 0, 10);
+            searchDomains_ = j.value("searchDomains", std::string());
+            appsSortCol_ = std::clamp(j.value("appsSortCol", appsSortCol_), 0, 11);
             appsSortDesc_ = j.value("appsSortDesc", appsSortDesc_);
-            ipsSortCol_ = std::clamp(j.value("ipsSortCol", ipsSortCol_), 0, 11);
+            ipsSortCol_ = std::clamp(j.value("ipsSortCol", ipsSortCol_), 0, 12);
             ipsSortDesc_ = j.value("ipsSortDesc", ipsSortDesc_);
             connsSortCol_ = std::clamp(j.value("connsSortCol", connsSortCol_), 0, 7);
             histCsvRange_ = j.value("histCsvRange", std::string());
             ipGroup_ = j.value("ipGroup", ipGroup_);
             connsSortDesc_ = j.value("connsSortDesc", connsSortDesc_);
-            portsSortCol_ = std::clamp(j.value("portsSortCol", portsSortCol_), 0, 8);
+            portsSortCol_ = std::clamp(j.value("portsSortCol", portsSortCol_), 0, 9);
             portsSortDesc_ = j.value("portsSortDesc", portsSortDesc_);
+            domMode_ = std::clamp(j.value("domMode", domMode_), 0, 2);
+            domSortCol_ = std::clamp(j.value("domSortCol", domSortCol_), 0, 12);
+            domSortDesc_ = j.value("domSortDesc", domSortDesc_);
             expScope_ = std::clamp(j.value("expScope", 0), 0, 3);
             onboarded_ = j.value("onboarded", false);
             // 列宽记忆：[排序键, 宽度] 数组；非法项忽略。
@@ -1056,6 +1200,7 @@ void App::LoadUiPrefs() {
             loadCols(j, "colIps", colIps_);
             loadCols(j, "colPorts", colPorts_);
             loadCols(j, "colConns", colConns_);
+            loadCols(j, "colDomains", colDomains_);
         } catch (...) {
         }
     }
@@ -1081,6 +1226,7 @@ void App::SaveUiPrefs() {
     j["searchIps"] = searchIps_;
     j["searchPorts"] = searchPorts_;
     j["searchConns"] = searchConns_;
+    j["searchDomains"] = searchDomains_;
     j["appsSortCol"] = appsSortCol_;
     j["appsSortDesc"] = appsSortDesc_;
     j["ipsSortCol"] = ipsSortCol_;
@@ -1091,6 +1237,9 @@ void App::SaveUiPrefs() {
     j["ipGroup"] = ipGroup_;
     j["portsSortCol"] = portsSortCol_;
     j["portsSortDesc"] = portsSortDesc_;
+    j["domMode"] = domMode_;
+    j["domSortCol"] = domSortCol_;
+    j["domSortDesc"] = domSortDesc_;
     j["expScope"] = expScope_;
     j["onboarded"] = onboarded_;
     {
@@ -1103,6 +1252,7 @@ void App::SaveUiPrefs() {
         j["colIps"] = dumpCols(colIps_);
         j["colPorts"] = dumpCols(colPorts_);
         j["colConns"] = dumpCols(colConns_);
+        j["colDomains"] = dumpCols(colDomains_);
     }
     std::string err;
     Store::AtomicWrite((std::filesystem::path(defaultRoot_) / "ui.json").string(), j.dump(2), &err);
@@ -1196,7 +1346,7 @@ void App::DoSetPeriod(int p) {
     if (p > 4) p = 4;
     if (p == period_) return;
     period_ = p;
-    appsScroll_ = ipsScroll_ = statsScroll_ = portsScroll_ = 0.0f;
+    appsScroll_ = ipsScroll_ = statsScroll_ = portsScroll_ = domainsScroll_ = 0.0f;
     briefCache_.clear();  // 悬浮简报按周期取数，换周期后旧缓存立即作废
     briefReq_ = 0;        // 在途的旧周期简报回包同样作废
     briefPendingKey_.clear();
@@ -1219,7 +1369,7 @@ void App::DoSetPeriod(int p) {
 
 void App::SwitchPage(int p) {
     if (p < 0) p = 0;
-    if (p > 8) p = 8;
+    if (p > 9) p = 9;
     if (p == page_ && detailKind_ == 0) return;
     page_ = p;
     detailKind_ = 0;
@@ -1622,6 +1772,24 @@ void App::DoDenyRule(const CtxTarget& t) {
     } else {
         return;
     }
+    // 去重：已有同动作、同方向、同匹配对象的规则时不再重复添加。
+    for (const Rule& e : uiRules_.Rules()) {
+        if (e.filter != r.filter || e.spec.direction != r.spec.direction) continue;
+        if (e.spec.procPattern != r.spec.procPattern) continue;
+        if (e.spec.netKind != r.spec.netKind || e.spec.netValue != r.spec.netValue) continue;
+        if (e.spec.ports.size() != r.spec.ports.size()) continue;
+        bool samePorts = true;
+        for (std::size_t i = 0; i < e.spec.ports.size(); ++i) {
+            if (e.spec.ports[i].lo != r.spec.ports[i].lo || e.spec.ports[i].hi != r.spec.ports[i].hi) {
+                samePorts = false;
+                break;
+            }
+        }
+        if (samePorts) {
+            Toast(TR("已存在相同规则"));
+            return;
+        }
+    }
     uiRules_.AddRule(r);
     ++rulesVersion_;  // 规则集变化：规则页冲突扫描缓存失效
     PushRules();
@@ -1665,6 +1833,24 @@ void App::DoAllowRule(const CtxTarget& t) {
         r.name = std::string(TR("允许端口")) + " · " + std::to_string(t.port);
     } else {
         return;
+    }
+    // 去重：已有同动作、同方向、同匹配对象的规则时不再重复添加。
+    for (const Rule& e : uiRules_.Rules()) {
+        if (e.filter != r.filter || e.spec.direction != r.spec.direction) continue;
+        if (e.spec.procPattern != r.spec.procPattern) continue;
+        if (e.spec.netKind != r.spec.netKind || e.spec.netValue != r.spec.netValue) continue;
+        if (e.spec.ports.size() != r.spec.ports.size()) continue;
+        bool samePorts = true;
+        for (std::size_t i = 0; i < e.spec.ports.size(); ++i) {
+            if (e.spec.ports[i].lo != r.spec.ports[i].lo || e.spec.ports[i].hi != r.spec.ports[i].hi) {
+                samePorts = false;
+                break;
+            }
+        }
+        if (samePorts) {
+            Toast(TR("已存在相同规则"));
+            return;
+        }
     }
     uiRules_.AddRule(r);
     ++rulesVersion_;  // 规则集变化：规则页冲突扫描缓存失效
@@ -2747,21 +2933,25 @@ void App::OnKey(int sdlKey, bool ctrl, bool shift) {
             return;
         }
         if (limitOpen_ || quotaOpen_ || schedOpen_ || modeOpen_ || ctxOpen_) return;
-        // 键盘导航：Tab / ←→ 切页，数字键 1-9 直达，Home/End/PageUp/PageDown 滚动当前列表。
+        // 键盘导航：Tab / ←→ 切页，数字键 1-9、0 直达，Home/End/PageUp/PageDown 滚动当前列表。
         if (sdlKey == SDLK_TAB) {
-            SwitchPage(shift ? (page_ + 8) % 9 : (page_ + 1) % 9);
+            SwitchPage(NavStep(page_, shift ? -1 : 1));
             return;
         }
         if (sdlKey == SDLK_RIGHT) {
-            SwitchPage((page_ + 1) % 9);
+            SwitchPage(NavStep(page_, 1));
             return;
         }
         if (sdlKey == SDLK_LEFT) {
-            SwitchPage((page_ + 8) % 9);
+            SwitchPage(NavStep(page_, -1));
             return;
         }
         if (sdlKey >= SDLK_1 && sdlKey <= SDLK_9) {
-            SwitchPage(sdlKey - SDLK_1);
+            SwitchPage(kNavOrder[sdlKey - SDLK_1]);
+            return;
+        }
+        if (sdlKey == SDLK_0) {
+            SwitchPage(kNavOrder[kPageCount - 1]);
             return;
         }
         float* sc = nullptr;
@@ -2773,6 +2963,7 @@ void App::OnKey(int sdlKey, bool ctrl, bool shift) {
         else if (page_ == 6) sc = &rulesScroll_;
         else if (page_ == 7) sc = &setScroll_;
         else if (page_ == 8) sc = &diagScroll_;
+        else if (page_ == 9) sc = &domainsScroll_;
         if (sc) {
             if (sdlKey == SDLK_HOME) *sc = 0.0f;
             else if (sdlKey == SDLK_END) *sc = 1000000.0f;
@@ -2992,10 +3183,7 @@ bool App::Clickable(int id, float x, float y, float w, float h) {
 float App::AnimHover(int id, bool hovered) {
     if (id == 0) return hovered ? 1.0f : 0.0f;
     const std::uint32_t h = (static_cast<std::uint32_t>(id) * 2654435761u) % static_cast<std::uint32_t>(kAnimSlots);
-    for (int i = 0; i < kAnimSlots; ++i) {
-        AnimSlot& s = anim_[(h + static_cast<std::uint32_t>(i)) % static_cast<std::uint32_t>(kAnimSlots)];
-        if (s.id != id && s.id != 0) continue;
-        s.id = id;
+    auto step = [this, hovered](AnimSlot& s) {
         if (hovered) {
             s.hover += animStep_;
             if (s.hover > 1.0f) s.hover = 1.0f;
@@ -3004,6 +3192,24 @@ float App::AnimHover(int id, bool hovered) {
             if (s.hover < 0.0f) s.hover = 0.0f;
         }
         return s.hover;
+    };
+    int idle = -1;  // 探测途中记下第一个已归零的槽位，表满时淘汰它，避免新控件拿不到过渡
+    for (int i = 0; i < kAnimSlots; ++i) {
+        const int si = static_cast<int>((h + static_cast<std::uint32_t>(i)) % static_cast<std::uint32_t>(kAnimSlots));
+        AnimSlot& s = anim_[si];
+        if (s.id == id) return step(s);
+        if (s.id == 0) {
+            s.id = id;
+            s.hover = 0.0f;
+            return step(s);
+        }
+        if (idle < 0 && s.hover <= 0.0f) idle = si;
+    }
+    if (idle >= 0) {
+        AnimSlot& s = anim_[idle];
+        s.id = id;
+        s.hover = 0.0f;
+        return step(s);
     }
     return hovered ? 1.0f : 0.0f;
 }
@@ -3172,6 +3378,14 @@ void App::DrawIcon(Painter& p, int which, float cx, float cy, Color c) {
         p.Line(cx + 1.0f, cy + 3.0f, cx + 2.4f, cy, 1.4f, c);
         p.Line(cx + 2.4f, cy, cx + 4.6f, cy, 1.4f, c);
         break;
+    case 9:
+        // 域名：地球仪（经线 + 赤道 + 两条纬线）
+        p.Ring(cx, cy, 7.2f, 1.4f, c);
+        p.StrokeRoundRect(cx - 3.2f, cy - 7.0f, 6.4f, 14.0f, 3.2f, 1.2f, c);
+        p.Line(cx - 6.6f, cy, cx + 6.6f, cy, 1.2f, c);
+        p.Line(cx - 5.2f, cy - 3.6f, cx + 5.2f, cy - 3.6f, 1.1f, c);
+        p.Line(cx - 5.2f, cy + 3.6f, cx + 5.2f, cy + 3.6f, 1.1f, c);
+        break;
     default:
         for (int i = 0; i < 3; ++i) {
             const float y = cy - 5.0f + i * 5.0f;
@@ -3209,17 +3423,19 @@ void App::RenderSidebar(Painter& p, float w, float h) {
     p.DrawText(Font::Medium, "SimpleSnitch", 60.0f, 22.0f, kText);
     p.DrawText(Font::Small, p.Fit(Font::Small, TR("流量与连接监视器"), ui::kSidebarW - 68.0f), 60.0f, 42.0f, kFaint);
 
-    static const char* const kNav[9] = { "概览", "统计", "应用", "IP", "端口", "连接", "规则", "设置", "诊断" };
-    for (int i = 0; i < 9; ++i) {
+    static const char* const kNav[kPageCount] = { "概览", "统计", "应用", "IP",  "端口",
+                                                  "连接", "规则", "设置", "诊断", "域名" };
+    for (int i = 0; i < kPageCount; ++i) {
+        const int pg = kNavOrder[i];
         const float y = 90.0f + i * 44.0f;
         const float x = 12.0f, ww = ui::kSidebarW - 24.0f, hh = 38.0f;
         // 先处理点击再取 active：点击当帧就切页并立即高亮，不等下一次重绘。
         if (Clickable(ui::kIdNav + i, x, y, ww, hh)) {
-            SwitchPage(i);
+            SwitchPage(pg);
         }
         const bool hit = Hover(x, y, ww, hh);
         // 鼠标按下当帧即高亮目标项，松开时完成切页，避免"点了没反应"的迟滞感。
-        const bool active = (page_ == i) || (in_.mouseDown && hit && pressId_ == ui::kIdNav + i);
+        const bool active = (page_ == pg) || (in_.mouseDown && hit && pressId_ == ui::kIdNav + i);
         if (active) {
             p.FillRoundRect(x, y, ww, hh, 9.0f, kSurface2);
             p.FillRoundRect(x, y + 10.0f, 3.0f, 18.0f, 1.5f, kAccent);
@@ -3227,9 +3443,9 @@ void App::RenderSidebar(Painter& p, float w, float h) {
             p.FillRoundRect(x, y, ww, hh, 9.0f, kCard);
         }
         const Color fg = active ? kText : (hit ? kText : kDim);
-        DrawIcon(p, i, x + 24.0f, y + hh * 0.5f, active ? kAccent : fg);
+        DrawIcon(p, pg, x + 24.0f, y + hh * 0.5f, active ? kAccent : fg);
         const float ty = y + (hh - p.TextHeight(Font::Medium)) * 0.5f;
-        p.DrawText(Font::Medium, TR(kNav[i]), x + 44.0f, ty, fg);
+        p.DrawText(Font::Medium, TR(kNav[pg]), x + 44.0f, ty, fg);
     }
 
     const float by = h - 84.0f;
@@ -3251,8 +3467,9 @@ void App::RenderSidebar(Painter& p, float w, float h) {
 
 void App::RenderHeader(Painter& p, float x, float w, float h) {
     (void)h;
-    static const char* const kTitle[9] = { "概览", "统计", "应用", "IP", "端口", "连接", "规则", "设置", "诊断" };
-    static const char* const kSub[9] = {
+    static const char* const kTitle[kPageCount] = { "概览", "统计", "应用", "IP",  "端口",
+                                                    "连接", "规则", "设置", "诊断", "域名" };
+    static const char* const kSub[kPageCount] = {
         "实时流量、速率与连接概况",
         "协议、端口与流量构成分析",
         "按应用统计的收发流量、端口与连接",
@@ -3262,8 +3479,9 @@ void App::RenderHeader(Painter& p, float x, float w, float h) {
         "放行与拦截规则",
         "后台服务、流量解析、启动项与规则导入导出",
         "运行自检、后端/采集/历史库状态与数据路径",
+        "按完整域名 / 主域名 / 顶级域名聚合的流量与 IP",
     };
-    const int tipPage = (page_ >= 0 && page_ <= 8) ? page_ : 7;
+    const int tipPage = (page_ >= 0 && page_ < kPageCount) ? page_ : 7;
     p.DrawText(Font::Title, TR(kTitle[tipPage]), x, 20.0f, kText);
     p.DrawText(Font::Small, TR(kSub[tipPage]), x, 50.0f, kFaint);
     // 定时/条件模式接管提示：当前模式由某条规则覆盖时在标题下明确标出。
@@ -3458,6 +3676,7 @@ void App::Render(Painter* p, float w, float h) {
     case 6: RenderRules(*p, x0, contentY_, cw, ch); break;
     case 7: RenderSettings(*p, x0, contentY_, cw, ch); break;
     case 8: RenderDiagnostics(*p, x0, contentY_, cw, ch); break;
+    case 9: RenderDomains(*p, x0, contentY_, cw, ch); break;
     default: RenderSettings(*p, x0, contentY_, cw, ch); break;
     }
 
@@ -4040,6 +4259,7 @@ std::vector<App::PaletteItem> App::PaletteItems() const {
     cmd(TR("打开统计页"), "Stats", "page:1");
     cmd(TR("打开应用页"), "Apps", "page:2");
     cmd(TR("打开目标页"), "Targets", "page:3");
+    cmd(TR("打开域名页"), "Domains", "page:9");
     cmd(TR("打开端口页"), "Ports", "page:4");
     cmd(TR("打开连接页"), "Connections", "page:5");
     cmd(TR("打开规则页"), "Rules", "page:6");

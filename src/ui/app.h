@@ -18,6 +18,16 @@
 
 namespace ssn {
 
+// 表格列描述（主页列表与详情页子列表共用同一套表头）：
+// 标题、宽度、右对齐、排序键、首次点击是否降序（数值列默认降序，文本列默认升序）。
+struct ColDef {
+    const char* title;
+    float w;
+    bool right;
+    int key;
+    bool desc = false;
+};
+
 // 纯 SDL3 界面装配层：数据来自后台服务（管道快照）或本机 Runtime，渲染全走 Painter 自绘。
 class App {
 public:
@@ -99,6 +109,17 @@ private:
         std::uint32_t ips = 0, live = 0;
         bool running = false;  // 当前是否有活动连接
         std::uint64_t tx = 0, rx = 0, tcpBytes = 0, udpBytes = 0, denied = 0, lastTick = 0;
+    };
+    // 域名页行：按完整域名 / 主域名 / 顶级域名聚合（由 model_.ips 归并而来）。
+    struct DomainRow {
+        std::string domain;   // 聚合键（展示名）
+        std::string mainIp;   // 组内流量最大的 IP（点击跳转详情用）
+        std::string liveApp;  // 组内任一有活动连接的应用名
+        std::vector<std::string> members;  // 组内全部 IP（搜索用）
+        std::vector<std::string> hostNames;  // 组内全部完整域名（去重；搜索用）
+        std::uint32_t ips = 0, hostCount = 0, apps = 0, ports = 0, live = 0;
+        bool running = false;
+        std::uint64_t tx = 0, rx = 0, txRate = 0, rxRate = 0, denied = 0, lastTick = 0;
     };
     struct ConnItem {
         std::string name, raddr, laddr;
@@ -348,6 +369,10 @@ private:
     void FromSnapshot(const UiSnapshot& s);
     void SortModel();
     void RebuildIpGroups();
+    // 域名页：按当前聚合粒度（完整域名 / 主域名 / 顶级域名）归并 model_.ips。
+    void RebuildDomains();
+    // 取域名的聚合键：mode 0 完整域名 1 主域名（顶级域名+1） 2 顶级域名。
+    static std::string DomainKey(const std::string& host, int mode);
     static std::uint64_t ConnIdent(const ConnItem& c);
     void ApplyRulesText(const std::string& json);
     void PushRules();
@@ -440,6 +465,7 @@ private:
     void RenderIpDetail(Painter& p, float x, float y, float w, float h);
     void RenderPorts(Painter& p, float x, float y, float w, float h);
     void RenderPortDetail(Painter& p, float x, float y, float w, float h);
+    void RenderDomains(Painter& p, float x, float y, float w, float h);
     void RenderConnections(Painter& p, float x, float y, float w, float h);
     void RenderRules(Painter& p, float x, float y, float w, float h);
     void RenderSettings(Painter& p, float x, float y, float w, float h);
@@ -452,6 +478,12 @@ private:
     void DrawQuotaCell(Painter& p, float x, float y, float w, float h, std::uint64_t usedDay,
                        std::uint64_t limDay, std::uint64_t usedMonth, std::uint64_t limMonth,
                        std::uint32_t state, std::uint32_t hits);
+    // 统一表头（主页列表与详情页子列表共用）：同样的高度、字体、排序箭头与分隔线。
+    // colX/cw 长度 n+1/n；x0/innerW 决定分隔线范围；y 为表头区域顶部。
+    // sortCol/sortDesc 为空时只画标题（不可点击排序）；colDrag 为真时吞掉本帧点击（正在拖分隔线）。
+    // 返回本帧是否有点击改变了排序（调用方据此重排数据）。
+    bool DrawTableHeader(Painter& p, const ColDef* cols, int n, const float* colX, const float* cw, float x0,
+                         float innerW, float y, int idBase, int* sortCol, bool* sortDesc, bool colDrag);
     // 控件 hover 过渡进度（0..1，120ms 线性）；固定容量表，仅当前可见控件参与更新。
     float AnimHover(int id, bool hovered);
     void RenderOnboarding(Painter& p, float w, float h);
@@ -502,6 +534,7 @@ private:
     void EnsureIpsView();
     void EnsurePortsView();
     void EnsureConnsView();
+    void EnsureDomainsView();
     void EnsureRuleConflicts();
 
     // ---- 状态 ----
@@ -547,7 +580,7 @@ private:
     std::string bannerText_;
     bool bannerGood_ = false;
 
-    std::string searchApps_, searchIps_, searchConns_, searchPorts_;
+    std::string searchApps_, searchIps_, searchConns_, searchPorts_, searchDomains_;
     // 视图缓存：modelVersion_ 在 FromSnapshot / SortModel / RebuildIpGroups 等改变行数据或顺序时自增，
     // fadingVersion_ 在 fadingConns_ 增删时自增，rulesVersion_ 在 uiRules_ 变更时自增。
     std::uint64_t modelVersion_ = 0;
@@ -562,8 +595,21 @@ private:
     std::vector<const IpRow*> ipView_;
     std::uint64_t ipViewVer_ = ~0ull;
     std::string ipViewSearch_, ipViewInc_, ipViewExc_;
+    std::string ipViewDomain_;  // 域名页跳转带过来的域名筛选（精确后缀匹配）
     bool ipViewGroup_ = false;
     std::size_t ipViewResolved_ = 0;
+    // 从域名页跳转时按域名筛选 IP 页（host 等于该域名或以「.域名」结尾）。
+    std::string ipDomainFilter_;
+    // 域名页（聚合行由 RebuildDomains 生成，这里只缓存过滤后的行指针）
+    std::vector<DomainRow> domains_;
+    std::vector<const DomainRow*> domView_;
+    std::uint64_t domViewVer_ = ~0ull;
+    std::string domViewSearch_;
+    int domMode_ = 1;  // 0 完整域名 1 主域名 2 顶级域名
+    int domSortCol_ = 6;
+    bool domSortDesc_ = true;
+    float domainsScroll_ = 0.0f;
+    std::size_t domUnresolved_ = 0;  // 未解析域名、不参与聚合的 IP 数
     // 端口页（过滤 + 排序都在视图上做）
     std::vector<const PortRow*> portView_;
     std::uint64_t portViewVer_ = ~0ull;
@@ -643,7 +689,7 @@ private:
     bool schedEnabled_ = true;
     std::string schedNameBuf_, schedStartBuf_, schedEndBuf_;
     // 列宽记忆 + 拖拽状态
-    ColWidthTable colApps_, colIps_, colPorts_, colConns_;
+    ColWidthTable colApps_, colIps_, colPorts_, colConns_, colDomains_;
     int dragTable_ = 0;
     int dragKey_ = -1;
     float dragStartX_ = 0.0f, dragStartW_ = 0.0f;
@@ -671,14 +717,16 @@ private:
     std::string serviceVersion_;  // 服务端通过 hello 握手报告的版本
     int serviceProto_ = 0;
 
-    // 详情页卡片排序（应用详情：IP/端口；目标详情：应用/端口）
-    int appDetIpCol_ = 2;
+    // 详情页卡片排序（列键与各卡片表头一致）
+    // 应用详情：目标卡 0 状态 1 IP 2 域名 3 端口 4 接收 5 发送 6 拒绝；端口卡 0 状态 1 端口 2 服务 3 流量
+    int appDetIpCol_ = 4;
     bool appDetIpDesc_ = true;
-    int appDetPortCol_ = 2;
+    int appDetPortCol_ = 3;
     bool appDetPortDesc_ = true;
+    // 目标详情：应用卡 0 状态 1 名称 2 接收 3 发送 4 拒绝；端口卡 0 状态 1 端口 2 服务 3 流量
     int ipDetAppCol_ = 2;
     bool ipDetAppDesc_ = true;
-    int ipDetPortCol_ = 2;
+    int ipDetPortCol_ = 3;
     bool ipDetPortDesc_ = true;
 
     // 命令面板（Ctrl+K）
@@ -764,11 +812,13 @@ private:
     IpDetailData ipDetail_;
     PortDetailData portDetail_;
     float portDetailScroll_ = 0.0f;
-    int portDetAppCol_ = 1;
+    // 端口详情：应用卡 0 状态 1 名称 2 流量；目标卡 0 状态 1 IP 2 域名 3 流量；
+    // 连接卡 0 应用 1 PID 2 协议 3 远程地址 4 远程端口 5 本地端口 6 状态
+    int portDetAppCol_ = 2;
     bool portDetAppDesc_ = true;
-    int portDetIpCol_ = 1;
+    int portDetIpCol_ = 3;
     bool portDetIpDesc_ = true;
-    int portDetConnCol_ = 1;
+    int portDetConnCol_ = 3;
     bool portDetConnDesc_ = true;
     // 刚消失的连接保留短时间做淡出（线性衰减，最多 128 条）
     std::vector<FadingConn> fadingConns_;

@@ -39,9 +39,11 @@ enum : int {
     kIdRecentFilter = 309,
     kIdSearchPorts = 308,
     kIdCsvDir = 310,
+    kIdSearchDomains = 311,
     kIdAppHdr = 600,
     kIdIpHdr = 620,
     kIdPortHdr = 640,
+    kIdDomHdr = 660,
     kIdPromptRange = 700,
     kIdPromptAllow = 710,
     kIdPromptDeny = 711,
@@ -52,24 +54,31 @@ enum : int {
     kIdPeriodIps = 4510,
     kIdPeriodStats = 4520,
     kIdPeriodPorts = 4525,
+    kIdPeriodDomains = 4535,
     // 限速弹窗
     kIdLimitRx = 4530,
     kIdLimitTx = 4531,
     kIdLimitSave = 4532,
     kIdLimitClear = 4533,
     kIdLimitCancel = 4534,
-    // 详情页卡片排序表头（应用详情：IP 卡 6 列 4540..4545，端口卡 3 列 + 标题 4546..4549；
-    // 目标详情：应用卡 5 列 4550..4554，端口卡 3 列 + 标题 4555..4558）
+    // 详情页卡片排序表头（应用详情：IP 卡 7 列 4540..4546，端口卡 3 列 4547..4549；
+    // 目标详情：应用卡 5 列 4550..4554，端口卡 3 列 4555..4557；
+    // 端口详情：应用卡 3 列 4700..4702，目标卡 4 列 4703..4706，连接卡 7 列 4707..4713）
     kIdAppDetIpHdr = 4540,
-    kIdAppDetPortHdr = 4546,
-    kIdIpDetAppHdr = 4550,
-    kIdIpDetPortHdr = 4555,
+    kIdAppDetPortHdr = 4547,
+    kIdIpDetAppHdr = 4551,
+    kIdIpDetPortHdr = 4556,
+    kIdPortDetAppHdr = 4700,
+    kIdPortDetIpHdr = 4703,
+    kIdPortDetConnHdr = 4707,
     // 右键菜单项（按顺序递增）
     kIdCtxMenu = 4600,
     // 行筛选清除按钮
     kIdFilterClear = 4570,
     kIdHistRange = 4571,
     kIdIpGroup = 4572,
+    kIdDomMode = 4573,     // +0 完整域名 +1 主域名 +2 顶级域名
+    kIdDomFilterClear = 4576,
     // 命令面板（Ctrl+K）
     kIdPalette = 4580,
     // 流量配额弹窗

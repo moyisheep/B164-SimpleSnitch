@@ -124,13 +124,7 @@ std::string FmtDuration(std::uint32_t sec) {
     return std::to_string(h / 24) + "d" + std::to_string(h % 24) + "h";
 }
 
-// 表格列描述：宽度、是否右对齐、排序键。
-struct ColDef {
-    const char* title;
-    float w;
-    bool right;
-    int key;
-};
+// 表格列描述见 app.h 的 ColDef（主页列表与详情页子列表共用同一套表头）。
 
 std::string PeriodLabel(int p) {
     static const char* const k[5] = { "今日", "本周", "本月", "本年", "全部" };
@@ -147,6 +141,30 @@ void DrawActiveDot(Painter& p, float cx, float cy, bool active) {
     } else {
         p.FillCircle(cx, cy, 2.6f, WithA(kFaint, 130));
     }
+}
+
+// 表头高度（主页列表与详情页子列表共用，保证两处标题栏完全一致）。
+constexpr float kTableHeaderH = 38.0f;
+// 详情页卡片标题区高度：卡片标题 + 右侧说明占位，其下接统一表头。
+constexpr float kSubTitleH = 30.0f;
+
+// 状态单元格：圆点 + 文本（主页与详情页子列表共用）。cy 为行的垂直中心。
+void DrawStateCell(Painter& p, float x, float cy, bool active, const char* onText, const char* offText) {
+    DrawActiveDot(p, x + 7.0f, cy, active);
+    p.DrawText(Font::Small, TR(active ? onText : offText), x + 16.0f,
+               cy - p.TextHeight(Font::Small) * 0.5f, active ? kAllow : kFaint);
+}
+
+// 按列定义计算列宽与列起点：flex 为弹性列下标（<0 表示没有弹性列）。
+void LayoutCols(const ColDef* cols, int n, float x0, float inner, int flex, float* cw, float* colX) {
+    float fixed = 0.0f;
+    for (int i = 0; i < n; ++i) {
+        cw[i] = cols[i].w;
+        if (i != flex) fixed += cols[i].w;
+    }
+    if (flex >= 0 && flex < n) cw[flex] = std::max(cols[flex].w, inner - fixed);
+    colX[0] = x0;
+    for (int i = 0; i < n; ++i) colX[i + 1] = colX[i] + cw[i];
 }
 
 template <typename T>
@@ -202,6 +220,18 @@ bool TermsMatch(const std::string& a, const std::string& b, const std::string& i
         if (TermContains(a, t) || TermContains(b, t)) return true;
     }
     return false;
+}
+
+// host 是否属于某个域名（等于该域名或以「.域名」结尾，大小写不敏感）。
+bool HostUnderDomain(const std::string& host, const std::string& domain) {
+    if (domain.empty()) return true;
+    if (host.size() < domain.size()) return false;
+    auto low = [](char c) -> char { return (c >= 'A' && c <= 'Z') ? static_cast<char>(c - 'A' + 'a') : c; };
+    const std::size_t off = host.size() - domain.size();
+    for (std::size_t i = 0; i < domain.size(); ++i) {
+        if (low(host[off + i]) != low(domain[i])) return false;
+    }
+    return off == 0 || host[off - 1] == '.';
 }
 
 // 规则能否在默认黑名单模式下直接落成 WFP BLOCK filter（判定与 Runtime::PushDenyRules 保持一致）。
@@ -1008,6 +1038,33 @@ void App::RenderStats(Painter& p, float x, float y, float w, float h) {
     Scrollbar(p, x + w - 9.0f, y, h, total, h, statsScroll_);
 }
 
+// 统一表头：主页列表与详情页子列表共用（高度、字体、排序箭头、分隔线完全一致）。
+bool App::DrawTableHeader(Painter& p, const ColDef* cols, int n, const float* colX, const float* cw, float x0,
+                          float innerW, float y, int idBase, int* sortCol, bool* sortDesc, bool colDrag) {
+    bool changed = false;
+    for (int i = 0; i < n; ++i) {
+        const int key = cols[i].key;
+        if (sortCol != nullptr && sortDesc != nullptr && !colDrag &&
+            Clickable(idBase + i, colX[i], y + 4.0f, cw[i] - 6.0f, kTableHeaderH - 8.0f)) {
+            if (*sortCol == key) {
+                *sortDesc = !*sortDesc;
+            } else {
+                *sortCol = key;
+                *sortDesc = cols[i].desc;
+            }
+            changed = true;
+        }
+        const bool active = (sortCol != nullptr && *sortCol == key);
+        std::string lab = TR(cols[i].title);
+        if (active) lab += *sortDesc ? " ↓" : " ↑";
+        const Color c = active ? kText : kDim;
+        if (cols[i].right) p.DrawTextRight(Font::Small, lab, colX[i + 1] - 10.0f, y + 12.0f, c);
+        else p.DrawText(Font::Small, lab, colX[i] + 6.0f, y + 12.0f, c);
+    }
+    p.FillRect(x0, y + kTableHeaderH, innerW, 1.0f, WithA(kBorder, 180));
+    return changed;
+}
+
 // ================= 视图缓存（过滤 / 排序结果按脏键复用） =================
 // 键 = model 版本号（FromSnapshot / SortModel / RebuildIpGroups 自增）+ 搜索词 + 筛选词 + 排序列与方向。
 // 只有键变化才重算；否则直接复用上一次的结果，避免每帧对 512/128 行做全量过滤、排序与字符串构造。
@@ -1041,7 +1098,7 @@ void App::EnsureAppsView() {
 
 void App::EnsureIpsView() {
     if (ipViewVer_ == modelVersion_ && ipViewSearch_ == searchIps_ && ipViewInc_ == ipFilterInc_ &&
-        ipViewExc_ == ipFilterExc_ && ipViewGroup_ == ipGroup_) {
+        ipViewExc_ == ipFilterExc_ && ipViewGroup_ == ipGroup_ && ipViewDomain_ == ipDomainFilter_) {
         return;
     }
     ipViewVer_ = modelVersion_;
@@ -1049,6 +1106,7 @@ void App::EnsureIpsView() {
     ipViewInc_ = ipFilterInc_;
     ipViewExc_ = ipFilterExc_;
     ipViewGroup_ = ipGroup_;
+    ipViewDomain_ = ipDomainFilter_;
     const bool filterOn = !ipFilterInc_.empty() || !ipFilterExc_.empty();
     const bool noSearch = searchIps_.empty();
     const std::vector<IpRow>& baseRows = ipGroup_ ? ipGroups_ : model_.ips;
@@ -1067,6 +1125,8 @@ void App::EnsureIpsView() {
             }
         }
         if (!base) continue;
+        // 域名页跳转带过来的域名筛选：只保留属于该域名的行。
+        if (!ipDomainFilter_.empty() && !HostUnderDomain(a.host, ipDomainFilter_)) continue;
         if (filterOn) {
             // 排除条件对整组生效；包含条件命中组内任一 IP 即可（支持聚合视图下按次级 IP 筛选）。
             if (!ipFilterExc_.empty()) {
@@ -1139,6 +1199,7 @@ void App::EnsurePortsView() {
         case 5: cmp = CmpVal(a->denied, b->denied); break;
         case 7: cmp = CmpVal(a->live, b->live); break;
         case 8: cmp = CmpVal(a->ips, b->ips); break;
+        case 9: cmp = CmpVal(static_cast<int>(a->running), static_cast<int>(b->running)); break;
         default: cmp = CmpVal(a->lastTick, b->lastTick); break;
         }
         if (cmp == 0) cmp = CmpVal(a->port, b->port);
@@ -1182,6 +1243,30 @@ void App::EnsureConnsView() {
                 connFadingView_.push_back(&f);
             }
         }
+    }
+}
+
+void App::EnsureDomainsView() {
+    if (domViewVer_ == modelVersion_ && domViewSearch_ == searchDomains_) return;
+    domViewVer_ = modelVersion_;
+    domViewSearch_ = searchDomains_;
+    const bool noSearch = searchDomains_.empty();
+    domView_.clear();
+    domView_.reserve(domains_.size());
+    for (const DomainRow& d : domains_) {
+        if (!noSearch) {
+            bool hit = TermContains(d.domain, searchDomains_) || TermContains(d.mainIp, searchDomains_);
+            for (const std::string& h : d.hostNames) {
+                if (hit) break;
+                hit = TermContains(h, searchDomains_);
+            }
+            for (const std::string& m : d.members) {
+                if (hit) break;
+                hit = TermContains(m, searchDomains_);
+            }
+            if (!hit) continue;
+        }
+        domView_.push_back(&d);
     }
 }
 
@@ -1280,25 +1365,30 @@ void App::RenderApps(Painter& p, float x, float y, float w, float h) {
     const float padX = 18.0f;
     const float inner = w - padX * 2.0f;
     const ColDef core[6] = {
-        { "下行速率", 78.0f, true, 4 }, { "上行速率", 78.0f, true, 5 }, { "接收", 72.0f, true, 6 },
-        { "发送", 72.0f, true, 7 },     { "趋势", 70.0f, false, 10 },  { "最近", 60.0f, true, 9 },
+        { "下行速率", 78.0f, true, 4, true }, { "上行速率", 78.0f, true, 5, true }, { "接收", 72.0f, true, 6, true },
+        { "发送", 72.0f, true, 7, true },     { "趋势", 70.0f, false, 10, true },  { "最近", 60.0f, true, 9, true },
     };
     const ColDef opt[4] = {
-        { "连接数", 50.0f, true, 1 }, { "IP 数", 46.0f, true, 2 },
-        { "拒绝", 50.0f, true, 8 }, { "端口数", 52.0f, true, 3 },
+        { "连接数", 50.0f, true, 1, true }, { "IP 数", 46.0f, true, 2, true },
+        { "拒绝", 50.0f, true, 8, true }, { "端口数", 52.0f, true, 3, true },
     };
-    float fixed = 0.0f;
+    // 固定前缀列：状态（运行中 / 已退出）+ 名称（弹性列）。
+    const ColDef colState = { "状态", 64.0f, false, 11, true };
+    const ColDef colName = { "名称", 165.0f, false, 0, false };
+    float fixed = colState.w;
     for (const ColDef& c : core) fixed += c.w;
     bool inc[4] = { false, false, false, false };
-    const float kMinName = 165.0f;
+    const float kMinName = colName.w;
     for (int i = 0; i < 4; ++i) {
         if (inner - (fixed + opt[i].w) >= kMinName) {
             inc[i] = true;
             fixed += opt[i].w;
         }
     }
-    ColDef cols[11];
+    ColDef cols[13];
     int nc = 0;
+    cols[nc++] = colState;
+    cols[nc++] = colName;
     if (inc[0]) cols[nc++] = opt[0];
     if (inc[1]) cols[nc++] = opt[1];
     if (inc[3]) cols[nc++] = opt[3];
@@ -1307,58 +1397,33 @@ void App::RenderApps(Painter& p, float x, float y, float w, float h) {
         cols[nc++] = core[i];
     }
     const float nameW = inner - fixed;
-    float cw[12];
-    float colX[13];
-    int keys[12];
-    cw[0] = nameW;
-    keys[0] = 100;  // 弹性列（名称）：用独立键，才能拖拽与记忆宽度
-    for (int i = 0; i < nc; ++i) {
-        cw[i + 1] = cols[i].w;
-        keys[i + 1] = cols[i].key;
+    float cw[13];
+    float colX[14];
+    int keys[13];
+    cw[0] = colState.w;
+    keys[0] = colState.key;
+    cw[1] = nameW;
+    keys[1] = 100;  // 弹性列（名称）：用独立键，才能拖拽与记忆宽度
+    for (int i = 2; i < nc; ++i) {
+        cw[i] = cols[i].w;
+        keys[i] = cols[i].key;
     }
     auto layout = [&]() {
-        FitCols(colApps_, nc + 1, keys, cw, inner, 0);
+        FitCols(colApps_, nc, keys, cw, inner, 1);
         colX[0] = x + padX;
-        for (int i = 0; i <= nc; ++i) colX[i + 1] = colX[i] + cw[i];
+        for (int i = 0; i < nc; ++i) colX[i + 1] = colX[i] + cw[i];
     };
     layout();
 
-    const float headerH = 38.0f;
     // 表头分隔线拖拽：命中当帧吞掉按下，避免误触排序。
-    const bool colDrag = DragCols(colApps_, 1, nc + 1, keys, colX, cw, ty + 4.0f, headerH - 8.0f);
+    const bool colDrag = DragCols(colApps_, 1, nc, keys, colX, cw, ty + 4.0f, kTableHeaderH - 8.0f);
     if (colDrag) layout();
-    // 表头：程序列 + 动态列
-    {
-        const bool active = (appsSortCol_ == 0);
-        std::string lab = TR("应用");
-        if (active) lab += appsSortDesc_ ? " ↓" : " ↑";
-        if (!colDrag && Clickable(ui::kIdAppHdr, colX[0], ty + 4.0f, cw[0] - 6.0f, headerH - 8.0f)) {
-            if (appsSortCol_ == 0) appsSortDesc_ = !appsSortDesc_;
-            else {
-                appsSortCol_ = 0;
-                appsSortDesc_ = false;
-            }
-            SortModel();
-        }
-        p.DrawText(Font::Small, lab, colX[0], ty + 12.0f, active ? kText : kDim);
+    if (DrawTableHeader(p, cols, nc, colX, cw, x + padX, inner, ty, ui::kIdAppHdr, &appsSortCol_,
+                        &appsSortDesc_, colDrag)) {
+        SortModel();
     }
-    for (int i = 0; i < nc; ++i) {
-        if (!colDrag && Clickable(ui::kIdAppHdr + 1 + i, colX[i + 1], ty + 4.0f, cw[i + 1] - 6.0f, headerH - 8.0f)) {
-            if (appsSortCol_ == cols[i].key) appsSortDesc_ = !appsSortDesc_;
-            else {
-                appsSortCol_ = cols[i].key;
-                appsSortDesc_ = true;
-            }
-            SortModel();
-        }
-        const bool active = (appsSortCol_ == cols[i].key);
-        std::string lab = TR(cols[i].title);
-        if (active) lab += appsSortDesc_ ? " ↓" : " ↑";
-        const Color c = active ? kText : kDim;
-        if (cols[i].right) p.DrawTextRight(Font::Small, lab, colX[i + 2] - 10.0f, ty + 12.0f, c);
-        else p.DrawText(Font::Small, lab, colX[i + 1] + 6.0f, ty + 12.0f, c);
-    }
-    p.FillRect(x + padX, ty + headerH, inner, 1.0f, WithA(kBorder, 180));
+
+    const float headerH = kTableHeaderH;
 
     const float ry0 = ty + headerH + 2.0f;
     const float rh = th - headerH - 6.0f;
@@ -1400,41 +1465,43 @@ void App::RenderApps(Painter& p, float x, float y, float w, float h) {
                 hoverTarget_.path = a.path;
                 hoverTarget_.port = 0;
             }
-            // 配额进度放在名称列右侧：占用一部分名称宽度。
+            // 状态列：运行中 / 已退出（与详情页子列表同一套样式）。
+            DrawStateCell(p, colX[0], ry + rowH * 0.5f - 1.0f, a.running, "运行中", "已退出");
+            // 名称列：图标 + 主标题 + 副标题；配额进度放在名称列右侧，占用一部分名称宽度。
             const bool hasQuota = (a.quotaDayLimit > 0 || a.quotaMonthLimit > 0);
-            const float qw = hasQuota ? std::min(150.0f, cw[0] * 0.42f) : 0.0f;
-            const float textW = cw[0] - 46.0f - (qw > 0.0f ? qw + 12.0f : 0.0f);
-            AppIcon(p, colX[0], ry + 9.0f, a.name);
+            const float qw = hasQuota ? std::min(150.0f, cw[1] * 0.42f) : 0.0f;
+            const float textW = cw[1] - 46.0f - (qw > 0.0f ? qw + 12.0f : 0.0f);
+            AppIcon(p, colX[1], ry + 9.0f, a.name);
             // 主标题：优先程序友好名（PE 版本资源），取不到时回退到 exe 名。
             const std::string& title = a.friendly.empty() ? a.name : a.friendly;
-            p.DrawText(Font::Medium, p.Fit(Font::Medium, title, textW), colX[0] + 38.0f, ry + 4.0f,
+            p.DrawText(Font::Medium, p.Fit(Font::Medium, title, textW), colX[1] + 38.0f, ry + 4.0f,
                        qOver ? kDeny : kText);
-            // 副标题：运行状态 + exe 名（友好名与 exe 名不同时才补 exe 名）+ PID/限速 + 路径。
-            std::string sub = a.running ? TR("运行中") : TR("已退出");
-            if (!a.friendly.empty() && a.friendly != a.name && !a.name.empty()) sub += " · " + a.name;
-            if (a.pid != 0) sub += " · PID " + std::to_string(a.pid);
+            // 副标题：exe 名（友好名与 exe 名不同时才补）+ PID/限速 + 路径（运行状态已移到状态列）。
+            std::string sub;
+            if (!a.friendly.empty() && a.friendly != a.name && !a.name.empty()) sub = a.name;
+            if (a.pid != 0) sub += std::string(sub.empty() ? "" : " · ") + "PID " + std::to_string(a.pid);
             if (a.limitRx > 0 || a.limitTx > 0) {
-                sub += std::string(" · ") + TR("限速") + " ↓" +
+                sub += std::string(sub.empty() ? "" : " · ") + TR("限速") + " ↓" +
                        (a.limitRx > 0 ? std::to_string(a.limitRx) : std::string("∞")) + " ↑" +
                        (a.limitTx > 0 ? std::to_string(a.limitTx) : std::string("∞")) + " KB/s";
                 if (a.limitHits > 0) sub += " (" + std::to_string(a.limitHits) + ")";
             }
-            if (!a.path.empty()) sub += " · " + a.path;
-            p.DrawText(Font::Small, p.Fit(Font::Small, sub, textW), colX[0] + 38.0f, ry + 25.0f,
+            if (!a.path.empty()) sub += (sub.empty() ? "" : " · ") + a.path;
+            p.DrawText(Font::Small, p.Fit(Font::Small, sub, textW), colX[1] + 38.0f, ry + 25.0f,
                        a.running ? kDim : kFaint);
             if (qw > 0.0f) {
-                DrawQuotaCell(p, colX[0] + cw[0] - qw, ry, qw, rowH - 2.0f, a.quotaDayBytes, a.quotaDayLimit,
+                DrawQuotaCell(p, colX[1] + cw[1] - qw, ry, qw, rowH - 2.0f, a.quotaDayBytes, a.quotaDayLimit,
                               a.quotaMonthBytes, a.quotaMonthLimit, a.quotaState, a.quotaHits);
             }
             const float nty = ry + (rowH - p.TextHeight(Font::Body)) * 0.5f - 1.0f;
-            for (int c = 0; c < nc; ++c) {
-                const float rx = colX[c + 2] - 10.0f;
+            for (int c = 2; c < nc; ++c) {
+                const float rx = colX[c + 1] - 10.0f;
                 const Color dim = kDim;
                 switch (cols[c].key) {
                 case 1: {
                     p.DrawTextRight(Font::Body, a.live > 0 ? std::to_string(a.live) : std::string("-"), rx, nty,
                                     a.live > 0 ? kAllow : kFaint);
-                    if (a.live > 0 && Hover(colX[c + 1], ry, cw[c + 1], rowH - 2.0f)) {
+                    if (a.live > 0 && Hover(colX[c], ry, cw[c], rowH - 2.0f)) {
                         hand_ = true;
                         NoteHoverBrief(1, 0, a.path.empty() ? a.name : a.path, a.name + " · " + TR("连接数"));
                     }
@@ -1443,7 +1510,7 @@ void App::RenderApps(Painter& p, float x, float y, float w, float h) {
                 case 2: {
                     p.DrawTextRight(Font::Body, a.ips > 0 ? std::to_string(a.ips) : std::string("-"), rx, nty,
                                     a.ips > 0 ? dim : kFaint);
-                    if (a.ips > 0 && Hover(colX[c + 1], ry, cw[c + 1], rowH - 2.0f)) {
+                    if (a.ips > 0 && Hover(colX[c], ry, cw[c], rowH - 2.0f)) {
                         hand_ = true;
                         NoteHoverBrief(1, 1, a.path.empty() ? a.name : a.path, a.name + " · " + TR("IP 数"));
                     }
@@ -1452,7 +1519,7 @@ void App::RenderApps(Painter& p, float x, float y, float w, float h) {
                 case 3: {
                     p.DrawTextRight(Font::Body, a.ports > 0 ? std::to_string(a.ports) : std::string("-"), rx, nty,
                                     a.ports > 0 ? dim : kFaint);
-                    if (a.ports > 0 && Hover(colX[c + 1], ry, cw[c + 1], rowH - 2.0f)) {
+                    if (a.ports > 0 && Hover(colX[c], ry, cw[c], rowH - 2.0f)) {
                         hand_ = true;
                         NoteHoverBrief(1, 2, a.path.empty() ? a.name : a.path, a.name + " · " + TR("端口数"));
                     }
@@ -1473,7 +1540,7 @@ void App::RenderApps(Painter& p, float x, float y, float w, float h) {
                     else p.DrawTextRight(Font::Body, "-", rx, nty, kFaint);
                     break;
                 case 10:
-                    DrawSpark(p, colX[c + 1] + 4.0f, ry + 14.0f, cw[c + 1] - 16.0f, 18.0f, a.sparkRx, a.sparkTx,
+                    DrawSpark(p, colX[c] + 4.0f, ry + 14.0f, cw[c] - 16.0f, 18.0f, a.sparkRx, a.sparkTx,
                               SNAP_SPARK);
                     break;
                 default:
@@ -1550,11 +1617,11 @@ void App::RenderAppDetail(Painter& p, float x, float y, float w, float h) {
     }
     const float hHead = 94.0f + static_cast<float>(infoLines.size()) * 19.0f;
     const float hStats = 86.0f, hChart = 168.0f;
-    // 表头 64px + 每行高度 + 底部留白，确保最后一行完整落在卡片内。
-    const float hIps = 64.0f + static_cast<float>(std::max<std::size_t>(1, d.ips.size())) * 38.0f + 10.0f;
-    const float hPorts = 58.0f + static_cast<float>(std::max<std::size_t>(1, d.ports.size())) * 30.0f + 12.0f;
-    const float hConns = 64.0f + static_cast<float>(std::max<std::size_t>(1, d.conns.size())) * 34.0f + 10.0f;
-    const float hRecent = 58.0f + static_cast<float>(std::max<std::size_t>(1, d.recent.size())) * 32.0f + 12.0f;
+    // 卡片标题区 + 统一表头 + 每行高度 + 底部留白，确保最后一行完整落在卡片内。
+    const float hIps = kSubTitleH + kTableHeaderH + static_cast<float>(std::max<std::size_t>(1, d.ips.size())) * 38.0f + 10.0f;
+    const float hPorts = kSubTitleH + kTableHeaderH + static_cast<float>(std::max<std::size_t>(1, d.ports.size())) * 30.0f + 12.0f;
+    const float hConns = kSubTitleH + kTableHeaderH + static_cast<float>(std::max<std::size_t>(1, d.conns.size())) * 34.0f + 10.0f;
+    const float hRecent = kSubTitleH + kTableHeaderH + static_cast<float>(std::max<std::size_t>(1, d.recent.size())) * 32.0f + 12.0f;
     const float total = hHead + hStats + hChart + hIps + hPorts + hConns + hRecent + gap * 6.0f;
 
     if (Hover(x, topY, w, viewH)) appDetailScroll_ -= in_.wheel * 52.0f;
@@ -1653,14 +1720,15 @@ void App::RenderAppDetail(Painter& p, float x, float y, float w, float h) {
     }
     cy += hChart + gap;
 
-    // 目标（点击表头排序，点击行跳转目标详情）
+    // 目标（表头与 IP 页一致：状态 / IP / 域名 / 端口 / 接收 / 发送 / 拒绝；点击行跳转目标详情）
     Card(p, x, cy, w, hIps);
     p.DrawText(Font::Medium, TR("目标"), x + pad, cy + 13.0f, kText);
     p.DrawTextRight(Font::Small,
                     std::to_string(d.ips.size()) + TR(" 个目标 · 点击表头排序 · 点击行跳转"),
                     x + w - pad, cy + 16.0f, kFaint);
     if (d.ips.empty()) {
-        p.DrawTextCenter(Font::Small, TR("暂无目标数据"), x + w * 0.5f, cy + 50.0f + 20.0f, kFaint);
+        p.DrawTextCenter(Font::Small, TR("暂无目标数据"), x + w * 0.5f,
+                         cy + kSubTitleH + kTableHeaderH + 20.0f, kFaint);
     } else {
         std::vector<DetailPair> ips = d.ips;
         const int sc = appDetIpCol_;
@@ -1669,67 +1737,52 @@ void App::RenderAppDetail(Painter& p, float x, float y, float w, float h) {
             int cmp = 0;
             switch (sc) {
             case 0: cmp = CmpVal(static_cast<int>(a.active), static_cast<int>(b.active)); break;
-            case 1: cmp = (a.host.empty() ? a.ip : a.host).compare(b.host.empty() ? b.ip : b.host); break;
-            case 2: cmp = CmpVal(a.rport, b.rport); break;
-            case 3: cmp = CmpVal(a.rx, b.rx); break;
-            case 4: cmp = CmpVal(a.tx, b.tx); break;
+            case 1: cmp = a.ip.compare(b.ip); break;
+            case 2: cmp = a.host.compare(b.host); break;
+            case 3: cmp = CmpVal(a.rport, b.rport); break;
+            case 4: cmp = CmpVal(a.rx, b.rx); break;
+            case 5: cmp = CmpVal(a.tx, b.tx); break;
             default: cmp = CmpVal(a.denied, b.denied); break;
             }
-            if (cmp == 0) cmp = (a.host.empty() ? a.ip : a.host).compare(b.host.empty() ? b.ip : b.host);
+            if (cmp == 0) cmp = a.ip.compare(b.ip);
             return sdesc ? (cmp > 0) : (cmp < 0);
         });
-        const float colSt = 62.0f, colPort = 60.0f, colRx = 84.0f, colTx = 84.0f, colDeny = 56.0f;
-        const float ipW = w - pad * 2.0f - colSt - colPort - colRx - colTx - colDeny;
-        const float stX = x + pad;
-        const float ipX = stX + colSt;
-        const float portR = ipX + ipW + colPort - 8.0f;
-        const float rxR = portR + colRx;
-        const float txR = rxR + colTx;
-        const float denyR = txR + colDeny;
-        auto hdr = [&](int col, float hx, float hw, const char* title, bool right) {
-            const float cx = right ? (hx - hw) : hx;
-            if (Clickable(ui::kIdAppDetIpHdr + col, cx, cy + 32.0f, hw, 26.0f)) {
-                if (appDetIpCol_ == col) appDetIpDesc_ = !appDetIpDesc_;
-                else {
-                    appDetIpCol_ = col;
-                    appDetIpDesc_ = (col != 1);
-                }
-            }
-            const bool act = (appDetIpCol_ == col);
-            std::string lab = TR(title);
-            if (act) lab += appDetIpDesc_ ? " ↓" : " ↑";
-            const Color c = act ? kText : kDim;
-            if (right) p.DrawTextRight(Font::Small, lab, hx, cy + 40.0f, c);
-            else p.DrawText(Font::Small, lab, hx, cy + 40.0f, c);
+        const ColDef cols[7] = {
+            { "状态", 62.0f, false, 0, true }, { "IP", 150.0f, false, 1, false },
+            { "域名", 190.0f, false, 2, false }, { "端口", 60.0f, true, 3, true },
+            { "接收", 84.0f, true, 4, true },  { "发送", 84.0f, true, 5, true },
+            { "拒绝", 56.0f, true, 6, true },
         };
-        hdr(0, stX, colSt, "状态", false);
-        hdr(1, ipX, ipW - 8.0f, "目标", false);
-        hdr(2, portR, colPort, "端口", true);
-        hdr(3, rxR, colRx, "接收", true);
-        hdr(4, txR, colTx, "发送", true);
-        hdr(5, denyR, colDeny, "拒绝", true);
-        p.FillRect(x + pad, cy + 62.0f, w - pad * 2.0f, 1.0f, WithA(kBorder, 160));
+        const float innerW = w - pad * 2.0f;
+        float cw[7];
+        float colX[8];
+        cw[0] = cols[0].w;
+        cw[1] = std::max(cols[1].w, innerW - cols[0].w - cols[2].w - cols[3].w - cols[4].w - cols[5].w -
+                                      cols[6].w);
+        for (int i = 2; i < 7; ++i) cw[i] = cols[i].w;
+        colX[0] = x + pad;
+        for (int i = 0; i < 7; ++i) colX[i + 1] = colX[i] + cw[i];
+        DrawTableHeader(p, cols, 7, colX, cw, x + pad, innerW, cy + kSubTitleH, ui::kIdAppDetIpHdr,
+                        &appDetIpCol_, &appDetIpDesc_, false);
         const float rowH = 38.0f;
+        const float ry0 = cy + kSubTitleH + kTableHeaderH + 2.0f;
         for (std::size_t i = 0; i < ips.size(); ++i) {
             const DetailPair& e = ips[i];
-            const float ry = cy + 64.0f + static_cast<float>(i) * rowH;
+            const float ry = ry0 + static_cast<float>(i) * rowH;
             const bool hit = Hover(x + 6.0f, ry, w - 12.0f, rowH - 2.0f);
             if (hit) p.FillRoundRect(x + 6.0f, ry, w - 12.0f, rowH - 2.0f, 8.0f, kCardHover);
             const float ty2 = ry + (rowH - p.TextHeight(Font::Body)) * 0.5f - 1.0f;
-            DrawActiveDot(p, stX + 7.0f, ry + rowH * 0.5f - 1.0f, e.active);
-            p.DrawText(Font::Small, e.active ? TR("活动中") : TR("历史"), stX + 16.0f, ty2 + 3.0f,
-                       e.active ? kAllow : kFaint);
-            const std::string main = e.host.empty() ? e.ip : e.host;
-            const std::string subIp = e.host.empty() ? std::string() : e.ip;
-            p.DrawText(Font::Body, p.Fit(Font::Body, main, ipW - 12.0f), ipX, subIp.empty() ? ry + 8.0f : ry + 2.0f,
-                       kText);
-            if (!subIp.empty()) p.DrawText(Font::Small, p.Fit(Font::Small, subIp, ipW - 12.0f), ipX, ry + 21.0f, kFaint);
-            p.DrawTextRight(Font::Small, e.rport ? std::to_string(e.rport) : std::string("-"),
-                            portR, ty2 + 3.0f, kDim);
-            p.DrawTextRight(Font::Body, FmtBytes(e.rx), rxR, ty2, kText);
-            p.DrawTextRight(Font::Body, FmtBytes(e.tx), txR, ty2, kText);
-            if (e.denied > 0) p.DrawTextRight(Font::Body, FmtNum(e.denied), denyR, ty2, kDeny);
-            else p.DrawTextRight(Font::Body, "-", denyR, ty2, kFaint);
+            DrawStateCell(p, colX[0], ry + rowH * 0.5f - 1.0f, e.active, "活动中", "历史");
+            p.FillCircle(colX[1] + 8.0f, ry + rowH * 0.5f - 1.0f, 4.0f, kIconPalette[NameHash(e.ip) % 8]);
+            p.DrawText(Font::Body, p.Fit(Font::Body, e.ip, cw[1] - 30.0f), colX[1] + 22.0f, ty2, kText);
+            if (e.host.empty()) p.DrawText(Font::Small, TR("未解析域名"), colX[2] + 6.0f, ty2 + 3.0f, kFaint);
+            else p.DrawText(Font::Body, p.Fit(Font::Body, e.host, cw[2] - 12.0f), colX[2] + 6.0f, ty2, kText);
+            p.DrawTextRight(Font::Small, e.rport ? std::to_string(e.rport) : std::string("-"), colX[4] - 10.0f,
+                            ty2 + 3.0f, kDim);
+            p.DrawTextRight(Font::Body, FmtBytes(e.rx), colX[5] - 10.0f, ty2, kText);
+            p.DrawTextRight(Font::Body, FmtBytes(e.tx), colX[6] - 10.0f, ty2, kText);
+            if (e.denied > 0) p.DrawTextRight(Font::Body, FmtNum(e.denied), colX[7] - 10.0f, ty2, kDeny);
+            else p.DrawTextRight(Font::Body, "-", colX[7] - 10.0f, ty2, kFaint);
             if (Clickable(5200 + static_cast<int>(i), x + 6.0f, ry, w - 12.0f, rowH - 2.0f)) {
                 p.PopClip();
                 OpenIpDetail(e.ip);
@@ -1739,25 +1792,15 @@ void App::RenderAppDetail(Painter& p, float x, float y, float w, float h) {
     }
     cy += hIps + gap;
 
-    // 端口（点击表头或标题排序，点击端口设置限速）
+    // 端口（表头与端口页一致：状态 / 端口 / 服务 / 流量；点击端口设置限速）
     Card(p, x, cy, w, hPorts);
-    if (Clickable(ui::kIdAppDetPortHdr + 3, x + pad, cy + 8.0f, 110.0f, 28.0f)) {
-        if (appDetPortCol_ == 2) appDetPortDesc_ = !appDetPortDesc_;
-        else {
-            appDetPortCol_ = 2;
-            appDetPortDesc_ = true;
-        }
-    }
-    {
-        std::string tlab = TR("端口");
-        if (appDetPortCol_ == 2) tlab += appDetPortDesc_ ? " ↓" : " ↑";
-        p.DrawText(Font::Medium, tlab, x + pad, cy + 13.0f, kText);
-    }
+    p.DrawText(Font::Medium, TR("端口"), x + pad, cy + 13.0f, kText);
     p.DrawTextRight(Font::Small,
                     std::to_string(d.ports.size()) + TR(" 个端口 · 点击表头排序 · 点击端口设置限速"),
                     x + w - pad, cy + 16.0f, kFaint);
     if (d.ports.empty()) {
-        p.DrawTextCenter(Font::Small, TR("暂无端口数据"), x + w * 0.5f, cy + 50.0f + 16.0f, kFaint);
+        p.DrawTextCenter(Font::Small, TR("暂无端口数据"), x + w * 0.5f,
+                         cy + kSubTitleH + kTableHeaderH + 16.0f, kFaint);
     } else {
         std::vector<DetailPort> ports = d.ports;
         const int sc = appDetPortCol_;
@@ -1766,59 +1809,63 @@ void App::RenderAppDetail(Painter& p, float x, float y, float w, float h) {
             int cmp = 0;
             if (sc == 0) cmp = CmpVal(static_cast<int>(a.active), static_cast<int>(b.active));
             else if (sc == 1) cmp = CmpVal(a.port, b.port);
-            else cmp = CmpVal(a.bytes, b.bytes);
+            else if (sc == 2) {
+                const char* sa = PortService(a.port);
+                const char* sb = PortService(b.port);
+                cmp = std::strcmp(sa ? sa : "", sb ? sb : "");
+            } else cmp = CmpVal(a.bytes, b.bytes);
             if (cmp == 0) cmp = CmpVal(a.port, b.port);
             return sdesc ? (cmp > 0) : (cmp < 0);
         });
-        auto hdr = [&](int col, float hx, float hw, const char* title, bool right) {
-            const float cx = right ? (hx - hw) : hx;
-            if (Clickable(ui::kIdAppDetPortHdr + col, cx, cy + 32.0f, hw, 24.0f)) {
-                if (appDetPortCol_ == col) appDetPortDesc_ = !appDetPortDesc_;
-                else {
-                    appDetPortCol_ = col;
-                    appDetPortDesc_ = (col != 1);
-                }
-            }
-            const bool act = (appDetPortCol_ == col);
-            std::string lab = TR(title);
-            if (act) lab += appDetPortDesc_ ? " ↓" : " ↑";
-            const Color c = act ? kText : kDim;
-            if (right) p.DrawTextRight(Font::Small, lab, hx, cy + 39.0f, c);
-            else p.DrawText(Font::Small, lab, hx, cy + 39.0f, c);
+        const ColDef cols[4] = {
+            { "状态", 62.0f, false, 0, true }, { "端口", 60.0f, false, 1, false },
+            { "服务", 80.0f, false, 2, false }, { "流量", 150.0f, true, 3, true },
         };
-        hdr(0, x + pad, 56.0f, "状态", false);
-        hdr(1, x + pad + 58.0f, 42.0f, "端口", false);
-        hdr(2, x + w - pad, 90.0f, "流量", true);
+        const float innerW = w - pad * 2.0f;
+        float cw[4];
+        float colX[5];
+        cw[0] = cols[0].w;
+        cw[1] = cols[1].w;
+        cw[2] = std::max(cols[2].w, innerW - cols[0].w - cols[1].w - cols[3].w);
+        cw[3] = cols[3].w;
+        colX[0] = x + pad;
+        for (int i = 0; i < 4; ++i) colX[i + 1] = colX[i] + cw[i];
+        DrawTableHeader(p, cols, 4, colX, cw, x + pad, innerW, cy + kSubTitleH, ui::kIdAppDetPortHdr,
+                        &appDetPortCol_, &appDetPortDesc_, false);
         std::uint64_t maxB = 1;
         for (const DetailPort& e : ports) maxB = std::max(maxB, e.bytes);
-        const float barX = x + pad + 154.0f;
-        const float barW = std::max(60.0f, w - pad * 2.0f - 154.0f - 96.0f);
+        const float barX = colX[3] + 6.0f;
+        const float barW = std::max(40.0f, cw[3] - 6.0f - 66.0f);
+        const float rowH = 30.0f;
+        const float ry0 = cy + kSubTitleH + kTableHeaderH + 2.0f;
         for (std::size_t i = 0; i < ports.size(); ++i) {
             const DetailPort& e = ports[i];
-            const float ry = cy + 58.0f + static_cast<float>(i) * 30.0f;
-            const bool hit = Hover(x + 6.0f, ry, w - 12.0f, 28.0f);
-            if (hit) p.FillRoundRect(x + 6.0f, ry, w - 12.0f, 28.0f, 8.0f, kCardHover);
-            DrawActiveDot(p, x + pad + 6.0f, ry + 10.0f, e.active);
-            p.DrawText(Font::Small, e.active ? TR("活动中") : TR("历史"), x + pad + 15.0f, ry + 4.0f,
-                       e.active ? kAllow : kFaint);
+            const float ry = ry0 + static_cast<float>(i) * rowH;
+            const bool hit = Hover(x + 6.0f, ry, w - 12.0f, rowH - 2.0f);
+            if (hit) p.FillRoundRect(x + 6.0f, ry, w - 12.0f, rowH - 2.0f, 8.0f, kCardHover);
+            const float ty2 = ry + (rowH - p.TextHeight(Font::Body)) * 0.5f - 1.0f;
+            DrawStateCell(p, colX[0], ry + rowH * 0.5f - 1.0f, e.active, "活动中", "历史");
             const bool hasLim = e.limitRx > 0 || e.limitTx > 0;
-            p.DrawText(Font::Medium, std::to_string(e.port), x + pad + 58.0f, ry, hasLim ? kWarn : kText);
+            p.DrawText(Font::Medium, std::to_string(e.port), colX[1] + 6.0f, ty2, hasLim ? kWarn : kText);
             if (hasLim) {
                 std::string ls = std::string(TR("限")) + " ↓" +
                                  (e.limitRx > 0 ? std::to_string(e.limitRx) : std::string("∞")) + " ↑" +
                                  (e.limitTx > 0 ? std::to_string(e.limitTx) : std::string("∞"));
-                p.DrawText(Font::Small, p.Fit(Font::Small, ls, 92.0f), x + pad + 104.0f, ry + 4.0f, kWarn);
+                p.DrawText(Font::Small, p.Fit(Font::Small, ls, cw[2] - 12.0f), colX[2] + 6.0f, ty2 + 3.0f, kWarn);
             } else {
                 const char* svc = PortService(e.port);
-                if (svc && *svc) p.DrawText(Font::Small, p.Fit(Font::Small, svc, 46.0f), x + pad + 104.0f, ry + 4.0f,
-                                            kFaint);
+                if (svc && *svc) {
+                    p.DrawText(Font::Small, p.Fit(Font::Small, svc, cw[2] - 12.0f), colX[2] + 6.0f, ty2 + 3.0f,
+                               kFaint);
+                }
             }
-            p.FillRoundRect(barX, ry + 7.0f, barW, 7.0f, 3.5f, WithA(kBorder, 160));
+            p.FillRoundRect(barX, ry + rowH * 0.5f - 3.5f, barW, 7.0f, 3.5f, WithA(kBorder, 160));
             const float frac = static_cast<float>(e.bytes) / static_cast<float>(maxB);
-            if (frac > 0.0f)
-                p.FillRoundRect(barX, ry + 7.0f, std::max(5.0f, barW * frac), 7.0f, 3.5f, kAccent);
-            p.DrawTextRight(Font::Small, FmtBytes(e.bytes), x + w - pad, ry + 3.0f, kText);
-            if (Clickable(5800 + static_cast<int>(i), x + 6.0f, ry, w - 12.0f, 28.0f)) {
+            if (frac > 0.0f) {
+                p.FillRoundRect(barX, ry + rowH * 0.5f - 3.5f, std::max(5.0f, barW * frac), 7.0f, 3.5f, kAccent);
+            }
+            p.DrawTextRight(Font::Small, FmtBytes(e.bytes), colX[4] - 10.0f, ty2 + 3.0f, kText);
+            if (Clickable(5800 + static_cast<int>(i), x + 6.0f, ry, w - 12.0f, rowH - 2.0f)) {
                 const std::string pstr = std::to_string(e.port);
                 OpenLimitDialog(2, pstr, std::string(TR("端口 ")) + pstr, e.limitRx, e.limitTx, e.limitHits);
             }
@@ -1826,36 +1873,37 @@ void App::RenderAppDetail(Painter& p, float x, float y, float w, float h) {
     }
     cy += hPorts + gap;
 
-    // 当前连接
+    // 当前连接（表头与连接页同一套样式）
     Card(p, x, cy, w, hConns);
     p.DrawText(Font::Medium, TR("当前连接"), x + pad, cy + 13.0f, kText);
     p.DrawTextRight(Font::Small, std::to_string(d.conns.size()) + TR(" 条"), x + w - pad, cy + 16.0f, kFaint);
     if (d.conns.empty()) {
-        p.DrawTextCenter(Font::Small, TR("暂无连接"), x + w * 0.5f, cy + 50.0f + 18.0f, kFaint);
+        p.DrawTextCenter(Font::Small, TR("暂无连接"), x + w * 0.5f,
+                         cy + kSubTitleH + kTableHeaderH + 18.0f, kFaint);
     } else {
-        const float colR = 88.0f, colL = 88.0f, colP = 60.0f, colS = 84.0f;
-        const float addrW = w - pad * 2.0f - colR - colL - colP - colS;
-        float hx = x + pad;
-        p.DrawText(Font::Small, TR("远程地址"), hx, cy + 42.0f, kDim);
-        p.DrawTextRight(Font::Small, TR("远程端口"), hx + addrW + colR - 8.0f, cy + 42.0f, kDim);
-        p.DrawTextRight(Font::Small, TR("本地端口"), hx + addrW + colR + colL - 8.0f, cy + 42.0f, kDim);
-        p.DrawText(Font::Small, TR("协议"), hx + addrW + colR + colL + 8.0f, cy + 42.0f, kDim);
-        p.DrawText(Font::Small, TR("状态"), hx + addrW + colR + colL + colP + 8.0f, cy + 42.0f, kDim);
-        p.FillRect(x + pad, cy + 62.0f, w - pad * 2.0f, 1.0f, WithA(kBorder, 160));
+        const ColDef cols[5] = {
+            { "远程地址", 160.0f, false, 0 }, { "远程端口", 88.0f, true, 1 }, { "本地端口", 88.0f, true, 2 },
+            { "协议", 60.0f, false, 3 },     { "状态", 84.0f, false, 4 },
+        };
+        const float innerW = w - pad * 2.0f;
+        float cw[5];
+        float colX[6];
+        LayoutCols(cols, 5, x + pad, innerW, 0, cw, colX);
+        DrawTableHeader(p, cols, 5, colX, cw, x + pad, innerW, cy + kSubTitleH, 0, nullptr, nullptr, false);
+        const float ry0 = cy + kSubTitleH + kTableHeaderH + 2.0f;
         for (std::size_t i = 0; i < d.conns.size(); ++i) {
             const DetailConn& c = d.conns[i];
-            const float ry = cy + 64.0f + static_cast<float>(i) * 34.0f;
+            const float ry = ry0 + static_cast<float>(i) * 34.0f;
             const bool hit = Hover(x + 6.0f, ry, w - 12.0f, 32.0f);
             if (hit) p.FillRoundRect(x + 6.0f, ry, w - 12.0f, 32.0f, 8.0f, kCardHover);
             const float ty2 = ry + (34.0f - p.TextHeight(Font::Body)) * 0.5f - 1.0f;
-            p.DrawText(Font::Body, p.Fit(Font::Body, c.raddr, addrW - 12.0f), hx, ty2, kText);
-            p.DrawTextRight(Font::Body, std::to_string(c.rport), hx + addrW + colR - 8.0f, ty2, kText);
-            p.DrawTextRight(Font::Body, std::to_string(c.lport), hx + addrW + colR + colL - 8.0f, ty2, kDim);
-            p.DrawText(Font::Small, c.proto == 17 ? "UDP" : "TCP", hx + addrW + colR + colL + 8.0f, ty2 + 3.0f,
-                       kDim);
+            p.DrawText(Font::Body, p.Fit(Font::Body, c.raddr, cw[0] - 12.0f), colX[0] + 6.0f, ty2, kText);
+            p.DrawTextRight(Font::Body, std::to_string(c.rport), colX[2] - 10.0f, ty2, kText);
+            p.DrawTextRight(Font::Body, std::to_string(c.lport), colX[3] - 10.0f, ty2, kDim);
+            p.DrawText(Font::Small, c.proto == 17 ? "UDP" : "TCP", colX[3] + 6.0f, ty2 + 3.0f, kDim);
             const bool isEst = (c.state == 5u);
             const Color sc = isEst ? kAllow : kWarn;
-            p.DrawText(Font::Small, TcpStateText(c.state), hx + addrW + colR + colL + colP + 8.0f, ty2 + 3.0f, sc);
+            p.DrawText(Font::Small, TcpStateText(c.state), colX[4] + 6.0f, ty2 + 3.0f, sc);
             if (Clickable(6000 + static_cast<int>(i), x + 6.0f, ry, w - 12.0f, 32.0f)) {
                 p.PopClip();
                 OpenIpDetail(c.raddr);
@@ -1881,30 +1929,30 @@ void App::RenderAppDetail(Painter& p, float x, float y, float w, float h) {
     }
     if (recRows.empty()) {
         p.DrawTextCenter(Font::Small, TR(d.recent.empty() ? "暂无最近连接记录" : "无匹配记录"),
-                         x + w * 0.5f, cy + 50.0f + 16.0f, kFaint);
+                         x + w * 0.5f, cy + kSubTitleH + kTableHeaderH + 16.0f, kFaint);
     } else {
-        const float colTime = 128.0f, colPort = 68.0f, colProto = 56.0f, colCnt = 60.0f;
-        const float tgtW = w - pad * 2.0f - colTime - colPort - colProto - colCnt;
-        const float t0 = x + pad;
-        const float tgtX = t0 + colTime;
-        p.DrawText(Font::Small, TR("时间"), t0, cy + 40.0f, kDim);
-        p.DrawText(Font::Small, TR("目标"), tgtX, cy + 40.0f, kDim);
-        p.DrawTextRight(Font::Small, TR("端口"), tgtX + tgtW + colPort - 8.0f, cy + 40.0f, kDim);
-        p.DrawText(Font::Small, TR("协议"), tgtX + tgtW + colPort + 8.0f, cy + 40.0f, kDim);
-        p.DrawTextRight(Font::Small, TR("次数"), x + w - pad, cy + 40.0f, kDim);
-        p.FillRect(x + pad, cy + 58.0f, w - pad * 2.0f, 1.0f, WithA(kBorder, 160));
+        const ColDef cols[5] = {
+            { "时间", 128.0f, false, 0 }, { "目标", 160.0f, false, 1 }, { "端口", 68.0f, true, 2 },
+            { "协议", 56.0f, false, 3 },  { "次数", 60.0f, true, 4 },
+        };
+        const float innerW = w - pad * 2.0f;
+        float cw[5];
+        float colX[6];
+        LayoutCols(cols, 5, x + pad, innerW, 1, cw, colX);
+        DrawTableHeader(p, cols, 5, colX, cw, x + pad, innerW, cy + kSubTitleH, 0, nullptr, nullptr, false);
+        const float ry0 = cy + kSubTitleH + kTableHeaderH + 2.0f;
         for (std::size_t i = 0; i < recRows.size(); ++i) {
             const DetailRecent& r = *recRows[i];
-            const float ry = cy + 60.0f + static_cast<float>(i) * 32.0f;
+            const float ry = ry0 + static_cast<float>(i) * 32.0f;
             const bool hit = Hover(x + 6.0f, ry, w - 12.0f, 30.0f);
             if (hit) p.FillRoundRect(x + 6.0f, ry, w - 12.0f, 30.0f, 8.0f, kCardHover);
             const float ty2 = ry + (30.0f - p.TextHeight(Font::Body)) * 0.5f - 1.0f;
-            p.DrawText(Font::Small, FmtRecentTime(r.ts), t0, ty2 + 3.0f, kDim);
+            p.DrawText(Font::Small, FmtRecentTime(r.ts), colX[0] + 6.0f, ty2 + 3.0f, kDim);
             const std::string nm = r.host.empty() ? r.ip : r.host;
-            p.DrawText(Font::Body, p.Fit(Font::Body, nm, tgtW - 12.0f), tgtX, ty2, kText);
-            p.DrawTextRight(Font::Body, std::to_string(r.port), tgtX + tgtW + colPort - 8.0f, ty2, kText);
-            p.DrawText(Font::Small, r.proto == 17 ? "UDP" : "TCP", tgtX + tgtW + colPort + 8.0f, ty2 + 3.0f, kDim);
-            p.DrawTextRight(Font::Small, std::to_string(r.count), x + w - pad, ty2 + 3.0f, kFaint);
+            p.DrawText(Font::Body, p.Fit(Font::Body, nm, cw[1] - 12.0f), colX[1] + 6.0f, ty2, kText);
+            p.DrawTextRight(Font::Body, std::to_string(r.port), colX[3] - 10.0f, ty2, kText);
+            p.DrawText(Font::Small, r.proto == 17 ? "UDP" : "TCP", colX[3] + 6.0f, ty2 + 3.0f, kDim);
+            p.DrawTextRight(Font::Small, std::to_string(r.count), colX[5] - 10.0f, ty2 + 3.0f, kFaint);
             if (Clickable(6100 + static_cast<int>(i), x + 6.0f, ry, w - 12.0f, 30.0f)) {
                 p.PopClip();
                 OpenIpDetail(r.ip);
@@ -1952,20 +2000,36 @@ void App::RenderTargets(Painter& p, float x, float y, float w, float h) {
                     x + w, y + 10.0f, kFaint);
 
     float filterH = 0.0f;
-    if (filterOn) {
+    if (filterOn || !ipDomainFilter_.empty()) {
         filterH = 32.0f;
-        const std::string ftxt = ipFilterInc_.empty() ? (std::string(TR("排除：")) + ipFilterExc_)
-                                                      : (std::string(TR("仅显示：")) + ipFilterInc_);
-        const float chipW = std::min(360.0f, p.TextWidth(Font::Small, ftxt) + 58.0f);
         const float cy2 = y + fieldH + 6.0f;
-        p.FillRoundRect(x, cy2, chipW, 26.0f, 13.0f, WithA(kAccent, 34));
-        p.StrokeRoundRect(x, cy2, chipW, 26.0f, 13.0f, 1.0f, WithA(kAccent, 120));
-        p.DrawText(Font::Small, p.Fit(Font::Small, ftxt, chipW - 44.0f), x + 12.0f, cy2 + 5.0f, kText);
-        if (Clickable(ui::kIdFilterClear + 1, x + chipW - 28.0f, cy2 + 2.0f, 24.0f, 22.0f)) {
-            ipFilterInc_.clear();
-            ipFilterExc_.clear();
+        float chipX = x;
+        // 域名筛选（从域名页跳转带过来）：与「仅显示 / 排除」并排显示，可单独清除。
+        if (!ipDomainFilter_.empty()) {
+            const std::string dtxt = std::string(TR("域名：")) + ipDomainFilter_;
+            const float dw = std::min(360.0f, p.TextWidth(Font::Small, dtxt) + 58.0f);
+            p.FillRoundRect(chipX, cy2, dw, 26.0f, 13.0f, WithA(kTeal, 30));
+            p.StrokeRoundRect(chipX, cy2, dw, 26.0f, 13.0f, 1.0f, WithA(kTeal, 110));
+            p.DrawText(Font::Small, p.Fit(Font::Small, dtxt, dw - 44.0f), chipX + 12.0f, cy2 + 5.0f, kText);
+            if (Clickable(ui::kIdDomFilterClear, chipX + dw - 28.0f, cy2 + 2.0f, 24.0f, 22.0f)) {
+                ipDomainFilter_.clear();
+            }
+            p.DrawText(Font::Small, "×", chipX + dw - 21.0f, cy2 + 4.0f, kDim);
+            chipX += dw + 8.0f;
         }
-        p.DrawText(Font::Small, "×", x + chipW - 21.0f, cy2 + 4.0f, kDim);
+        if (filterOn) {
+            const std::string ftxt = ipFilterInc_.empty() ? (std::string(TR("排除：")) + ipFilterExc_)
+                                                          : (std::string(TR("仅显示：")) + ipFilterInc_);
+            const float chipW = std::min(360.0f, p.TextWidth(Font::Small, ftxt) + 58.0f);
+            p.FillRoundRect(chipX, cy2, chipW, 26.0f, 13.0f, WithA(kAccent, 34));
+            p.StrokeRoundRect(chipX, cy2, chipW, 26.0f, 13.0f, 1.0f, WithA(kAccent, 120));
+            p.DrawText(Font::Small, p.Fit(Font::Small, ftxt, chipW - 44.0f), chipX + 12.0f, cy2 + 5.0f, kText);
+            if (Clickable(ui::kIdFilterClear + 1, chipX + chipW - 28.0f, cy2 + 2.0f, 24.0f, 22.0f)) {
+                ipFilterInc_.clear();
+                ipFilterExc_.clear();
+            }
+            p.DrawText(Font::Small, "×", chipX + chipW - 21.0f, cy2 + 4.0f, kDim);
+        }
     }
 
     const float ty = y + fieldH + 12.0f + filterH;
@@ -1975,25 +2039,32 @@ void App::RenderTargets(Painter& p, float x, float y, float w, float h) {
     const float padX = 18.0f;
     const float inner = w - padX * 2.0f;
     const ColDef core[5] = {
-        { "下行速率", 84.0f, true, 4 }, { "上行速率", 84.0f, true, 5 }, { "接收", 78.0f, true, 6 },
-        { "发送", 78.0f, true, 7 },     { "最近", 66.0f, true, 9 },
+        { "下行速率", 84.0f, true, 4, true }, { "上行速率", 84.0f, true, 5, true }, { "接收", 78.0f, true, 6, true },
+        { "发送", 78.0f, true, 7, true },     { "最近", 66.0f, true, 9, true },
     };
     const ColDef opt[4] = {
-        { "连接数", 50.0f, true, 10 }, { "应用数", 50.0f, true, 3 },
-        { "端口数", 50.0f, true, 11 }, { "拒绝", 50.0f, true, 8 },
+        { "连接数", 50.0f, true, 10, true }, { "应用数", 50.0f, true, 3, true },
+        { "端口数", 50.0f, true, 11, true }, { "拒绝", 50.0f, true, 8, true },
     };
-    float fixed = 0.0f;
+    // 固定前缀列：状态 + IP（弹性列）+ 域名。
+    const ColDef colState = { "状态", 64.0f, false, 12, true };
+    const ColDef colIp = { "IP", 150.0f, false, 1, false };
+    const ColDef colHost = { "域名", 180.0f, false, 0, false };
+    float fixed = colState.w + colHost.w;
     for (const ColDef& c : core) fixed += c.w;
     bool inc[4] = { false, false, false, false };
-    const float kMinName = 150.0f;
+    const float kMinName = colIp.w;
     for (int i = 0; i < 4; ++i) {
         if (inner - (fixed + opt[i].w) >= kMinName) {
             inc[i] = true;
             fixed += opt[i].w;
         }
     }
-    ColDef cols[10];
+    ColDef cols[13];
     int nc = 0;
+    cols[nc++] = colState;
+    cols[nc++] = colIp;
+    cols[nc++] = colHost;
     if (inc[0]) cols[nc++] = opt[0];
     if (inc[1]) cols[nc++] = opt[1];
     if (inc[2]) cols[nc++] = opt[2];
@@ -2002,56 +2073,31 @@ void App::RenderTargets(Painter& p, float x, float y, float w, float h) {
         cols[nc++] = core[i];
     }
     const float nameW = inner - fixed;
-    float cw[11];
-    float colX[12];
-    int keys[11];
-    cw[0] = nameW;
-    keys[0] = 101;  // 弹性列（域名 / IP）：用独立键，才能拖拽与记忆宽度
-    for (int i = 0; i < nc; ++i) {
-        cw[i + 1] = cols[i].w;
-        keys[i + 1] = cols[i].key;
+    float cw[13];
+    float colX[14];
+    int keys[13];
+    cw[0] = colState.w;
+    keys[0] = colState.key;
+    cw[1] = nameW;
+    keys[1] = 101;  // 弹性列（IP）：用独立键，才能拖拽与记忆宽度
+    for (int i = 2; i < nc; ++i) {
+        cw[i] = cols[i].w;
+        keys[i] = cols[i].key;
     }
     auto layout = [&]() {
-        FitCols(colIps_, nc + 1, keys, cw, inner, 0);
+        FitCols(colIps_, nc, keys, cw, inner, 1);
         colX[0] = x + padX;
-        for (int i = 0; i <= nc; ++i) colX[i + 1] = colX[i] + cw[i];
+        for (int i = 0; i < nc; ++i) colX[i + 1] = colX[i] + cw[i];
     };
     layout();
 
-    const float headerH = 38.0f;
-    const bool colDrag = DragCols(colIps_, 2, nc + 1, keys, colX, cw, ty + 4.0f, headerH - 8.0f);
+    const bool colDrag = DragCols(colIps_, 2, nc, keys, colX, cw, ty + 4.0f, kTableHeaderH - 8.0f);
     if (colDrag) layout();
-    {
-        const bool active = (ipsSortCol_ == 0);
-        std::string lab = TR(ipGroup_ ? "域名" : "IP");
-        if (active) lab += ipsSortDesc_ ? " ↓" : " ↑";
-        if (!colDrag && Clickable(ui::kIdIpHdr, colX[0], ty + 4.0f, cw[0] - 6.0f, headerH - 8.0f)) {
-            if (ipsSortCol_ == 0) ipsSortDesc_ = !ipsSortDesc_;
-            else {
-                ipsSortCol_ = 0;
-                ipsSortDesc_ = false;
-            }
-            SortModel();
-        }
-        p.DrawText(Font::Small, lab, colX[0], ty + 12.0f, active ? kText : kDim);
+    if (DrawTableHeader(p, cols, nc, colX, cw, x + padX, inner, ty, ui::kIdIpHdr, &ipsSortCol_, &ipsSortDesc_,
+                        colDrag)) {
+        SortModel();
     }
-    for (int i = 0; i < nc; ++i) {
-        if (!colDrag && Clickable(ui::kIdIpHdr + 1 + i, colX[i + 1], ty + 4.0f, cw[i + 1] - 6.0f, headerH - 8.0f)) {
-            if (ipsSortCol_ == cols[i].key) ipsSortDesc_ = !ipsSortDesc_;
-            else {
-                ipsSortCol_ = cols[i].key;
-                ipsSortDesc_ = true;
-            }
-            SortModel();
-        }
-        const bool active = (ipsSortCol_ == cols[i].key);
-        std::string lab = TR(cols[i].title);
-        if (active) lab += ipsSortDesc_ ? " ↓" : " ↑";
-        const Color c = active ? kText : kDim;
-        if (cols[i].right) p.DrawTextRight(Font::Small, lab, colX[i + 2] - 10.0f, ty + 12.0f, c);
-        else p.DrawText(Font::Small, lab, colX[i + 1], ty + 12.0f, c);
-    }
-    p.FillRect(x + padX, ty + headerH, inner, 1.0f, WithA(kBorder, 180));
+    const float headerH = kTableHeaderH;
 
     const float ry0 = ty + headerH + 2.0f;
     const float rh = th - headerH - 6.0f;
@@ -2091,41 +2137,44 @@ void App::RenderTargets(Painter& p, float x, float y, float w, float h) {
                 hoverTarget_.path.clear();
                 hoverTarget_.port = 0;
             }
+            const float nty = ry + (rowH - p.TextHeight(Font::Body)) * 0.5f - 1.0f;
+            // 状态列：有活动连接 / 历史。
+            DrawStateCell(p, colX[0], ry + rowH * 0.5f - 1.0f, a.running, "活动中", "历史");
+            // IP 列（弹性）：色点 + IP + 副标题（聚合模式下显示组内 IP 数，其余显示当前有活动的程序名）。
             const bool hasQuota = (a.quotaDayLimit > 0 || a.quotaMonthLimit > 0);
-            const float qw = hasQuota ? std::min(150.0f, cw[0] * 0.42f) : 0.0f;
-            const float textW = cw[0] - 30.0f - (qw > 0.0f ? qw + 12.0f : 0.0f);
+            const float qw = hasQuota ? std::min(150.0f, cw[1] * 0.42f) : 0.0f;
+            const float textW = cw[1] - 30.0f - (qw > 0.0f ? qw + 12.0f : 0.0f);
             const Color dot = kIconPalette[NameHash(a.ip) % 8];
-            p.FillCircle(colX[0] + 8.0f, ry + rowH * 0.5f - 1.0f, 4.0f, dot);
-            const std::string main = a.host.empty() ? a.ip : a.host;
-            p.DrawText(Font::Medium, p.Fit(Font::Medium, main, textW), colX[0] + 22.0f, ry + 4.0f,
+            p.FillCircle(colX[1] + 8.0f, ry + rowH * 0.5f - 1.0f, 4.0f, dot);
+            const std::string& main = a.host.empty() ? a.ip : a.host;
+            p.DrawText(Font::Medium, p.Fit(Font::Medium, a.ip, textW), colX[1] + 22.0f, ry + 4.0f,
                        qOver ? kDeny : kText);
-            // 副标题：域名解析不到时不再只写「未解析域名」，改为显示当前有活动的程序名；
-            // 有域名时补 IP，聚合模式下显示组内 IP 数。
             std::string sub;
-            if (ipGroup_ && a.groupIps > 1) {
-                sub = std::to_string(a.groupIps) + TR(" 个 IP · 主 IP ") + a.ip;
-            } else if (a.host.empty()) {
-                sub = a.liveApp.empty() ? (model_.resolveHostnames ? TR("未解析域名") : std::string()) : a.liveApp;
-            } else {
-                sub = a.ip;
-            }
-            if (a.running) sub += std::string(sub.empty() ? "" : " · ") + TR("有活动连接");
+            if (ipGroup_ && a.groupIps > 1) sub = std::to_string(a.groupIps) + TR(" 个 IP");
+            if (!a.liveApp.empty()) sub += (sub.empty() ? "" : " · ") + a.liveApp;
             if (!sub.empty()) {
-                p.DrawText(Font::Small, p.Fit(Font::Small, sub, textW), colX[0] + 22.0f, ry + 24.0f,
+                p.DrawText(Font::Small, p.Fit(Font::Small, sub, textW), colX[1] + 22.0f, ry + 24.0f,
                            a.running ? kDim : kFaint);
             }
             if (qw > 0.0f) {
-                DrawQuotaCell(p, colX[0] + cw[0] - qw, ry, qw, rowH - 2.0f, a.quotaDayBytes, a.quotaDayLimit,
+                DrawQuotaCell(p, colX[1] + cw[1] - qw, ry, qw, rowH - 2.0f, a.quotaDayBytes, a.quotaDayLimit,
                               a.quotaMonthBytes, a.quotaMonthLimit, a.quotaState, a.quotaHits);
             }
-            const float nty = ry + (rowH - p.TextHeight(Font::Body)) * 0.5f - 1.0f;
-            for (int c = 0; c < nc; ++c) {
-                const float rx = colX[c + 2] - 10.0f;
+            // 域名列：解析不到时给出明确提示（域名解析关闭时留空）。
+            if (a.host.empty()) {
+                if (model_.resolveHostnames) {
+                    p.DrawText(Font::Small, TR("未解析域名"), colX[2] + 6.0f, nty + 3.0f, kFaint);
+                }
+            } else {
+                p.DrawText(Font::Body, p.Fit(Font::Body, a.host, cw[2] - 12.0f), colX[2] + 6.0f, nty, kText);
+            }
+            for (int c = 3; c < nc; ++c) {
+                const float rx = colX[c + 1] - 10.0f;
                 switch (cols[c].key) {
                 case 3: {
                     p.DrawTextRight(Font::Body, a.apps > 0 ? std::to_string(a.apps) : std::string("-"), rx, nty,
                                     a.apps > 0 ? kDim : kFaint);
-                    if (a.apps > 0 && Hover(colX[c + 1], ry, cw[c + 1], rowH - 2.0f)) {
+                    if (a.apps > 0 && Hover(colX[c], ry, cw[c], rowH - 2.0f)) {
                         hand_ = true;
                         NoteHoverBrief(2, 3, a.ip, main + " · " + TR("应用数"));
                     }
@@ -2134,7 +2183,7 @@ void App::RenderTargets(Painter& p, float x, float y, float w, float h) {
                 case 10: {
                     p.DrawTextRight(Font::Body, a.live > 0 ? std::to_string(a.live) : std::string("-"), rx, nty,
                                     a.live > 0 ? kAllow : kFaint);
-                    if (a.live > 0 && Hover(colX[c + 1], ry, cw[c + 1], rowH - 2.0f)) {
+                    if (a.live > 0 && Hover(colX[c], ry, cw[c], rowH - 2.0f)) {
                         hand_ = true;
                         NoteHoverBrief(2, 0, a.ip, main + " · " + TR("连接数"));
                     }
@@ -2143,7 +2192,7 @@ void App::RenderTargets(Painter& p, float x, float y, float w, float h) {
                 case 11: {
                     p.DrawTextRight(Font::Body, a.portCount > 0 ? std::to_string(a.portCount) : std::string("-"), rx,
                                     nty, a.portCount > 0 ? kDim : kFaint);
-                    if (a.portCount > 0 && Hover(colX[c + 1], ry, cw[c + 1], rowH - 2.0f)) {
+                    if (a.portCount > 0 && Hover(colX[c], ry, cw[c], rowH - 2.0f)) {
                         hand_ = true;
                         NoteHoverBrief(2, 2, a.ip, main + " · " + TR("端口数"));
                     }
@@ -2221,10 +2270,11 @@ void App::RenderIpDetail(Painter& p, float x, float y, float w, float h) {
         }
     }
     const float hHead = 94.0f, hStats = 86.0f;
-    const float hApps = 64.0f + static_cast<float>(std::max<std::size_t>(1, d.apps.size())) * 40.0f + 10.0f;
-    const float hPorts = 58.0f + static_cast<float>(std::max<std::size_t>(1, d.ports.size())) * 30.0f + 12.0f;
-    const float hConns = 64.0f + static_cast<float>(std::max<std::size_t>(1, d.conns.size())) * 34.0f + 10.0f;
-    const float hRecent = 58.0f + static_cast<float>(std::max<std::size_t>(1, d.recent.size())) * 32.0f + 12.0f;
+    // 卡片标题区 + 统一表头 + 每行高度 + 底部留白。
+    const float hApps = kSubTitleH + kTableHeaderH + static_cast<float>(std::max<std::size_t>(1, d.apps.size())) * 40.0f + 10.0f;
+    const float hPorts = kSubTitleH + kTableHeaderH + static_cast<float>(std::max<std::size_t>(1, d.ports.size())) * 30.0f + 12.0f;
+    const float hConns = kSubTitleH + kTableHeaderH + static_cast<float>(std::max<std::size_t>(1, d.conns.size())) * 34.0f + 10.0f;
+    const float hRecent = kSubTitleH + kTableHeaderH + static_cast<float>(std::max<std::size_t>(1, d.recent.size())) * 32.0f + 12.0f;
     const float total = hHead + hStats + hApps + hPorts + hConns + hRecent + gap * 5.0f;
 
     if (Hover(x, topY, w, viewH)) ipDetailScroll_ -= in_.wheel * 52.0f;
@@ -2275,13 +2325,14 @@ void App::RenderIpDetail(Painter& p, float x, float y, float w, float h) {
     }
     cy += hStats + gap;
 
-    // 关联应用（点击表头排序，点击行跳转应用详情）
+    // 关联应用（表头与应用页一致：状态 / 名称 / 接收 / 发送 / 拒绝；点击行跳转应用详情）
     Card(p, x, cy, w, hApps);
     p.DrawText(Font::Medium, TR("关联应用"), x + pad, cy + 13.0f, kText);
     p.DrawTextRight(Font::Small, std::to_string(d.apps.size()) + TR(" 个应用 · 点击表头排序 · 点击行跳转"),
                     x + w - pad, cy + 16.0f, kFaint);
     if (d.apps.empty()) {
-        p.DrawTextCenter(Font::Small, TR("暂无应用数据"), x + w * 0.5f, cy + 50.0f + 20.0f, kFaint);
+        p.DrawTextCenter(Font::Small, TR("暂无应用数据"), x + w * 0.5f,
+                         cy + kSubTitleH + kTableHeaderH + 20.0f, kFaint);
     } else {
         std::vector<DetailAppRef> apps = d.apps;
         const int sc = ipDetAppCol_;
@@ -2298,55 +2349,36 @@ void App::RenderIpDetail(Painter& p, float x, float y, float w, float h) {
             if (cmp == 0) cmp = (a.name.empty() ? a.path : a.name).compare(b.name.empty() ? b.path : b.name);
             return sdesc ? (cmp > 0) : (cmp < 0);
         });
-        const float colSt = 62.0f, colRx = 84.0f, colTx = 84.0f, colDeny = 56.0f;
-        const float nameW = w - pad * 2.0f - colSt - colRx - colTx - colDeny;
-        const float stX = x + pad;
-        const float nx = stX + colSt;
-        const float rxR = nx + nameW + colRx - 8.0f;
-        const float txR = rxR + colTx;
-        const float denyR = txR + colDeny;
-        auto hdr = [&](int col, float hx, float hw, const char* title2, bool right) {
-            const float cx = right ? (hx - hw) : hx;
-            if (Clickable(ui::kIdIpDetAppHdr + col, cx, cy + 32.0f, hw, 26.0f)) {
-                if (ipDetAppCol_ == col) ipDetAppDesc_ = !ipDetAppDesc_;
-                else {
-                    ipDetAppCol_ = col;
-                    ipDetAppDesc_ = (col != 1);
-                }
-            }
-            const bool act = (ipDetAppCol_ == col);
-            std::string lab = TR(title2);
-            if (act) lab += ipDetAppDesc_ ? " ↓" : " ↑";
-            const Color c = act ? kText : kDim;
-            if (right) p.DrawTextRight(Font::Small, lab, hx, cy + 40.0f, c);
-            else p.DrawText(Font::Small, lab, hx, cy + 40.0f, c);
+        const ColDef cols[5] = {
+            { "状态", 62.0f, false, 0, true }, { "名称", 160.0f, false, 1, false }, { "接收", 84.0f, true, 2, true },
+            { "发送", 84.0f, true, 3, true },  { "拒绝", 56.0f, true, 4, true },
         };
-        hdr(0, stX, colSt, "状态", false);
-        hdr(1, nx, nameW - 8.0f, "应用", false);
-        hdr(2, rxR, colRx, "接收", true);
-        hdr(3, txR, colTx, "发送", true);
-        hdr(4, denyR, colDeny, "拒绝", true);
-        p.FillRect(x + pad, cy + 62.0f, w - pad * 2.0f, 1.0f, WithA(kBorder, 160));
+        const float innerW = w - pad * 2.0f;
+        float cw[5];
+        float colX[6];
+        LayoutCols(cols, 5, x + pad, innerW, 1, cw, colX);
+        DrawTableHeader(p, cols, 5, colX, cw, x + pad, innerW, cy + kSubTitleH, ui::kIdIpDetAppHdr,
+                        &ipDetAppCol_, &ipDetAppDesc_, false);
         const float rowH = 40.0f;
+        const float ry0 = cy + kSubTitleH + kTableHeaderH + 2.0f;
         for (std::size_t i = 0; i < apps.size(); ++i) {
             const DetailAppRef& a = apps[i];
-            const float ry = cy + 64.0f + static_cast<float>(i) * rowH;
+            const float ry = ry0 + static_cast<float>(i) * rowH;
             const bool hit = Hover(x + 6.0f, ry, w - 12.0f, rowH - 2.0f);
             if (hit) p.FillRoundRect(x + 6.0f, ry, w - 12.0f, rowH - 2.0f, 8.0f, kCardHover);
             const float ty2 = ry + (rowH - p.TextHeight(Font::Body)) * 0.5f - 1.0f;
-            DrawActiveDot(p, stX + 7.0f, ry + rowH * 0.5f - 1.0f, a.active);
-            p.DrawText(Font::Small, a.active ? TR("活动中") : TR("历史"), stX + 16.0f, ty2 + 3.0f,
-                       a.active ? kAllow : kFaint);
-            AppIcon(p, nx, ry + 6.0f, a.name.empty() ? a.path : a.name, 28.0f);
+            DrawStateCell(p, colX[0], ry + rowH * 0.5f - 1.0f, a.active, "活动中", "历史");
+            AppIcon(p, colX[1] + 6.0f, ry + 6.0f, a.name.empty() ? a.path : a.name, 28.0f);
             const std::string nm = a.name.empty() ? a.path : a.name;
-            p.DrawText(Font::Body, p.Fit(Font::Body, nm, nameW - 44.0f), nx + 36.0f, ry + 2.0f, kText);
+            p.DrawText(Font::Body, p.Fit(Font::Body, nm, cw[1] - 50.0f), colX[1] + 42.0f, ry + 2.0f, kText);
             if (!a.path.empty()) {
-                p.DrawText(Font::Small, p.Fit(Font::Small, a.path, nameW - 44.0f), nx + 36.0f, ry + 20.0f, kFaint);
+                p.DrawText(Font::Small, p.Fit(Font::Small, a.path, cw[1] - 50.0f), colX[1] + 42.0f, ry + 20.0f,
+                           kFaint);
             }
-            p.DrawTextRight(Font::Body, FmtBytes(a.rx), rxR, ty2, kText);
-            p.DrawTextRight(Font::Body, FmtBytes(a.tx), txR, ty2, kText);
-            if (a.denied > 0) p.DrawTextRight(Font::Body, FmtNum(a.denied), denyR, ty2, kDeny);
-            else p.DrawTextRight(Font::Body, "-", denyR, ty2, kFaint);
+            p.DrawTextRight(Font::Body, FmtBytes(a.rx), colX[3] - 10.0f, ty2, kText);
+            p.DrawTextRight(Font::Body, FmtBytes(a.tx), colX[4] - 10.0f, ty2, kText);
+            if (a.denied > 0) p.DrawTextRight(Font::Body, FmtNum(a.denied), colX[5] - 10.0f, ty2, kDeny);
+            else p.DrawTextRight(Font::Body, "-", colX[5] - 10.0f, ty2, kFaint);
             if (Clickable(5400 + static_cast<int>(i), x + 6.0f, ry, w - 12.0f, rowH - 2.0f)) {
                 p.PopClip();
                 OpenAppDetail(AppIdentityKey(a.name, a.path));
@@ -2356,25 +2388,15 @@ void App::RenderIpDetail(Painter& p, float x, float y, float w, float h) {
     }
     cy += hApps + gap;
 
-    // 端口（点击表头或标题排序）
+    // 端口（表头与端口页一致：状态 / 端口 / 服务 / 流量；点击端口设置限速）
     Card(p, x, cy, w, hPorts);
-    if (Clickable(ui::kIdIpDetPortHdr + 3, x + pad, cy + 8.0f, 110.0f, 28.0f)) {
-        if (ipDetPortCol_ == 2) ipDetPortDesc_ = !ipDetPortDesc_;
-        else {
-            ipDetPortCol_ = 2;
-            ipDetPortDesc_ = true;
-        }
-    }
-    {
-        std::string tlab = TR("端口");
-        if (ipDetPortCol_ == 2) tlab += ipDetPortDesc_ ? " ↓" : " ↑";
-        p.DrawText(Font::Medium, tlab, x + pad, cy + 13.0f, kText);
-    }
+    p.DrawText(Font::Medium, TR("端口"), x + pad, cy + 13.0f, kText);
     p.DrawTextRight(Font::Small,
                     std::to_string(d.ports.size()) + TR(" 个端口 · 点击表头排序 · 点击端口设置限速"),
                     x + w - pad, cy + 16.0f, kFaint);
     if (d.ports.empty()) {
-        p.DrawTextCenter(Font::Small, TR("暂无端口数据"), x + w * 0.5f, cy + 50.0f + 16.0f, kFaint);
+        p.DrawTextCenter(Font::Small, TR("暂无端口数据"), x + w * 0.5f,
+                         cy + kSubTitleH + kTableHeaderH + 16.0f, kFaint);
     } else {
         std::vector<DetailPort> ports = d.ports;
         const int sc = ipDetPortCol_;
@@ -2383,59 +2405,58 @@ void App::RenderIpDetail(Painter& p, float x, float y, float w, float h) {
             int cmp = 0;
             if (sc == 0) cmp = CmpVal(static_cast<int>(a.active), static_cast<int>(b.active));
             else if (sc == 1) cmp = CmpVal(a.port, b.port);
-            else cmp = CmpVal(a.bytes, b.bytes);
+            else if (sc == 2) {
+                const char* sa = PortService(a.port);
+                const char* sb = PortService(b.port);
+                cmp = std::strcmp(sa ? sa : "", sb ? sb : "");
+            } else cmp = CmpVal(a.bytes, b.bytes);
             if (cmp == 0) cmp = CmpVal(a.port, b.port);
             return sdesc ? (cmp > 0) : (cmp < 0);
         });
-        auto hdr = [&](int col, float hx, float hw, const char* title2, bool right) {
-            const float cx = right ? (hx - hw) : hx;
-            if (Clickable(ui::kIdIpDetPortHdr + col, cx, cy + 32.0f, hw, 24.0f)) {
-                if (ipDetPortCol_ == col) ipDetPortDesc_ = !ipDetPortDesc_;
-                else {
-                    ipDetPortCol_ = col;
-                    ipDetPortDesc_ = (col != 1);
-                }
-            }
-            const bool act = (ipDetPortCol_ == col);
-            std::string lab = TR(title2);
-            if (act) lab += ipDetPortDesc_ ? " ↓" : " ↑";
-            const Color c = act ? kText : kDim;
-            if (right) p.DrawTextRight(Font::Small, lab, hx, cy + 39.0f, c);
-            else p.DrawText(Font::Small, lab, hx, cy + 39.0f, c);
+        const ColDef cols[4] = {
+            { "状态", 62.0f, false, 0, true }, { "端口", 60.0f, false, 1, false },
+            { "服务", 80.0f, false, 2, false }, { "流量", 150.0f, true, 3, true },
         };
-        hdr(0, x + pad, 56.0f, "状态", false);
-        hdr(1, x + pad + 58.0f, 42.0f, "端口", false);
-        hdr(2, x + w - pad, 90.0f, "流量", true);
+        const float innerW = w - pad * 2.0f;
+        float cw[4];
+        float colX[5];
+        LayoutCols(cols, 4, x + pad, innerW, 2, cw, colX);
+        DrawTableHeader(p, cols, 4, colX, cw, x + pad, innerW, cy + kSubTitleH, ui::kIdIpDetPortHdr,
+                        &ipDetPortCol_, &ipDetPortDesc_, false);
         std::uint64_t maxB = 1;
         for (const DetailPort& e : ports) maxB = std::max(maxB, e.bytes);
-        const float barX = x + pad + 154.0f;
-        const float barW = std::max(60.0f, w - pad * 2.0f - 154.0f - 96.0f);
+        const float barX = colX[3] + 6.0f;
+        const float barW = std::max(40.0f, cw[3] - 6.0f - 66.0f);
+        const float rowH = 30.0f;
+        const float ry0 = cy + kSubTitleH + kTableHeaderH + 2.0f;
         for (std::size_t i = 0; i < ports.size(); ++i) {
             const DetailPort& e = ports[i];
-            const float ry = cy + 58.0f + static_cast<float>(i) * 30.0f;
-            const bool hit = Hover(x + 6.0f, ry, w - 12.0f, 28.0f);
-            if (hit) p.FillRoundRect(x + 6.0f, ry, w - 12.0f, 28.0f, 8.0f, kCardHover);
-            DrawActiveDot(p, x + pad + 6.0f, ry + 10.0f, e.active);
-            p.DrawText(Font::Small, e.active ? TR("活动中") : TR("历史"), x + pad + 15.0f, ry + 4.0f,
-                       e.active ? kAllow : kFaint);
+            const float ry = ry0 + static_cast<float>(i) * rowH;
+            const bool hit = Hover(x + 6.0f, ry, w - 12.0f, rowH - 2.0f);
+            if (hit) p.FillRoundRect(x + 6.0f, ry, w - 12.0f, rowH - 2.0f, 8.0f, kCardHover);
+            const float ty2 = ry + (rowH - p.TextHeight(Font::Body)) * 0.5f - 1.0f;
+            DrawStateCell(p, colX[0], ry + rowH * 0.5f - 1.0f, e.active, "活动中", "历史");
             const bool hasLim = e.limitRx > 0 || e.limitTx > 0;
-            p.DrawText(Font::Medium, std::to_string(e.port), x + pad + 58.0f, ry, hasLim ? kWarn : kText);
+            p.DrawText(Font::Medium, std::to_string(e.port), colX[1] + 6.0f, ty2, hasLim ? kWarn : kText);
             if (hasLim) {
                 std::string ls = std::string(TR("限")) + " ↓" +
                                  (e.limitRx > 0 ? std::to_string(e.limitRx) : std::string("∞")) + " ↑" +
                                  (e.limitTx > 0 ? std::to_string(e.limitTx) : std::string("∞"));
-                p.DrawText(Font::Small, p.Fit(Font::Small, ls, 92.0f), x + pad + 104.0f, ry + 4.0f, kWarn);
+                p.DrawText(Font::Small, p.Fit(Font::Small, ls, cw[2] - 12.0f), colX[2] + 6.0f, ty2 + 3.0f, kWarn);
             } else {
                 const char* svc = PortService(e.port);
-                if (svc && *svc) p.DrawText(Font::Small, p.Fit(Font::Small, svc, 46.0f), x + pad + 104.0f, ry + 4.0f,
-                                            kFaint);
+                if (svc && *svc) {
+                    p.DrawText(Font::Small, p.Fit(Font::Small, svc, cw[2] - 12.0f), colX[2] + 6.0f, ty2 + 3.0f,
+                               kFaint);
+                }
             }
-            p.FillRoundRect(barX, ry + 7.0f, barW, 7.0f, 3.5f, WithA(kBorder, 160));
+            p.FillRoundRect(barX, ry + rowH * 0.5f - 3.5f, barW, 7.0f, 3.5f, WithA(kBorder, 160));
             const float frac = static_cast<float>(e.bytes) / static_cast<float>(maxB);
-            if (frac > 0.0f)
-                p.FillRoundRect(barX, ry + 7.0f, std::max(5.0f, barW * frac), 7.0f, 3.5f, kTeal);
-            p.DrawTextRight(Font::Small, FmtBytes(e.bytes), x + w - pad, ry + 3.0f, kText);
-            if (Clickable(6800 + static_cast<int>(i), x + 6.0f, ry, w - 12.0f, 28.0f)) {
+            if (frac > 0.0f) {
+                p.FillRoundRect(barX, ry + rowH * 0.5f - 3.5f, std::max(5.0f, barW * frac), 7.0f, 3.5f, kTeal);
+            }
+            p.DrawTextRight(Font::Small, FmtBytes(e.bytes), colX[4] - 10.0f, ty2 + 3.0f, kText);
+            if (Clickable(6800 + static_cast<int>(i), x + 6.0f, ry, w - 12.0f, rowH - 2.0f)) {
                 const std::string pstr = std::to_string(e.port);
                 OpenLimitDialog(2, pstr, std::string(TR("端口 ")) + pstr, e.limitRx, e.limitTx, e.limitHits);
             }
@@ -2443,41 +2464,39 @@ void App::RenderIpDetail(Painter& p, float x, float y, float w, float h) {
     }
     cy += hPorts + gap;
 
-    // 当前连接
+    // 当前连接（表头与连接页同一套样式）
     Card(p, x, cy, w, hConns);
     p.DrawText(Font::Medium, TR("当前连接"), x + pad, cy + 13.0f, kText);
     p.DrawTextRight(Font::Small, std::to_string(d.conns.size()) + TR(" 条"), x + w - pad, cy + 16.0f, kFaint);
     if (d.conns.empty()) {
-        p.DrawTextCenter(Font::Small, TR("暂无连接"), x + w * 0.5f, cy + 50.0f + 18.0f, kFaint);
+        p.DrawTextCenter(Font::Small, TR("暂无连接"), x + w * 0.5f,
+                         cy + kSubTitleH + kTableHeaderH + 18.0f, kFaint);
     } else {
-        const float colPid = 64.0f, colR = 88.0f, colL = 88.0f, colP = 56.0f, colS = 80.0f;
-        const float nameW = w - pad * 2.0f - colPid - colR - colL - colP - colS;
-        float hx = x + pad;
-        p.DrawText(Font::Small, TR("应用"), hx, cy + 42.0f, kDim);
-        p.DrawText(Font::Small, "PID", hx + nameW + 4.0f, cy + 42.0f, kDim);
-        p.DrawTextRight(Font::Small, TR("远程端口"), hx + nameW + colPid + colR - 8.0f, cy + 42.0f, kDim);
-        p.DrawTextRight(Font::Small, TR("本地端口"), hx + nameW + colPid + colR + colL - 8.0f, cy + 42.0f, kDim);
-        p.DrawText(Font::Small, TR("协议"), hx + nameW + colPid + colR + colL + 6.0f, cy + 42.0f, kDim);
-        p.DrawText(Font::Small, TR("状态"), hx + nameW + colPid + colR + colL + colP + 6.0f, cy + 42.0f, kDim);
-        p.FillRect(x + pad, cy + 62.0f, w - pad * 2.0f, 1.0f, WithA(kBorder, 160));
+        const ColDef cols[6] = {
+            { "应用", 160.0f, false, 0 }, { "PID", 64.0f, false, 1 },     { "远程端口", 88.0f, true, 2 },
+            { "本地端口", 88.0f, true, 3 }, { "协议", 56.0f, false, 4 },   { "状态", 80.0f, false, 5 },
+        };
+        const float innerW = w - pad * 2.0f;
+        float cw[6];
+        float colX[7];
+        LayoutCols(cols, 6, x + pad, innerW, 0, cw, colX);
+        DrawTableHeader(p, cols, 6, colX, cw, x + pad, innerW, cy + kSubTitleH, 0, nullptr, nullptr, false);
+        const float ry0 = cy + kSubTitleH + kTableHeaderH + 2.0f;
         for (std::size_t i = 0; i < d.conns.size(); ++i) {
             const DetailConn& c = d.conns[i];
-            const float ry = cy + 64.0f + static_cast<float>(i) * 34.0f;
+            const float ry = ry0 + static_cast<float>(i) * 34.0f;
             const bool hit = Hover(x + 6.0f, ry, w - 12.0f, 34.0f - 2.0f);
             if (hit) p.FillRoundRect(x + 6.0f, ry, w - 12.0f, 34.0f - 2.0f, 8.0f, kCardHover);
             const float ty2 = ry + (34.0f - p.TextHeight(Font::Body)) * 0.5f - 1.0f;
             const std::string nm = c.name.empty() ? ("pid " + std::to_string(c.pid)) : c.name;
-            p.DrawText(Font::Body, p.Fit(Font::Body, nm, nameW - 8.0f), hx, ty2, kText);
-            p.DrawText(Font::Small, std::to_string(c.pid), hx + nameW + 4.0f, ty2 + 3.0f, kDim);
-            p.DrawTextRight(Font::Body, std::to_string(c.rport), hx + nameW + colPid + colR - 8.0f, ty2, kText);
-            p.DrawTextRight(Font::Body, std::to_string(c.lport), hx + nameW + colPid + colR + colL - 8.0f, ty2,
-                            kDim);
-            p.DrawText(Font::Small, c.proto == 17 ? "UDP" : "TCP", hx + nameW + colPid + colR + colL + 6.0f,
-                       ty2 + 3.0f, kDim);
+            p.DrawText(Font::Body, p.Fit(Font::Body, nm, cw[0] - 12.0f), colX[0] + 6.0f, ty2, kText);
+            p.DrawText(Font::Small, std::to_string(c.pid), colX[1] + 6.0f, ty2 + 3.0f, kDim);
+            p.DrawTextRight(Font::Body, std::to_string(c.rport), colX[3] - 10.0f, ty2, kText);
+            p.DrawTextRight(Font::Body, std::to_string(c.lport), colX[4] - 10.0f, ty2, kDim);
+            p.DrawText(Font::Small, c.proto == 17 ? "UDP" : "TCP", colX[4] + 6.0f, ty2 + 3.0f, kDim);
             const bool isEst = (c.state == 5u);
             const Color sc = isEst ? kAllow : kWarn;
-            p.DrawText(Font::Small, TcpStateText(c.state), hx + nameW + colPid + colR + colL + colP + 6.0f,
-                       ty2 + 3.0f, sc);
+            p.DrawText(Font::Small, TcpStateText(c.state), colX[5] + 6.0f, ty2 + 3.0f, sc);
             if (Clickable(6600 + static_cast<int>(i), x + 6.0f, ry, w - 12.0f, 34.0f - 2.0f)) {
                 if (!c.name.empty()) {
                     p.PopClip();
@@ -2495,30 +2514,31 @@ void App::RenderIpDetail(Painter& p, float x, float y, float w, float h) {
     p.DrawTextRight(Font::Small, std::to_string(d.recent.size()) + TR(" 条 · 保留 30 天"), x + w - pad,
                     cy + 16.0f, kFaint);
     if (d.recent.empty()) {
-        p.DrawTextCenter(Font::Small, TR("暂无最近连接记录"), x + w * 0.5f, cy + 50.0f + 16.0f, kFaint);
+        p.DrawTextCenter(Font::Small, TR("暂无最近连接记录"), x + w * 0.5f,
+                         cy + kSubTitleH + kTableHeaderH + 16.0f, kFaint);
     } else {
-        const float colTime = 128.0f, colPort = 68.0f, colProto = 56.0f, colCnt = 60.0f;
-        const float appW = w - pad * 2.0f - colTime - colPort - colProto - colCnt;
-        const float t0 = x + pad;
-        const float appX = t0 + colTime;
-        p.DrawText(Font::Small, TR("时间"), t0, cy + 40.0f, kDim);
-        p.DrawText(Font::Small, TR("应用"), appX, cy + 40.0f, kDim);
-        p.DrawTextRight(Font::Small, TR("端口"), appX + appW + colPort - 8.0f, cy + 40.0f, kDim);
-        p.DrawText(Font::Small, TR("协议"), appX + appW + colPort + 8.0f, cy + 40.0f, kDim);
-        p.DrawTextRight(Font::Small, TR("次数"), x + w - pad, cy + 40.0f, kDim);
-        p.FillRect(x + pad, cy + 58.0f, w - pad * 2.0f, 1.0f, WithA(kBorder, 160));
+        const ColDef cols[5] = {
+            { "时间", 128.0f, false, 0 }, { "应用", 160.0f, false, 1 }, { "端口", 68.0f, true, 2 },
+            { "协议", 56.0f, false, 3 },  { "次数", 60.0f, true, 4 },
+        };
+        const float innerW = w - pad * 2.0f;
+        float cw[5];
+        float colX[6];
+        LayoutCols(cols, 5, x + pad, innerW, 1, cw, colX);
+        DrawTableHeader(p, cols, 5, colX, cw, x + pad, innerW, cy + kSubTitleH, 0, nullptr, nullptr, false);
+        const float ry0 = cy + kSubTitleH + kTableHeaderH + 2.0f;
         for (std::size_t i = 0; i < d.recent.size(); ++i) {
             const DetailRecent& r = d.recent[i];
-            const float ry = cy + 60.0f + static_cast<float>(i) * 32.0f;
+            const float ry = ry0 + static_cast<float>(i) * 32.0f;
             const bool hit = Hover(x + 6.0f, ry, w - 12.0f, 30.0f);
             if (hit) p.FillRoundRect(x + 6.0f, ry, w - 12.0f, 30.0f, 8.0f, kCardHover);
             const float ty2 = ry + (30.0f - p.TextHeight(Font::Body)) * 0.5f - 1.0f;
-            p.DrawText(Font::Small, FmtRecentTime(r.ts), t0, ty2 + 3.0f, kDim);
+            p.DrawText(Font::Small, FmtRecentTime(r.ts), colX[0] + 6.0f, ty2 + 3.0f, kDim);
             const std::string nm = r.name.empty() ? r.path : r.name;
-            p.DrawText(Font::Body, p.Fit(Font::Body, nm, appW - 12.0f), appX, ty2, kText);
-            p.DrawTextRight(Font::Body, std::to_string(r.port), appX + appW + colPort - 8.0f, ty2, kText);
-            p.DrawText(Font::Small, r.proto == 17 ? "UDP" : "TCP", appX + appW + colPort + 8.0f, ty2 + 3.0f, kDim);
-            p.DrawTextRight(Font::Small, std::to_string(r.count), x + w - pad, ty2 + 3.0f, kFaint);
+            p.DrawText(Font::Body, p.Fit(Font::Body, nm, cw[1] - 12.0f), colX[1] + 6.0f, ty2, kText);
+            p.DrawTextRight(Font::Body, std::to_string(r.port), colX[3] - 10.0f, ty2, kText);
+            p.DrawText(Font::Small, r.proto == 17 ? "UDP" : "TCP", colX[3] + 6.0f, ty2 + 3.0f, kDim);
+            p.DrawTextRight(Font::Small, std::to_string(r.count), colX[5] - 10.0f, ty2 + 3.0f, kFaint);
             if (Clickable(6900 + static_cast<int>(i), x + 6.0f, ry, w - 12.0f, 30.0f)) {
                 const std::string ident = AppIdentityKey(r.name, r.path);
                 if (!ident.empty()) {
@@ -2572,47 +2592,37 @@ void App::RenderPorts(Painter& p, float x, float y, float w, float h) {
 
     const float padX = 18.0f;
     const float inner = w - padX * 2.0f;
-    constexpr int kCols = 9;
+    constexpr int kCols = 10;
     const ColDef cols[kCols] = {
-        { "端口", 80.0f, false, 0 }, { "服务", 150.0f, false, 1 }, { "应用数", 56.0f, true, 2 },
-        { "连接数", 54.0f, true, 7 }, { "IP 数", 50.0f, true, 8 },  { "接收", 84.0f, true, 3 },
-        { "发送", 84.0f, true, 4 },  { "拒绝", 54.0f, true, 5 },   { "最近", 68.0f, true, 6 },
+        { "状态", 72.0f, false, 9, true }, { "端口", 80.0f, false, 0, false }, { "服务", 150.0f, false, 1, false },
+        { "应用数", 56.0f, true, 2, true }, { "连接数", 54.0f, true, 7, true }, { "IP 数", 50.0f, true, 8, true },
+        { "接收", 84.0f, true, 3, true },   { "发送", 84.0f, true, 4, true },   { "拒绝", 54.0f, true, 5, true },
+        { "最近", 68.0f, true, 6, true },
     };
-    float cw[kCols + 1];
+    float cw[kCols];
     float colX[kCols + 1];
-    int keys[kCols + 1];
-    const float restW = inner - cols[0].w - cols[2].w - cols[3].w - cols[4].w - cols[5].w - cols[6].w -
-                        cols[7].w - cols[8].w;
+    int keys[kCols];
+    const float restW = inner - cols[0].w - cols[1].w - cols[3].w - cols[4].w - cols[5].w - cols[6].w -
+                        cols[7].w - cols[8].w - cols[9].w;
     cw[0] = cols[0].w;
-    cw[1] = std::max(80.0f, restW);
-    for (int i = 2; i < kCols; ++i) cw[i] = cols[i].w;
+    cw[1] = cols[1].w;
+    cw[2] = std::max(80.0f, restW);
+    for (int i = 3; i < kCols; ++i) cw[i] = cols[i].w;
     for (int i = 0; i < kCols; ++i) keys[i] = cols[i].key;
     auto layout = [&]() {
-        FitCols(colPorts_, kCols, keys, cw, inner, 1);  // 服务列为弹性列
+        FitCols(colPorts_, kCols, keys, cw, inner, 2);  // 服务列为弹性列
         colX[0] = x + padX;
         for (int i = 0; i < kCols; ++i) colX[i + 1] = colX[i] + cw[i];
     };
     layout();
 
-    const float headerH = 38.0f;
+    const float headerH = kTableHeaderH;
     const bool colDrag = DragCols(colPorts_, 3, kCols, keys, colX, cw, ty + 4.0f, headerH - 8.0f);
     if (colDrag) layout();
-    for (int i = 0; i < kCols; ++i) {
-        if (!colDrag && Clickable(ui::kIdPortHdr + i, colX[i], ty + 4.0f, cw[i] - 6.0f, headerH - 8.0f)) {
-            if (portsSortCol_ == cols[i].key) portsSortDesc_ = !portsSortDesc_;
-            else {
-                portsSortCol_ = cols[i].key;
-                portsSortDesc_ = (cols[i].key != 0 && cols[i].key != 1);
-            }
-        }
-        const bool active = (portsSortCol_ == cols[i].key);
-        std::string lab = TR(cols[i].title);
-        if (active) lab += portsSortDesc_ ? " ↓" : " ↑";
-        const Color c = active ? kText : kDim;
-        if (cols[i].right) p.DrawTextRight(Font::Small, lab, colX[i + 1] - 10.0f, ty + 12.0f, c);
-        else p.DrawText(Font::Small, lab, colX[i] + 4.0f, ty + 12.0f, c);
-    }
-    p.FillRect(x + padX, ty + headerH, inner, 1.0f, WithA(kBorder, 180));
+    DrawTableHeader(p, cols, kCols, colX, cw, x + padX, inner, ty, ui::kIdPortHdr, &portsSortCol_,
+                    &portsSortDesc_, colDrag);
+    // 表头点击可能刚改了排序：按新键重算一次视图。
+    EnsurePortsView();
 
     const float ry0 = ty + headerH + 2.0f;
     const float rh = th - headerH - 6.0f;
@@ -2649,20 +2659,19 @@ void App::RenderPorts(Painter& p, float x, float y, float w, float h) {
             });
             const float nty = ry + (rowH - p.TextHeight(Font::Body)) * 0.5f - 1.0f;
             const std::string pstr = std::to_string(r.port);
-            p.DrawText(Font::Medium, pstr, colX[0] + 4.0f, nty - 1.0f, limited ? kWarn : kText);
-            if (limited) p.FillCircle(colX[0] - 6.0f, ry + rowH * 0.5f - 1.0f, 3.0f, kWarn);
+            // 状态列：当前有活动连接 / 仅历史记录。
+            DrawStateCell(p, colX[0], ry + rowH * 0.5f - 1.0f, r.running, "活动中", "历史");
+            p.DrawText(Font::Medium, pstr, colX[1] + 6.0f, nty - 1.0f, limited ? kWarn : kText);
             const char* svc = PortService(r.port);
-            p.DrawText(Font::Body, p.Fit(Font::Body, svc && *svc ? svc : "-", cw[1] - 12.0f), colX[1] + 4.0f, nty,
+            p.DrawText(Font::Body, p.Fit(Font::Body, svc && *svc ? svc : "-", cw[2] - 12.0f), colX[2] + 6.0f, nty,
                        svc && *svc ? kText : kFaint);
-            // 端口页补「当前程序名 + 运行状态」：服务名右侧跟一个状态点，程序名在端口号下方一行。
-            if (!r.liveApp.empty() || r.running) {
-                std::string st = r.running ? TR("有活动连接") : TR("无活动连接");
-                if (!r.liveApp.empty()) st = r.liveApp + " · " + st;
-                p.DrawText(Font::Small, p.Fit(Font::Small, st, cw[1] - 12.0f), colX[1] + 4.0f, nty + 17.0f,
+            // 服务名下方补当前在该端口上有活动连接的程序名（运行状态已移到状态列）。
+            if (!r.liveApp.empty()) {
+                p.DrawText(Font::Small, p.Fit(Font::Small, r.liveApp, cw[2] - 12.0f), colX[2] + 6.0f, nty + 17.0f,
                            r.running ? kAllow : kFaint);
             }
-            for (int c = 2; c < kCols; ++c) {
-                const float rxr = colX[c] + cw[c] - 10.0f;
+            for (int c = 3; c < kCols; ++c) {
+                const float rxr = colX[c + 1] - 10.0f;
                 switch (cols[c].key) {
                 case 2: {
                     p.DrawTextRight(Font::Body, r.apps ? std::to_string(r.apps) : std::string("-"), rxr, nty,
@@ -2754,9 +2763,10 @@ void App::RenderPortDetail(Painter& p, float x, float y, float w, float h) {
     const char* svc = PortService(d.port);
     const std::string svcName = svc && *svc ? svc : "-";
     const float hHead = 96.0f, hStats = 86.0f;
-    const float hApps = 64.0f + static_cast<float>(std::max<std::size_t>(1, d.apps.size())) * 34.0f + 12.0f;
-    const float hIps = 64.0f + static_cast<float>(std::max<std::size_t>(1, d.ips.size())) * 32.0f + 12.0f;
-    const float hConns = 64.0f + static_cast<float>(std::max<std::size_t>(1, d.conns.size())) * 34.0f + 12.0f;
+    // 卡片标题区 + 统一表头 + 每行高度 + 底部留白。
+    const float hApps = kSubTitleH + kTableHeaderH + static_cast<float>(std::max<std::size_t>(1, d.apps.size())) * 38.0f + 12.0f;
+    const float hIps = kSubTitleH + kTableHeaderH + static_cast<float>(std::max<std::size_t>(1, d.ips.size())) * 34.0f + 12.0f;
+    const float hConns = kSubTitleH + kTableHeaderH + static_cast<float>(std::max<std::size_t>(1, d.conns.size())) * 34.0f + 12.0f;
     const float totalH = hHead + hStats + hApps + hIps + hConns + gap * 4.0f;
     if (Hover(x, topY, w, viewH)) portDetailScroll_ -= in_.wheel * 52.0f;
     const float maxScroll = std::max(0.0f, totalH - viewH);
@@ -2805,130 +2815,149 @@ void App::RenderPortDetail(Painter& p, float x, float y, float w, float h) {
     }
     cy += hStats + gap;
 
-    // 使用该端口的应用（表头可排序）
+    // 子列表的「活动中」判定：当前连接里还有该应用 / 该目标即视为活动中。
+    auto appActive = [&d](const std::string& name) {
+        if (name.empty()) return false;
+        for (const PortDetailData::Conn& c : d.conns) {
+            if (c.name == name) return true;
+        }
+        return false;
+    };
+    auto ipActive = [&d](const std::string& ip) {
+        for (const PortDetailData::Conn& c : d.conns) {
+            if (c.raddr == ip) return true;
+        }
+        return false;
+    };
+    auto ipHost = [this](const std::string& ip) -> std::string {
+        auto it = model_.ipHost.find(ip);
+        return it == model_.ipHost.end() ? std::string() : it->second;
+    };
+
+    // 使用该端口的应用（表头与应用页一致：状态 / 名称 / 流量）
     {
         Card(p, x, cy, w, hApps);
-        const float nameX = x + pad;
-        const float valR = x + w - pad;
-        p.DrawText(Font::Small, std::string(TR("使用该端口的应用")) + " · " + std::to_string(d.apps.size()), nameX,
-                   cy + 14.0f, kDim);
+        p.DrawText(Font::Small, std::string(TR("使用该端口的应用")) + " · " + std::to_string(d.apps.size()),
+                   x + pad, cy + 14.0f, kDim);
         std::vector<const PortDetailData::AppRef*> list;
         list.reserve(d.apps.size());
         for (const auto& a : d.apps) list.push_back(&a);
         const int col = portDetAppCol_;
         const bool desc = portDetAppDesc_;
-        std::sort(list.begin(), list.end(), [col, desc](const PortDetailData::AppRef* a,
-                                                        const PortDetailData::AppRef* b) {
-            const int cmp = (col == 0) ? a->name.compare(b->name) : CmpVal(a->bytes, b->bytes);
+        std::sort(list.begin(), list.end(), [col, desc, &appActive](const PortDetailData::AppRef* a,
+                                                                    const PortDetailData::AppRef* b) {
+            int cmp = 0;
+            if (col == 0) {
+                cmp = CmpVal(static_cast<int>(appActive(a->name)), static_cast<int>(appActive(b->name)));
+            } else if (col == 1) {
+                cmp = a->name.compare(b->name);
+            } else {
+                cmp = CmpVal(a->bytes, b->bytes);
+            }
+            if (cmp == 0) cmp = a->name.compare(b->name);
             return desc ? (cmp > 0) : (cmp < 0);
         });
-        if (Clickable(6100, nameX, cy + 34.0f, 170.0f, 22.0f)) {
-            if (portDetAppCol_ == 0) portDetAppDesc_ = !portDetAppDesc_;
-            else {
-                portDetAppCol_ = 0;
-                portDetAppDesc_ = false;
-            }
-        }
-        p.DrawText(Font::Small,
-                   std::string(TR("应用")) + (portDetAppCol_ == 0 ? (portDetAppDesc_ ? " ↓" : " ↑") : ""), nameX,
-                   cy + 36.0f, portDetAppCol_ == 0 ? kText : kDim);
-        if (Clickable(6101, valR - 120.0f, cy + 34.0f, 120.0f, 22.0f)) {
-            if (portDetAppCol_ == 1) portDetAppDesc_ = !portDetAppDesc_;
-            else {
-                portDetAppCol_ = 1;
-                portDetAppDesc_ = true;
-            }
-        }
-        p.DrawTextRight(Font::Small,
-                        std::string(TR("流量")) + (portDetAppCol_ == 1 ? (portDetAppDesc_ ? " ↓" : " ↑") : ""), valR,
-                        cy + 36.0f, portDetAppCol_ == 1 ? kText : kDim);
-        float ry = cy + 62.0f;
-        if (list.empty()) p.DrawText(Font::Small, TR("暂无记录"), nameX, ry + 2.0f, kFaint);
+        const ColDef cols[3] = {
+            { "状态", 62.0f, false, 0, true }, { "名称", 160.0f, false, 1, false }, { "流量", 90.0f, true, 2, true },
+        };
+        const float innerW = w - pad * 2.0f;
+        float cw[3];
+        float colX[4];
+        LayoutCols(cols, 3, x + pad, innerW, 1, cw, colX);
+        DrawTableHeader(p, cols, 3, colX, cw, x + pad, innerW, cy + kSubTitleH, ui::kIdPortDetAppHdr,
+                        &portDetAppCol_, &portDetAppDesc_, false);
+        const float rowH = 38.0f;
+        float ry = cy + kSubTitleH + kTableHeaderH + 2.0f;
+        if (list.empty()) p.DrawText(Font::Small, TR("暂无记录"), colX[1] + 6.0f, ry + 2.0f, kFaint);
         for (std::size_t k = 0; k < list.size() && k < 40; ++k) {
             const PortDetailData::AppRef& a = *list[k];
-            const bool hit = Hover(x + 6.0f, ry - 2.0f, w - 20.0f, 32.0f);
+            const bool hit = Hover(x + 6.0f, ry, w - 20.0f, rowH - 2.0f);
             if (hit) {
-                p.FillRoundRect(x + 6.0f, ry - 2.0f, w - 20.0f, 32.0f, 8.0f, kCardHover);
+                p.FillRoundRect(x + 6.0f, ry, w - 20.0f, rowH - 2.0f, 8.0f, kCardHover);
                 hand_ = true;
             }
-            p.DrawText(Font::Body, p.Fit(Font::Body, a.name.empty() ? a.path : a.name, w * 0.5f - pad), nameX,
-                       ry + 1.0f, kText);
-            p.DrawTextRight(Font::Body, FmtBytes(a.bytes), valR, ry + 1.0f, kText);
-            if (Clickable(6200 + static_cast<int>(k), x + 6.0f, ry - 2.0f, w - 20.0f, 32.0f)) {
+            DrawStateCell(p, colX[0], ry + rowH * 0.5f - 1.0f, appActive(a.name), "活动中", "历史");
+            AppIcon(p, colX[1] + 6.0f, ry + 5.0f, a.name.empty() ? a.path : a.name, 28.0f);
+            p.DrawText(Font::Body, p.Fit(Font::Body, a.name.empty() ? a.path : a.name, cw[1] - 50.0f),
+                       colX[1] + 42.0f, ry + 1.0f, kText);
+            if (!a.path.empty()) {
+                p.DrawText(Font::Small, p.Fit(Font::Small, a.path, cw[1] - 50.0f), colX[1] + 42.0f, ry + 19.0f,
+                           kFaint);
+            }
+            p.DrawTextRight(Font::Body, a.bytes > 0 ? FmtBytes(a.bytes) : std::string("-"), colX[3] - 10.0f,
+                            ry + 9.0f, a.bytes > 0 ? kText : kFaint);
+            if (Clickable(6200 + static_cast<int>(k), x + 6.0f, ry, w - 20.0f, rowH - 2.0f)) {
                 p.PopClip();
                 OpenAppDetail(AppIdentityKey(a.name, a.path));
                 return;
             }
-            ry += 34.0f;
+            ry += rowH;
         }
     }
     cy += hApps + gap;
 
-    // 目标 IP（表头可排序）
+    // 访问过的目标 IP（表头与 IP 页一致：状态 / IP / 域名 / 流量）
     {
         Card(p, x, cy, w, hIps);
-        const float nameX = x + pad;
-        const float valR = x + w - pad;
-        p.DrawText(Font::Small, std::string(TR("访问过的目标 IP")) + " · " + std::to_string(d.ips.size()), nameX,
+        p.DrawText(Font::Small, std::string(TR("访问过的目标 IP")) + " · " + std::to_string(d.ips.size()), x + pad,
                    cy + 14.0f, kDim);
         std::vector<const PortDetailData::IpRef*> list;
         list.reserve(d.ips.size());
         for (const auto& a : d.ips) list.push_back(&a);
         const int col = portDetIpCol_;
         const bool desc = portDetIpDesc_;
-        std::sort(list.begin(), list.end(), [col, desc](const PortDetailData::IpRef* a,
-                                                        const PortDetailData::IpRef* b) {
-            const int cmp = (col == 0) ? a->ip.compare(b->ip) : CmpVal(a->bytes, b->bytes);
+        std::sort(list.begin(), list.end(), [col, desc, &ipActive, &ipHost](const PortDetailData::IpRef* a,
+                                                                           const PortDetailData::IpRef* b) {
+            int cmp = 0;
+            if (col == 0) cmp = CmpVal(static_cast<int>(ipActive(a->ip)), static_cast<int>(ipActive(b->ip)));
+            else if (col == 1) cmp = a->ip.compare(b->ip);
+            else if (col == 2) cmp = ipHost(a->ip).compare(ipHost(b->ip));
+            else cmp = CmpVal(a->bytes, b->bytes);
+            if (cmp == 0) cmp = a->ip.compare(b->ip);
             return desc ? (cmp > 0) : (cmp < 0);
         });
-        if (Clickable(6110, nameX, cy + 34.0f, 170.0f, 22.0f)) {
-            if (portDetIpCol_ == 0) portDetIpDesc_ = !portDetIpDesc_;
-            else {
-                portDetIpCol_ = 0;
-                portDetIpDesc_ = false;
-            }
-        }
-        p.DrawText(Font::Small, std::string(TR("目标 IP")) + (portDetIpCol_ == 0 ? (portDetIpDesc_ ? " ↓" : " ↑") : ""),
-                   nameX, cy + 36.0f, portDetIpCol_ == 0 ? kText : kDim);
-        if (Clickable(6111, valR - 120.0f, cy + 34.0f, 120.0f, 22.0f)) {
-            if (portDetIpCol_ == 1) portDetIpDesc_ = !portDetIpDesc_;
-            else {
-                portDetIpCol_ = 1;
-                portDetIpDesc_ = true;
-            }
-        }
-        p.DrawTextRight(Font::Small,
-                        std::string(TR("流量")) + (portDetIpCol_ == 1 ? (portDetIpDesc_ ? " ↓" : " ↑") : ""), valR,
-                        cy + 36.0f, portDetIpCol_ == 1 ? kText : kDim);
-        float ry = cy + 62.0f;
-        if (list.empty()) p.DrawText(Font::Small, TR("暂无记录"), nameX, ry + 2.0f, kFaint);
+        const ColDef cols[4] = {
+            { "状态", 62.0f, false, 0, true }, { "IP", 150.0f, false, 1, false },
+            { "域名", 160.0f, false, 2, false }, { "流量", 90.0f, true, 3, true },
+        };
+        const float innerW = w - pad * 2.0f;
+        float cw[4];
+        float colX[5];
+        LayoutCols(cols, 4, x + pad, innerW, 2, cw, colX);
+        DrawTableHeader(p, cols, 4, colX, cw, x + pad, innerW, cy + kSubTitleH, ui::kIdPortDetIpHdr,
+                        &portDetIpCol_, &portDetIpDesc_, false);
+        const float rowH = 34.0f;
+        float ry = cy + kSubTitleH + kTableHeaderH + 2.0f;
+        if (list.empty()) p.DrawText(Font::Small, TR("暂无记录"), colX[1] + 6.0f, ry + 2.0f, kFaint);
         for (std::size_t k = 0; k < list.size() && k < 40; ++k) {
             const PortDetailData::IpRef& a = *list[k];
-            const bool hit = Hover(x + 6.0f, ry - 2.0f, w - 20.0f, 30.0f);
+            const bool hit = Hover(x + 6.0f, ry, w - 20.0f, rowH - 2.0f);
             if (hit) {
-                p.FillRoundRect(x + 6.0f, ry - 2.0f, w - 20.0f, 30.0f, 8.0f, kCardHover);
+                p.FillRoundRect(x + 6.0f, ry, w - 20.0f, rowH - 2.0f, 8.0f, kCardHover);
                 hand_ = true;
             }
-            p.DrawText(Font::Body, p.Fit(Font::Body, a.ip, w * 0.5f - pad), nameX, ry, kText);
-            p.DrawTextRight(Font::Body, a.bytes > 0 ? FmtBytes(a.bytes) : std::string("-"), valR, ry,
+            const float ty2 = ry + (rowH - p.TextHeight(Font::Body)) * 0.5f - 1.0f;
+            DrawStateCell(p, colX[0], ry + rowH * 0.5f - 1.0f, ipActive(a.ip), "活动中", "历史");
+            p.DrawText(Font::Body, p.Fit(Font::Body, a.ip, cw[1] - 12.0f), colX[1] + 6.0f, ty2, kText);
+            const std::string host = ipHost(a.ip);
+            if (host.empty()) p.DrawText(Font::Small, TR("未解析域名"), colX[2] + 6.0f, ty2 + 3.0f, kFaint);
+            else p.DrawText(Font::Body, p.Fit(Font::Body, host, cw[2] - 12.0f), colX[2] + 6.0f, ty2, kText);
+            p.DrawTextRight(Font::Body, a.bytes > 0 ? FmtBytes(a.bytes) : std::string("-"), colX[4] - 10.0f, ty2,
                             a.bytes > 0 ? kText : kFaint);
-            if (Clickable(6300 + static_cast<int>(k), x + 6.0f, ry - 2.0f, w - 20.0f, 30.0f)) {
+            if (Clickable(6300 + static_cast<int>(k), x + 6.0f, ry, w - 20.0f, rowH - 2.0f)) {
                 p.PopClip();
                 OpenIpDetail(a.ip);
                 return;
             }
-            ry += 32.0f;
+            ry += rowH;
         }
     }
     cy += hIps + gap;
 
-    // 当前活动连接（表头可排序：应用 / 远端地址 / 状态）
+    // 当前活动连接（表头与连接页一致：应用 / PID / 协议 / 远程地址 / 远程端口 / 本地端口 / 状态）
     {
         Card(p, x, cy, w, hConns);
-        const float nameX = x + pad;
-        const float addrX = x + pad + (w - pad * 2.0f) * 0.46f;
-        const float stateR = x + w - pad;
-        p.DrawText(Font::Small, std::string(TR("当前活动连接")) + " · " + std::to_string(d.conns.size()), nameX,
+        p.DrawText(Font::Small, std::string(TR("当前活动连接")) + " · " + std::to_string(d.conns.size()), x + pad,
                    cy + 14.0f, kDim);
         std::vector<const PortDetailData::Conn*> list;
         list.reserve(d.conns.size());
@@ -2938,44 +2967,238 @@ void App::RenderPortDetail(Painter& p, float x, float y, float w, float h) {
         std::sort(list.begin(), list.end(), [col, desc](const PortDetailData::Conn* a, const PortDetailData::Conn* b) {
             int cmp = 0;
             if (col == 0) cmp = a->name.compare(b->name);
-            else if (col == 1) cmp = a->raddr.compare(b->raddr);
+            else if (col == 1) cmp = CmpVal(a->pid, b->pid);
+            else if (col == 2) cmp = CmpVal(a->proto, b->proto);
+            else if (col == 3) cmp = a->raddr.compare(b->raddr);
+            else if (col == 4) cmp = CmpVal(a->rport, b->rport);
+            else if (col == 5) cmp = CmpVal(a->lport, b->lport);
             else cmp = CmpVal(a->state, b->state);
+            if (cmp == 0) cmp = a->name.compare(b->name);
             return desc ? (cmp > 0) : (cmp < 0);
         });
-        static const char* const kConnHead[3] = { "应用", "远端地址", "状态" };
-        const float hx[3] = { nameX, addrX, stateR - 110.0f };
-        for (int i = 0; i < 3; ++i) {
-            if (Clickable(6120 + i, hx[i], cy + 34.0f, i == 2 ? 110.0f : 170.0f, 22.0f)) {
-                if (portDetConnCol_ == i) portDetConnDesc_ = !portDetConnDesc_;
-                else {
-                    portDetConnCol_ = i;
-                    portDetConnDesc_ = false;
-                }
-            }
-            const std::string lab = std::string(TR(kConnHead[i])) +
-                                    (portDetConnCol_ == i ? (portDetConnDesc_ ? " ↓" : " ↑") : "");
-            if (i == 2) p.DrawTextRight(Font::Small, lab, stateR, cy + 36.0f, portDetConnCol_ == i ? kText : kDim);
-            else p.DrawText(Font::Small, lab, hx[i], cy + 36.0f, portDetConnCol_ == i ? kText : kDim);
-        }
-        float ry = cy + 62.0f;
-        if (list.empty()) p.DrawText(Font::Small, TR("当前没有活动连接"), nameX, ry + 2.0f, kFaint);
+        const ColDef cols[7] = {
+            { "应用", 140.0f, false, 0, false }, { "PID", 64.0f, false, 1, true },
+            { "协议", 56.0f, false, 2, false }, { "远程地址", 170.0f, false, 3, false },
+            { "远程端口", 86.0f, true, 4, true }, { "本地端口", 86.0f, true, 5, true },
+            { "状态", 80.0f, false, 6, false },
+        };
+        const float innerW = w - pad * 2.0f;
+        float cw[7];
+        float colX[8];
+        LayoutCols(cols, 7, x + pad, innerW, 0, cw, colX);
+        DrawTableHeader(p, cols, 7, colX, cw, x + pad, innerW, cy + kSubTitleH, ui::kIdPortDetConnHdr,
+                        &portDetConnCol_, &portDetConnDesc_, false);
+        const float rowH = 34.0f;
+        float ry = cy + kSubTitleH + kTableHeaderH + 2.0f;
+        if (list.empty()) p.DrawText(Font::Small, TR("当前没有活动连接"), colX[0] + 6.0f, ry + 2.0f, kFaint);
         for (std::size_t k = 0; k < list.size() && k < 40; ++k) {
             const PortDetailData::Conn& c = *list[k];
-            const bool hit = Hover(x + 6.0f, ry - 2.0f, w - 20.0f, 30.0f);
+            const bool hit = Hover(x + 6.0f, ry, w - 20.0f, rowH - 2.0f);
             if (hit) {
-                p.FillRoundRect(x + 6.0f, ry - 2.0f, w - 20.0f, 30.0f, 8.0f, kCardHover);
+                p.FillRoundRect(x + 6.0f, ry, w - 20.0f, rowH - 2.0f, 8.0f, kCardHover);
                 hand_ = true;
             }
-            p.DrawText(Font::Small, p.Fit(Font::Small, c.name, (w - pad * 2.0f) * 0.44f), nameX, ry + 2.0f,
+            const float ty2 = ry + (rowH - p.TextHeight(Font::Small)) * 0.5f - 1.0f;
+            p.DrawText(Font::Small, p.Fit(Font::Small, c.name, cw[0] - 12.0f), colX[0] + 6.0f, ty2,
                        c.name.empty() ? kFaint : kText);
-            const std::string addr = c.raddr + ":" + std::to_string(c.rport);
-            p.DrawText(Font::Small, p.Fit(Font::Small, addr, (w - pad * 2.0f) * 0.30f), addrX, ry + 2.0f, kDim);
+            p.DrawText(Font::Small, std::to_string(c.pid), colX[1] + 6.0f, ty2, kDim);
+            p.DrawText(Font::Small, c.proto == 17 ? "UDP" : "TCP", colX[2] + 6.0f, ty2, kDim);
+            p.DrawText(Font::Small, p.Fit(Font::Small, c.raddr, cw[3] - 12.0f), colX[3] + 6.0f, ty2, kDim);
+            p.DrawTextRight(Font::Small, std::to_string(c.rport), colX[5] - 10.0f, ty2, kText);
+            p.DrawTextRight(Font::Small, std::to_string(c.lport), colX[6] - 10.0f, ty2, kDim);
             const bool ended = (c.state == 8 || c.state == 12 || c.state == 11 || c.state == 9 || c.state == 10);
-            p.DrawTextRight(Font::Small, TR(TcpStateName(c.state)), stateR, ry + 2.0f, ended ? kFaint : kAllow);
-            ry += 34.0f;
+            p.DrawTextRight(Font::Small, TR(TcpStateName(c.state)), colX[7] - 10.0f, ty2,
+                            ended ? kFaint : kAllow);
+            ry += rowH;
         }
     }
     p.PopClip();
+}
+
+// ================= 域名 =================
+
+void App::RenderDomains(Painter& p, float x, float y, float w, float h) {
+    const float fieldW = 280.0f, fieldH = 36.0f;
+    TextField(p, ui::kIdSearchDomains, x, y, fieldW, fieldH, &searchDomains_, TR("搜索域名或 IP"), true);
+    PeriodBar(p, ui::kIdPeriodDomains, x + fieldW + 12.0f, y + 3.0f);
+    // 聚合粒度：完整域名 / 主域名（顶级域名+1）/ 顶级域名。
+    float modeRight = x + fieldW + 12.0f + 5.0f * 56.0f;
+    {
+        static const char* const kMode[3] = { "完整域名", "主域名", "顶级域名" };
+        float bx = modeRight + 10.0f;
+        for (int i = 0; i < 3; ++i) {
+            const std::string lab = TR(kMode[i]);
+            const float bw = p.TextWidth(Font::Small, lab) + 24.0f;
+            const bool sel = (domMode_ == i);
+            if (Clickable(ui::kIdDomMode + i, bx, y + 3.0f, bw, 30.0f) && domMode_ != i) {
+                domMode_ = i;
+                RebuildDomains();
+            }
+            const bool hit = Hover(bx, y + 3.0f, bw, 30.0f);
+            p.FillRoundRect(bx, y + 3.0f, bw, 30.0f, 8.0f, sel ? kAccent : (hit ? kSurface2 : kCard));
+            if (!sel) p.StrokeRoundRect(bx, y + 3.0f, bw, 30.0f, 8.0f, 1.0f, hit ? kBorderHi : kBorder);
+            p.DrawTextCenter(Font::Small, lab, bx + bw * 0.5f,
+                             y + 3.0f + (30.0f - p.TextHeight(Font::Small)) * 0.5f, sel ? kOnAccent : kDim);
+            bx += bw + 6.0f;
+            modeRight = bx;
+        }
+    }
+    EnsureDomainsView();
+    std::string sum = std::to_string(domView_.size()) + TR(" 个域名");
+    if (domUnresolved_ > 0) {
+        sum += std::string(TR(" · 未解析域名 ")) + std::to_string(domUnresolved_) + TR(" 个 IP");
+    }
+    sum += TR(" · 点击行查看该域名下的 IP");
+    p.DrawTextRight(Font::Small, p.Fit(Font::Small, sum, w - (modeRight - x) - 16.0f), x + w, y + 10.0f, kFaint);
+
+    const float ty = y + fieldH + 12.0f;
+    const float th = h - fieldH - 12.0f;
+    Card(p, x, ty, w, th);
+
+    const float padX = 18.0f;
+    const float inner = w - padX * 2.0f;
+    const ColDef core[5] = {
+        { "下行速率", 84.0f, true, 10, true }, { "上行速率", 84.0f, true, 11, true }, { "接收", 78.0f, true, 6, true },
+        { "发送", 78.0f, true, 7, true },      { "最近", 66.0f, true, 9, true },
+    };
+    const ColDef opt[6] = {
+        { "IP 数", 56.0f, true, 1, true },  { "域名数", 56.0f, true, 2, true }, { "应用数", 56.0f, true, 3, true },
+        { "端口数", 56.0f, true, 4, true },  { "连接数", 56.0f, true, 5, true }, { "拒绝", 54.0f, true, 8, true },
+    };
+    // 固定前缀列：状态 + 域名（弹性列）。
+    const ColDef colState = { "状态", 64.0f, false, 12, true };
+    const ColDef colDomain = { "域名", 200.0f, false, 0, false };
+    float fixed = colState.w;
+    for (const ColDef& c : core) fixed += c.w;
+    bool inc[6] = { false, false, false, false, false, false };
+    for (int i = 0; i < 6; ++i) {
+        if (inner - (fixed + opt[i].w) >= colDomain.w) {
+            inc[i] = true;
+            fixed += opt[i].w;
+        }
+    }
+    ColDef cols[14];
+    int nc = 0;
+    cols[nc++] = colState;
+    cols[nc++] = colDomain;
+    for (int i = 0; i < 5; ++i) {
+        if (inc[i]) cols[nc++] = opt[i];
+    }
+    for (int i = 0; i < 5; ++i) {
+        if (core[i].key == 9 && inc[5]) cols[nc++] = opt[5];
+        cols[nc++] = core[i];
+    }
+    const float nameW = inner - fixed;
+    float cw[14];
+    float colX[15];
+    int keys[14];
+    cw[0] = colState.w;
+    keys[0] = colState.key;
+    cw[1] = nameW;
+    keys[1] = 100;  // 弹性列（域名）：用独立键，才能拖拽与记忆宽度
+    for (int i = 2; i < nc; ++i) {
+        cw[i] = cols[i].w;
+        keys[i] = cols[i].key;
+    }
+    auto layout = [&]() {
+        FitCols(colDomains_, nc, keys, cw, inner, 1);
+        colX[0] = x + padX;
+        for (int i = 0; i < nc; ++i) colX[i + 1] = colX[i] + cw[i];
+    };
+    layout();
+
+    const float headerH = kTableHeaderH;
+    const bool colDrag = DragCols(colDomains_, 5, nc, keys, colX, cw, ty + 4.0f, headerH - 8.0f);
+    if (colDrag) layout();
+    if (DrawTableHeader(p, cols, nc, colX, cw, x + padX, inner, ty, ui::kIdDomHdr, &domSortCol_, &domSortDesc_,
+                        colDrag)) {
+        RebuildDomains();  // 表头点击改了排序：重新聚合排序
+    }
+
+    const float ry0 = ty + headerH + 2.0f;
+    const float rh = th - headerH - 6.0f;
+    const float rowH = 44.0f;
+    // 表头点击可能刚改了排序（RebuildDomains 自增 modelVersion_）：按新键重算一次。
+    EnsureDomainsView();
+    const std::vector<const DomainRow*>& rows = domView_;
+    const float contentH = static_cast<float>(rows.size()) * rowH;
+    if (Hover(x, ty, w, th)) domainsScroll_ -= in_.wheel * 48.0f;
+    const float maxScroll = std::max(0.0f, contentH - rh);
+    if (domainsScroll_ < 0.0f) domainsScroll_ = 0.0f;
+    if (domainsScroll_ > maxScroll) domainsScroll_ = maxScroll;
+
+    if (rows.empty()) {
+        p.DrawTextCenter(Font::Medium, TR("暂无域名数据"), x + w * 0.5f, ry0 + rh * 0.36f, kDim);
+        p.DrawTextCenter(Font::Small, TR("域名解析可用后，这里会按域名聚合统计流量与 IP"), x + w * 0.5f,
+                         ry0 + rh * 0.36f + 28.0f, kFaint);
+    } else {
+        p.PushClip(x + 2.0f, ry0, w - 16.0f, rh);
+        const int first = static_cast<int>(domainsScroll_ / rowH);
+        const int last = std::min(static_cast<int>(rows.size()) - 1, first + static_cast<int>(rh / rowH) + 1);
+        for (int i = first; i <= last; ++i) {
+            const DomainRow& d = *rows[static_cast<std::size_t>(i)];
+            const float ry = ry0 + static_cast<float>(i) * rowH - domainsScroll_;
+            const bool hit = Hover(x + 6.0f, ry, w - 20.0f, rowH - 2.0f);
+            if (hit) p.FillRoundRect(x + 6.0f, ry, w - 20.0f, rowH - 2.0f, 9.0f, kCardHover);
+            const float nty = ry + (rowH - p.TextHeight(Font::Body)) * 0.5f - 1.0f;
+            DrawStateCell(p, colX[0], ry + rowH * 0.5f - 1.0f, d.running, "活动中", "历史");
+            p.FillCircle(colX[1] + 8.0f, ry + rowH * 0.5f - 1.0f, 4.0f, kIconPalette[NameHash(d.domain) % 8]);
+            p.DrawText(Font::Medium, p.Fit(Font::Medium, d.domain, cw[1] - 30.0f), colX[1] + 22.0f, ry + 4.0f, kText);
+            std::string sub = std::to_string(d.ips) + TR(" 个 IP");
+            if (d.hostCount > 1) sub += std::string(" · ") + std::to_string(d.hostCount) + TR(" 个域名");
+            if (!d.mainIp.empty()) sub += std::string(" · ") + d.mainIp;
+            if (!d.liveApp.empty()) sub += std::string(" · ") + d.liveApp;
+            p.DrawText(Font::Small, p.Fit(Font::Small, sub, cw[1] - 30.0f), colX[1] + 22.0f, ry + 24.0f,
+                       d.running ? kDim : kFaint);
+            for (int c = 2; c < nc; ++c) {
+                const float rx = colX[c + 1] - 10.0f;
+                switch (cols[c].key) {
+                case 1: p.DrawTextRight(Font::Body, std::to_string(d.ips), rx, nty, kDim); break;
+                case 2:
+                    p.DrawTextRight(Font::Body, d.hostCount > 0 ? std::to_string(d.hostCount) : std::string("-"), rx,
+                                    nty, d.hostCount > 0 ? kDim : kFaint);
+                    break;
+                case 3:
+                    p.DrawTextRight(Font::Body, d.apps > 0 ? std::to_string(d.apps) : std::string("-"), rx, nty,
+                                    d.apps > 0 ? kDim : kFaint);
+                    break;
+                case 4:
+                    p.DrawTextRight(Font::Body, d.ports > 0 ? std::to_string(d.ports) : std::string("-"), rx, nty,
+                                    d.ports > 0 ? kDim : kFaint);
+                    break;
+                case 5:
+                    p.DrawTextRight(Font::Body, d.live > 0 ? std::to_string(d.live) : std::string("-"), rx, nty,
+                                    d.live > 0 ? kAllow : kFaint);
+                    break;
+                case 10:
+                    if (d.rxRate > 0) p.DrawTextRight(Font::Body, FmtRate(d.rxRate), rx, nty, kAccent);
+                    else p.DrawTextRight(Font::Body, "-", rx, nty, kFaint);
+                    break;
+                case 11:
+                    if (d.txRate > 0) p.DrawTextRight(Font::Body, FmtRate(d.txRate), rx, nty, kTeal);
+                    else p.DrawTextRight(Font::Body, "-", rx, nty, kFaint);
+                    break;
+                case 6: p.DrawTextRight(Font::Body, FmtBytes(d.rx), rx, nty, kText); break;
+                case 7: p.DrawTextRight(Font::Body, FmtBytes(d.tx), rx, nty, kText); break;
+                case 8:
+                    if (d.denied > 0) p.DrawTextRight(Font::Body, FmtNum(d.denied), rx, nty, kDeny);
+                    else p.DrawTextRight(Font::Body, "-", rx, nty, kFaint);
+                    break;
+                default: p.DrawTextRight(Font::Small, FmtAgo(d.lastTick, now_), rx, ry + 14.0f, kDim); break;
+                }
+            }
+            if (Clickable(5600 + i, x + 6.0f, ry, w - 20.0f, rowH - 2.0f)) {
+                // 跳到 IP 页并按该域名精确筛选（host 等于该域名或以「.域名」结尾）。
+                p.PopClip();
+                ipDomainFilter_ = d.domain;
+                ipsScroll_ = 0.0f;
+                SwitchPage(3);
+                return;
+            }
+        }
+        p.PopClip();
+        Scrollbar(p, x + w - 9.0f, ry0, rh, contentH, rh, domainsScroll_);
+    }
 }
 
 // ================= 连接 =================
