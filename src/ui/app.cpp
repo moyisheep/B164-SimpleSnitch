@@ -1557,6 +1557,8 @@ void App::SwitchPage(int p) {
     schedOpen_ = false;
     netModalOpen_ = false;
     ctxOpen_ = false;
+    calOpen_ = false;      // 日历弹窗：切页时关闭，否则会卡在旧坐标并屏蔽整页输入
+    colMenuOpen_ = false;  // 表头「显示列」菜单同理
     pageEnterTick_ = now_;
     dragTable_ = 0;
     dragKey_ = -1;
