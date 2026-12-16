@@ -570,7 +570,9 @@ void App::RenderCalPopup(Painter& p) {
         const float cx = x + pad + cellW * static_cast<float>(i % 7);
         const float cy = gy + cellH * static_cast<float>(i / 7);
         const bool future = key > today;
-        const bool hov = !future && Hover(cx + 2.0f, cy + 1.0f, cellW - 4.0f, cellH - 2.0f);
+        // 只有「有数据的日子」和今天可选；没有数据的日子灰掉且不可点，避免选到空日期。
+        const bool selectable = !future && (key == today || hasData(key));
+        const bool hov = selectable && Hover(cx + 2.0f, cy + 1.0f, cellW - 4.0f, cellH - 2.0f);
         if (hov) {
             hoverId_ = ui::kIdCalDay + i;
             hand_ = true;
@@ -582,10 +584,8 @@ void App::RenderCalPopup(Painter& p) {
             p.StrokeRoundRect(cx + 2.0f, cy + 1.0f, cellW - 4.0f, cellH - 2.0f, 6.0f, 1.0f, kBorderHi);
         const std::string txt = std::to_string(day);
         p.DrawTextCenter(Font::Small, txt, cx + cellW * 0.5f, cy + (cellH - p.TextHeight(Font::Small)) * 0.5f,
-                         chosen ? kOnAccent : (future ? kFaint : kText));
-        if (!chosen && !future && hasData(key))
-            p.FillCircle(cx + cellW * 0.5f, cy + cellH - 5.0f, 2.0f, kAccent);
-        if (!future && Clickable(ui::kIdCalDay + i, cx + 2.0f, cy + 1.0f, cellW - 4.0f, cellH - 2.0f)) {
+                         chosen ? kOnAccent : (selectable ? kText : kFaint));
+        if (selectable && Clickable(ui::kIdCalDay + i, cx + 2.0f, cy + 1.0f, cellW - 4.0f, cellH - 2.0f)) {
             DoSetPeriodDay(key);
             calOpen_ = false;
         }
@@ -1622,41 +1622,16 @@ void App::RenderAppDetail(Painter& p, float x, float y, float w, float h) {
     Card(p, x, cy, w, hChart);
     const bool useDaily = d.hist.size() >= 2;
     p.DrawText(Font::Medium, TR("流量趋势"), x + pad, cy + 13.0f, kText);
-    p.DrawText(Font::Small, useDaily ? TR("近 14 天每日流量 · 上传在上 / 下载在下") : TR("近 120 秒速率（下载 / 上传）"),
+    p.DrawText(Font::Small, useDaily ? TR("近 14 天每日流量 · 上传在上 / 下载在下") : TR("近 120 秒速率 · 上传在上 / 下载在下"),
                x + pad + 84.0f, cy + 16.0f, kFaint);
     {
         const float gx = x + pad, gy = cy + 46.0f, gw = w - pad * 2.0f, gh = hChart - 46.0f - 22.0f;
+        // 数据源：优先近 14 天每日历史；不足则退回本次运行的速率采样。两种都用发散柱状图呈现
+        // （上传向上、下载向下），保证详情页始终是柱状图，而不是退化成折线。
+        std::vector<std::pair<std::uint64_t, std::uint64_t>> bars;
         if (useDaily) {
-            // 历史每日流量：发散柱状图，以中线为轴——上传向上、下载向下。
-            const int n = static_cast<int>(d.hist.size());
-            std::uint64_t peak = 1;
-            for (const auto& e : d.hist) {
-                peak = std::max(peak, e.first);
-                peak = std::max(peak, e.second);
-            }
-            const float mid = gy + gh * 0.5f;
-            const float half = gh * 0.5f - 3.0f;
-            p.FillRect(gx, mid, gw, 1.0f, WithA(kBorder, 170));
-            p.DrawText(Font::Small, TR("↑ 上传"), gx, gy - 2.0f, kTeal);
-            p.DrawText(Font::Small, TR("↓ 下载"), gx, mid + 4.0f, kAccent);
-            const float slot = gw / static_cast<float>(std::max(1, n));
-            const float bw = std::max(3.0f, slot - 3.0f);
-            int hoverI = -1;
-            if (Hover(gx, gy, gw, gh)) {
-                hoverI = static_cast<int>((in_.mx - gx) / slot);
-                hoverI = std::max(0, std::min(n - 1, hoverI));
-            }
-            for (int i = 0; i < n; ++i) {
-                const std::pair<std::uint64_t, std::uint64_t>& e = d.hist[static_cast<std::size_t>(i)];
-                const float bx = gx + static_cast<float>(i) * slot + (slot - bw) * 0.5f;
-                const float upH = half * static_cast<float>(e.second) / static_cast<float>(peak);
-                const float dnH = half * static_cast<float>(e.first) / static_cast<float>(peak);
-                const bool hl = (i == hoverI);
-                if (upH > 0.5f) p.FillRoundRect(bx, mid - upH, bw, upH, 2.0f, hl ? kWarn : kTeal);
-                if (dnH > 0.5f) p.FillRoundRect(bx, mid + 1.0f, bw, dnH, 2.0f, hl ? kWarn : kAccent);
-            }
+            for (const auto& e : d.hist) bars.emplace_back(e.first, e.second);
         } else {
-            std::vector<float> rx, tx;
             const AppRow* row = nullptr;
             for (const AppRow& a : model_.apps) {
                 if (a.path == detailKey_ || a.name == detailKey_) {
@@ -1664,26 +1639,39 @@ void App::RenderAppDetail(Painter& p, float x, float y, float w, float h) {
                     break;
                 }
             }
-            if (row) {
-                for (int i = 0; i < SNAP_SPARK; ++i) {
-                    rx.push_back(static_cast<float>(row->sparkRx[i]));
-                    tx.push_back(static_cast<float>(row->sparkTx[i]));
-                }
+            if (row)
+                for (int i = 0; i < SNAP_SPARK; ++i)
+                    bars.emplace_back(row->sparkRx[i], row->sparkTx[i]);
+        }
+        const int n = static_cast<int>(bars.size());
+        std::uint64_t peak = 1;
+        for (const auto& e : bars) {
+            peak = std::max(peak, e.first);
+            peak = std::max(peak, e.second);
+        }
+        const float mid = gy + gh * 0.5f;
+        const float half = gh * 0.5f - 3.0f;
+        p.FillRect(gx, mid, gw, 1.0f, WithA(kBorder, 170));
+        p.DrawText(Font::Small, TR("↑ 上传"), gx, gy - 2.0f, kTeal);
+        p.DrawText(Font::Small, TR("↓ 下载"), gx, mid + 4.0f, kAccent);
+        if (n <= 0) {
+            p.DrawTextCenter(Font::Small, TR("暂无趋势数据"), gx + gw * 0.5f, gy + gh * 0.5f - 8.0f, kFaint);
+        } else {
+            const float slot = gw / static_cast<float>(n);
+            const float bw = std::max(2.0f, slot - 2.0f);
+            int hoverI = -1;
+            if (Hover(gx, gy, gw, gh)) {
+                hoverI = static_cast<int>((in_.mx - gx) / slot);
+                hoverI = std::max(0, std::min(n - 1, hoverI));
             }
-            float peak = 0.0f;
-            for (std::size_t i = 0; i < rx.size(); ++i) {
-                peak = std::max(peak, rx[i]);
-                peak = std::max(peak, tx[i]);
-            }
-            for (int i = 0; i <= 2; ++i) {
-                const float ly = gy + gh * static_cast<float>(i) / 2.0f;
-                p.FillRect(gx, ly, gw, 1.0f, WithA(kBorder, 140));
-            }
-            if (rx.size() >= 2 && peak > 0.0f) {
-                p.AreaChart(gx, gy, gw, gh, rx.data(), tx.data(), static_cast<int>(rx.size()), peak * 1.1f,
-                            kAccent, kTeal);
-            } else {
-                p.DrawTextCenter(Font::Small, TR("暂无趋势数据"), gx + gw * 0.5f, gy + gh * 0.5f - 8.0f, kFaint);
+            for (int i = 0; i < n; ++i) {
+                const std::pair<std::uint64_t, std::uint64_t>& e = bars[static_cast<std::size_t>(i)];
+                const float bx = gx + static_cast<float>(i) * slot + (slot - bw) * 0.5f;
+                const float upH = half * static_cast<float>(e.second) / static_cast<float>(peak);
+                const float dnH = half * static_cast<float>(e.first) / static_cast<float>(peak);
+                const bool hl = (i == hoverI);
+                if (upH > 0.5f) p.FillRoundRect(bx, mid - upH, bw, upH, 2.0f, hl ? kWarn : kTeal);
+                if (dnH > 0.5f) p.FillRoundRect(bx, mid + 1.0f, bw, dnH, 2.0f, hl ? kWarn : kAccent);
             }
         }
     }
@@ -5016,7 +5004,10 @@ void App::RenderNetControl(Painter& p, float x, float y, float w, float h) {
 
         // 名称 + 流量（两行）
         const float textX = dotX + dotR * 2.0f + 8.0f;
-        const float tw = std::max(60.0f, swX - 12.0f - textX);
+        const float btnW = 46.0f, bgap = 6.0f;
+        const float denyX = x + leftW - padX - btnW;
+        const float allowX = denyX - bgap - btnW;
+        const float tw = std::max(60.0f, allowX - 12.0f - textX);
         p.DrawText(Font::Medium, p.Fit(Font::Medium, AppTitle(r.name, std::string()), tw), textX, ry + 8.0f,
                    kText);
         {
@@ -5028,15 +5019,25 @@ void App::RenderNetControl(Painter& p, float x, float y, float w, float h) {
             p.DrawText(Font::Small, p.Fit(Font::Small, tf, tw), textX, ry + 28.0f, kDim);
         }
 
-        // 主开关
+        // 行内快捷裁决（参考 Little Snitch）：允许 / 阻止 一键生效，不用进右栏。
         {
-            const float cellY = cy - swH * 0.5f;
-            bool chg = false;
-            NetSwitch(p, idBase, swX, cellY, r.enabled, &chg);
-            if (chg) {
-                const bool en = !r.enabled;
-                DoSetNetPolicy(r.path, en, r.allowLan, r.allowInternet, r.ips);
-                Toast(TR(en ? "已允许联网" : "已阻止联网"));
+            const float by = cy - 14.0f, bh = 28.0f;
+            const bool aHov = Hover(allowX, by, btnW, bh);
+            const bool dHov = Hover(denyX, by, btnW, bh);
+            if (aHov || dHov) hand_ = true;
+            if (Button(p, idBase + 7, allowX, by, btnW, bh, TR("允许"),
+                       r.enabled ? kAllow : (aHov ? kSurface2 : kCard), r.enabled ? kOnAccent : kDim)) {
+                if (!r.enabled) {
+                    DoSetNetPolicy(r.path, true, r.allowLan, r.allowInternet, r.ips);
+                    Toast(TR("已允许联网"));
+                }
+            }
+            if (Button(p, idBase + 4, denyX, by, btnW, bh, TR("阻止"),
+                       !r.enabled ? kDeny : (dHov ? kSurface2 : kCard), !r.enabled ? kOnAccent : kDim)) {
+                if (r.enabled) {
+                    DoSetNetPolicy(r.path, false, r.allowLan, r.allowInternet, r.ips);
+                    Toast(TR("已阻止联网"));
+                }
             }
         }
 
