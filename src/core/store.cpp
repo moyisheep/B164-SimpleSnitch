@@ -247,6 +247,31 @@ std::string Store::ConfigJson(const Config& c) {
         plim.push_back(x);
     }
     j["portLimits"] = plim;
+    json qs = json::array();
+    for (const Quota& q : c.quotas) {
+        json x;
+        x["kind"] = q.kind;
+        x["key"] = q.key;
+        x["day"] = q.dayBytes;
+        x["month"] = q.monthBytes;
+        x["action"] = q.action;
+        x["enabled"] = q.enabled;
+        qs.push_back(x);
+    }
+    j["quotas"] = qs;
+    json sc = json::array();
+    for (const Schedule& s : c.schedules) {
+        json x;
+        x["name"] = s.name;
+        x["enabled"] = s.enabled;
+        x["mode"] = s.mode;
+        x["days"] = s.daysMask;
+        x["start"] = s.startMin;
+        x["end"] = s.endMin;
+        x["net"] = s.netEnv;
+        sc.push_back(x);
+    }
+    j["schedules"] = sc;
     j["dbAutoCompress"] = c.dbAutoCompress;
     return j.dump(2);
 }
@@ -304,6 +329,41 @@ bool Store::ConfigFromJson(const std::string& text, Config* c, std::string* err)
             l.rxKBps = static_cast<std::uint32_t>(JGet<std::uint64_t>(x, "rxKBps", 0ull));
             l.txKBps = static_cast<std::uint32_t>(JGet<std::uint64_t>(x, "txKBps", 0ull));
             if (l.port != 0 && (l.rxKBps != 0 || l.txKBps != 0)) c->portLimits.push_back(l);
+        }
+    }
+    // 流量配额 / 定时模式：旧 config.json 缺字段时保持默认空表（向后兼容）。
+    c->quotas.clear();
+    if (j.contains("quotas") && j["quotas"].is_array()) {
+        for (const auto& x : j["quotas"]) {
+            if (!x.is_object()) continue;
+            if (c->quotas.size() >= kMaxQuotas) break;
+            Quota q;
+            q.kind = JGet<int>(x, "kind", 0);
+            q.key = JStr(x, "key");
+            q.dayBytes = JGet<std::uint64_t>(x, "day", 0ull);
+            q.monthBytes = JGet<std::uint64_t>(x, "month", 0ull);
+            q.action = JGet<int>(x, "action", 0);
+            q.enabled = JGet<bool>(x, "enabled", true);
+            if (q.key.empty()) continue;
+            c->quotas.push_back(q);
+        }
+    }
+    c->schedules.clear();
+    if (j.contains("schedules") && j["schedules"].is_array()) {
+        for (const auto& x : j["schedules"]) {
+            if (!x.is_object()) continue;
+            if (c->schedules.size() >= kMaxSchedules) break;
+            Schedule s;
+            s.name = JStr(x, "name");
+            s.enabled = JGet<bool>(x, "enabled", true);
+            s.mode = JGet<int>(x, "mode", 1);
+            s.daysMask = JGet<std::uint32_t>(x, "days", 0x7Fu);
+            const int st = JGet<int>(x, "start", 0);
+            const int en = JGet<int>(x, "end", 0);
+            s.startMin = static_cast<std::uint16_t>(st < 0 ? 0 : (st > 1439 ? 1439 : st));
+            s.endMin = static_cast<std::uint16_t>(en < 0 ? 0 : (en > 1439 ? 1439 : en));
+            s.netEnv = JGet<int>(x, "net", 0);
+            c->schedules.push_back(s);
         }
     }
     c->Clamp();

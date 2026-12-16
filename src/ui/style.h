@@ -72,6 +72,28 @@ enum : int {
     kIdIpGroup = 4572,
     // 命令面板（Ctrl+K）
     kIdPalette = 4580,
+    // 流量配额弹窗
+    kIdQuotaKey = 4650,
+    kIdQuotaDay = 4651,
+    kIdQuotaMonth = 4652,
+    kIdQuotaKind = 4653,   // +0 应用 +1 目标
+    kIdQuotaAct = 4656,    // +0 静默拒绝 +1 仅告警
+    kIdQuotaSave = 4658,
+    kIdQuotaDel = 4659,
+    kIdQuotaCancel = 4660,
+    // 定时/条件模式弹窗
+    kIdSchedName = 4670,
+    kIdSchedStart = 4671,
+    kIdSchedEnd = 4672,
+    kIdSchedMode = 4673,   // +0..4
+    kIdSchedDay = 4680,    // +0..6
+    kIdSchedNet = 4690,    // +0..3
+    kIdSchedEnable = 4695,
+    kIdSchedSave = 4696,
+    kIdSchedDel = 4697,
+    kIdSchedCancel = 4698,
+    // 表头分隔线拖拽（吞掉本次按下，避免误触排序）
+    kIdColDrag = 4699,
 };
 
 }  // namespace ui

@@ -50,6 +50,32 @@ struct PortLimit {
     std::uint32_t txKBps = 0;
 };
 
+// 流量配额：日/月用量上限（字节，rx+tx 合计）。kind: 0 应用（按路径） 1 目标 IP。
+struct Quota {
+    int kind = 0;
+    std::string key;                 // 应用=小写归一化路径；目标=IP 文本
+    std::uint64_t dayBytes = 0;      // 0=不限
+    std::uint64_t monthBytes = 0;    // 0=不限
+    int action = 0;                  // 超限动作：0=静默拒绝（下发 WFP 拒绝 filter） 1=仅告警
+    bool enabled = true;
+};
+
+// 定时/条件模式：命中时临时覆盖全局模式，未命中时恢复用户设定的基础模式。
+struct Schedule {
+    std::string name;
+    bool enabled = true;
+    int mode = 1;                    // 命中后切换到的 AppMode 值
+    std::uint32_t daysMask = 0x7F;   // bit0=周一 … bit6=周日
+    std::uint16_t startMin = 0;      // 0..1439（本地时间，分钟）
+    std::uint16_t endMin = 0;        // 0..1439；startMin > endMin 表示跨午夜
+    int netEnv = 0;                  // 0=不限 1=有线 2=无线 3=VPN（取 kNetEnv*）
+};
+
+constexpr std::size_t kMaxQuotas = 64;
+constexpr std::size_t kMaxSchedules = 16;
+constexpr std::uint64_t kQuotaBytesMax = 1099511627776ull;  // 1 TiB
+constexpr std::size_t kMaxScheduleName = 63;
+
 struct Config {
     AppMode mode = AppMode::SilentAllow;  // 黑名单制：默认放行，只拦 Deny 规则
     FilterAction defaultFilter = FilterAction::Ask;
@@ -63,6 +89,8 @@ struct Config {
     std::vector<AppLimit> limits;        // 应用限速表（最多 64 条）
     std::vector<TargetLimit> targetLimits;  // 目标 IP 限速表（最多 64 条）
     std::vector<PortLimit> portLimits;      // 远端端口限速表（最多 64 条）
+    std::vector<Quota> quotas;              // 流量配额表（最多 64 条）
+    std::vector<Schedule> schedules;        // 定时/条件模式规则（最多 16 条）
     bool dbAutoCompress = true;             // 自动压缩历史数据库（只回收空闲页，不删除数据）
     bool perfLog = true;                    // 每 10 秒输出一条 perf[10s] 性能日志（日志已按大小轮转）
 
@@ -95,8 +123,53 @@ struct Config {
             if (l.rxKBps > 1048576u) l.rxKBps = 1048576u;
             if (l.txKBps > 1048576u) l.txKBps = 1048576u;
         }
+        if (quotas.size() > kMaxQuotas) quotas.resize(kMaxQuotas);
+        for (Quota& q : quotas) {
+            if (q.kind < 0) q.kind = 0;
+            if (q.kind > 1) q.kind = 1;
+            if (q.action < 0) q.action = 0;
+            if (q.action > 1) q.action = 1;
+            if (q.dayBytes > kQuotaBytesMax) q.dayBytes = kQuotaBytesMax;
+            if (q.monthBytes > kQuotaBytesMax) q.monthBytes = kQuotaBytesMax;
+        }
+        if (schedules.size() > kMaxSchedules) schedules.resize(kMaxSchedules);
+        for (Schedule& s : schedules) {
+            if (s.name.size() > kMaxScheduleName) s.name.resize(kMaxScheduleName);
+            if (s.mode < 0 || s.mode > 4) s.mode = 1;
+            s.daysMask &= 0x7Fu;
+            if (s.startMin > 1439u) s.startMin = 1439u;
+            if (s.endMin > 1439u) s.endMin = 1439u;
+            if (s.netEnv < 0 || s.netEnv > 3) s.netEnv = 0;
+        }
     }
 };
+
+// 调度规则命中判定（纯函数，不依赖 Win32 / 时钟，便于单测）。
+// wday 取 std::tm::tm_wday（0=周日 … 6=周六）；minuteOfDay 为本地时间 0..1439；
+// netEnv 取 snapshot.h 的 kNetEnv*（0=Unknown）。
+// 语义：
+//   - 未启用 / 网络环境条件不满足 → 不命中；
+//   - 星期掩码 bit0=周一 … bit6=周日（与 tm_wday 的换算：bit = (wday + 6) % 7）；
+//   - startMin < endMin：区间 [start, end)；
+//   - startMin > endMin：跨午夜，[start, 24:00) 归属“当天”，[0, end) 归属“前一天”
+//     （即规则从当天 start 一直生效到次日 end，星期掩码按窗口起点所在日判定）；
+//   - startMin == endMin：视为全天生效。
+inline bool ScheduleMatches(const Schedule& s, int wday, int minuteOfDay, std::uint32_t netEnv) {
+    if (!s.enabled) return false;
+    if (s.netEnv != 0 && static_cast<std::uint32_t>(s.netEnv) != netEnv) return false;
+    const int st = s.startMin > 1439u ? 1439 : static_cast<int>(s.startMin);
+    const int en = s.endMin > 1439u ? 1439 : static_cast<int>(s.endMin);
+    const int todayBit = (((wday % 7) + 7 + 6) % 7);  // 周一=0 … 周日=6
+    const int prevBit = (todayBit + 6) % 7;
+    if (st == en) return (s.daysMask & (1u << todayBit)) != 0;
+    if (st < en) {
+        if (minuteOfDay < st || minuteOfDay >= en) return false;
+        return (s.daysMask & (1u << todayBit)) != 0;
+    }
+    if (minuteOfDay >= st) return (s.daysMask & (1u << todayBit)) != 0;
+    if (minuteOfDay < en) return (s.daysMask & (1u << prevBit)) != 0;
+    return false;
+}
 
 // cliHome 非空则优先；其次 %SSN_HOME%；最后 <cwd>/simple-snitch。
 inline std::string ResolveConfigRoot(const std::string& cliHome) {

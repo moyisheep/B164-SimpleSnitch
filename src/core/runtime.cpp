@@ -133,9 +133,18 @@ std::string FmtIp(Ipv4 ip) {
     return std::string(buf);
 }
 
+// 进程级默认网络环境探针（main.cpp 装配处注入；core 层本身不引用 Win32）。
+std::function<std::uint32_t()>& DefaultNetEnvProbe() {
+    static std::function<std::uint32_t()> fn;
+    return fn;
+}
+
 }  // namespace
 
-Runtime::Runtime() = default;
+Runtime::Runtime() {
+    // 进程级默认探针（main.cpp 在构造前注入）；未注入时保持为空 → kNetEnvUnknown。
+    netEnvProbe_ = DefaultNetEnvProbe();
+}
 Runtime::~Runtime() { Shutdown(); }
 
 bool Runtime::Elevated() const {
@@ -167,6 +176,7 @@ bool Runtime::Init(const std::string& cliHome, bool demo) {
     backend_ = CreateBackend();
     engine_.Attach(&set_, &table_, backend_.get(), &flows_, &prompts_);
     ApplyConfig();
+    ReloadPolicyState();
 
     EngineHooks hooks;
     hooks.onVerdict = [this](const FlowEvent& ev, const FlowVerdict& v) {
@@ -277,7 +287,9 @@ bool Runtime::StartBackend() {
 }
 
 bool Runtime::ObserveMode() const {
-    return cfg_.observeOnly || cfg_.mode == AppMode::Observe || cfg_.mode == AppMode::Off;
+    // 用引擎的「当前生效模式」而不是 cfg_.mode：调度覆盖与紧急放行期间 cfg_.mode 都不是实际生效的模式。
+    const AppMode m = engine_.Mode();
+    return cfg_.observeOnly || m == AppMode::Observe || m == AppMode::Off;
 }
 
 bool Runtime::HasAskRules() const {
@@ -365,6 +377,25 @@ void Runtime::PushDenyRules() {
         d.raddr = raddr;
         d.rport = rport;
         specs.push_back(std::move(d));
+    }
+    // 配额阻断：叠加在规则之外的兜底（不写 RuleSet / rules.json）。
+    // 暂停期间不下发（与「暂停不阻断」一致）；紧急放行 / 观察 / 关闭已在上面整体撤回。
+    if (!paused_) {
+        for (const QuotaSlot& q : quotaSlots_) {
+            if (!q.st.blocking) continue;
+            DenySpec d;
+            if (q.kind == 0) {
+                // WFP 需要完整路径才能生成 appId blob；纯 exe 名无法下发。
+                if (q.key.find('\\') == std::string::npos && q.key.find('/') == std::string::npos) continue;
+                d.appPath = q.key;
+            } else {
+                IpAddr a;
+                if (!ParseIp(q.key, &a) || a.IsZero()) continue;
+                d.raddr = a;
+            }
+            d.key = "q" + std::to_string(q.kind) + "|" + q.key;
+            specs.push_back(std::move(d));
+        }
     }
     backend_->SyncDenyFilters(specs);
 }
@@ -468,6 +499,15 @@ void Runtime::Tick(std::uint64_t now) {
         const std::uint64_t t0 = SteadyUs();
         ApplyPacing(now);
         perfPacing_.Add(SteadyUs() - t0);
+    }
+    // 配额评估与调度判定：与 ApplyPacing 同级节流，但周期放宽到 5 秒（协议要求）。
+    if (quotaTick_ == 0 || now - quotaTick_ >= 5000ull) {
+        quotaTick_ = now;
+        EvaluateQuotas(now);
+    }
+    if (schedTick_ == 0 || now - schedTick_ >= 5000ull) {
+        schedTick_ = now;
+        ApplySchedule(now);
     }
     if (emergencyUntil_ != 0 && now >= emergencyUntil_) {
         emergencyUntil_ = 0;
@@ -579,12 +619,361 @@ void Runtime::SetMode(AppMode m) {
         SSN_LOGI("emergency allow cancelled by explicit mode change");
     }
     cfg_.mode = m;
+    baseMode_ = m;  // 用户设定 = 基础模式（调度仍可覆盖）
     cfgDirty_ = true;
     engine_.SetMode(m);
     SyncBackendPolicy();
     PushDenyRules();
     AppendAudit(paths_, "mode", ToString(m));
     SSN_LOGI("mode=%s", ToString(m));
+    // 立即重算调度：若当前仍命中某条规则，则继续被覆盖（基础模式已更新）。
+    ApplySchedule(NowMs());
+}
+
+void Runtime::SetPaused(bool p) {
+    if (paused_ == p) return;
+    paused_ = p;
+    // 暂停期间不下发配额阻断；恢复时按当前状态重新下发（规则自身的拒绝 filter 不受影响）。
+    PushDenyRules();
+}
+
+void Runtime::SetDefaultNetEnvProbe(std::function<std::uint32_t()> fn) {
+    DefaultNetEnvProbe() = std::move(fn);
+}
+
+void Runtime::SetNetEnvProbe(std::function<std::uint32_t()> fn) { netEnvProbe_ = std::move(fn); }
+
+void Runtime::ReloadPolicyState() {
+    baseMode_ = cfg_.mode;
+    schedActive_ = false;
+    schedMode_ = -1;
+    schedName_.clear();
+    schedHits_.assign(cfg_.schedules.size(), 0);
+    RebuildQuotaIndex();
+    quotaTick_ = 0;
+    schedTick_ = 0;
+}
+
+void Runtime::RebuildQuotaIndex() {
+    // 保留同 (kind,key) 的历史运行态，避免编辑配额时把 hits/超限状态清零。
+    std::unordered_map<std::string, QuotaRuntimeState> old;
+    old.reserve(quotaSlots_.size() * 2 + 8);
+    for (const QuotaSlot& s : quotaSlots_)
+        old[std::to_string(s.kind) + "|" + s.key] = s.st;
+    quotaSlots_.clear();
+    quotaAppIdx_.clear();
+    quotaIpIdx_.clear();
+    quotaSlots_.reserve(cfg_.quotas.size());
+    for (const Quota& q : cfg_.quotas) {
+        QuotaSlot s;
+        s.kind = q.kind == 1 ? 1 : 0;
+        s.key = (s.kind == 0) ? LowerKey(q.key) : q.key;
+        const auto it = old.find(std::to_string(s.kind) + "|" + s.key);
+        if (it != old.end()) s.st = it->second;
+        const std::size_t idx = quotaSlots_.size();
+        if (s.kind == 0) quotaAppIdx_[s.key] = idx;
+        else quotaIpIdx_[s.key] = idx;
+        quotaSlots_.push_back(std::move(s));
+    }
+}
+
+void Runtime::EvaluateQuotas(std::uint64_t now) {
+    (void)now;
+    if (cfg_.quotas.empty()) {
+        if (!quotaSlots_.empty()) {
+            quotaSlots_.clear();
+            quotaAppIdx_.clear();
+            quotaIpIdx_.clear();
+        }
+        return;
+    }
+    if (quotaSlots_.size() != cfg_.quotas.size()) RebuildQuotaIndex();
+    const std::size_t n = cfg_.quotas.size();
+    quotaKeyScratch_.clear();
+    quotaKeyScratch_.reserve(n);
+    for (std::size_t i = 0; i < n; ++i) {
+        QuotaKey k;
+        k.kind = quotaSlots_[i].kind;
+        k.key = quotaSlots_[i].key;
+        quotaKeyScratch_.push_back(std::move(k));
+    }
+    // 用量来源：历史库聚合（含未落库增量，重启不丢）；历史库不可用时退回本次会话累计。
+    bool haveUsage = false;
+    if (history_.Ready()) {
+        haveUsage = history_.QuotaUsageBatch(quotaKeyScratch_, &quotaUsageScratch_);
+    }
+    if (!haveUsage) {
+        quotaUsageScratch_.assign(n, QuotaUsage());
+        std::vector<TrafficAppRow> apps;
+        std::vector<TrafficIpRow> ips;
+        bool appsOk = false, ipsOk = false;
+        for (std::size_t i = 0; i < n; ++i) {
+            if (quotaSlots_[i].kind != 0) continue;
+            if (!appsOk) {
+                traffic_.CollectApps(&apps);
+                appsOk = true;
+            }
+            const std::string& key = quotaSlots_[i].key;
+            for (const TrafficAppRow& a : apps) {
+                if (LowerKey(a.path) == key || LowerKey(a.name) == key) {
+                    quotaUsageScratch_[i].dayBytes = a.rx + a.tx;
+                    quotaUsageScratch_[i].monthBytes = a.rx + a.tx;
+                    quotaUsageScratch_[i].found = true;
+                    break;
+                }
+            }
+        }
+        for (std::size_t i = 0; i < n; ++i) {
+            if (quotaSlots_[i].kind != 1) continue;
+            if (!ipsOk) {
+                traffic_.CollectIps(&ips);
+                ipsOk = true;
+            }
+            for (const TrafficIpRow& r : ips) {
+                if (r.ip == quotaSlots_[i].key) {
+                    quotaUsageScratch_[i].dayBytes = r.rx + r.tx;
+                    quotaUsageScratch_[i].monthBytes = r.rx + r.tx;
+                    quotaUsageScratch_[i].found = true;
+                    break;
+                }
+            }
+        }
+    }
+    const std::int64_t sec = static_cast<std::int64_t>(std::time(nullptr));
+    const std::int64_t dayKey = HistoryDb::LocalDayKey(sec);
+    const std::int64_t monthKey = PeriodStartDay(Period::Month, sec);
+    bool anyChanged = false;
+    for (std::size_t i = 0; i < n; ++i) {
+        const Quota& q = cfg_.quotas[i];
+        QuotaSlot& s = quotaSlots_[i];
+        const std::uint32_t prevHits = s.st.hits;
+        bool over = false;
+        const bool changed = QuotaEvalStep(s.st, q.enabled, q.action, q.dayBytes, q.monthBytes,
+                                           quotaUsageScratch_[i].dayBytes,
+                                           quotaUsageScratch_[i].monthBytes, dayKey, monthKey, &over);
+        anyChanged = anyChanged || changed;
+        if (s.st.hits != prevHits) {
+            // 只打 key 的类型与用量，不打印完整路径以外的敏感信息。
+            SSN_LOGW("quota over kind=%d action=%d usedDay=%llu usedMonth=%llu limitDay=%llu limitMonth=%llu",
+                     s.kind, q.action, static_cast<unsigned long long>(s.st.usedDay),
+                     static_cast<unsigned long long>(s.st.usedMonth),
+                     static_cast<unsigned long long>(q.dayBytes),
+                     static_cast<unsigned long long>(q.monthBytes));
+        }
+    }
+    if (anyChanged) PushDenyRules();
+}
+
+void Runtime::ApplySchedule(std::uint64_t now) {
+    (void)now;
+    std::uint32_t env = kNetEnvUnknown;
+    if (netEnvProbe_) {
+        try {
+            env = netEnvProbe_();
+        } catch (...) {
+            env = kNetEnvUnknown;
+        }
+    }
+    netEnv_ = env;
+    std::time_t t = std::time(nullptr);
+    std::tm tm{};
+#ifdef _WIN32
+    localtime_s(&tm, &t);
+#else
+    localtime_r(&t, &tm);
+#endif
+    const int minute = tm.tm_hour * 60 + tm.tm_min;
+    schedHits_.assign(cfg_.schedules.size(), 0);
+    int hit = -1;
+    for (std::size_t i = 0; i < cfg_.schedules.size(); ++i) {
+        if (ScheduleMatches(cfg_.schedules[i], tm.tm_wday, minute, env)) {
+            schedHits_[i] = 1;
+            if (hit < 0) hit = static_cast<int>(i);  // 多条同时命中取第一条（确定性）
+        }
+    }
+    schedActive_ = hit >= 0;
+    schedMode_ = hit >= 0 ? cfg_.schedules[static_cast<std::size_t>(hit)].mode : -1;
+    schedName_ = hit >= 0 ? cfg_.schedules[static_cast<std::size_t>(hit)].name : std::string();
+    // 紧急放行期间不切换模式（状态如实反映）。
+    if (emergencyUntil_ != 0) return;
+    const AppMode want = hit >= 0 ? static_cast<AppMode>(schedMode_) : baseMode_;
+    if (engine_.Mode() == want) return;
+    // 与 SetMode 同一条路径：引擎模式 + 后端策略 + 拒绝 filter。
+    engine_.SetMode(want);
+    SyncBackendPolicy();
+    PushDenyRules();
+    SSN_LOGI("schedule mode=%s rule=%s", ToString(want), schedName_.c_str());
+}
+
+bool Runtime::SetQuota(int kind, const std::string& keyIn, std::uint64_t dayBytes,
+                       std::uint64_t monthBytes, int action, bool enabled, std::string* msg) {
+    const int k = (kind == 1) ? 1 : 0;
+    std::string key = TrimPathText(keyIn);
+    if (k == 0) key = LowerKey(key);
+    if (key.empty()) {
+        if (msg) *msg = (k == 0) ? "路径为空" : "目标为空";
+        return false;
+    }
+    if (dayBytes > kQuotaBytesMax) dayBytes = kQuotaBytesMax;
+    if (monthBytes > kQuotaBytesMax) monthBytes = kQuotaBytesMax;
+    if (action < 0) action = 0;
+    if (action > 1) action = 1;
+    for (auto it = cfg_.quotas.begin(); it != cfg_.quotas.end(); ++it) {
+        const std::string cur = (it->kind == 0) ? LowerKey(it->key) : it->key;
+        if (it->kind != k || cur != key) continue;
+        if (dayBytes == 0 && monthBytes == 0 && !enabled) {
+            cfg_.quotas.erase(it);
+            cfgDirty_ = true;
+            RebuildQuotaIndex();
+            PushDenyRules();
+            if (msg) *msg = "已删除配额";
+            return true;
+        }
+        it->kind = k;
+        it->key = key;
+        it->dayBytes = dayBytes;
+        it->monthBytes = monthBytes;
+        it->action = action;
+        it->enabled = enabled;
+        cfgDirty_ = true;
+        RebuildQuotaIndex();
+        quotaTick_ = 0;  // 下一 Tick 立即重算
+        if (msg) *msg = "配额已保存";
+        return true;
+    }
+    if (dayBytes == 0 && monthBytes == 0 && !enabled) {
+        if (msg) *msg = "未设置配额";
+        return true;
+    }
+    if (cfg_.quotas.size() >= kMaxQuotas) {
+        if (msg) *msg = "配额条目已满（最多 64 条）";
+        return false;
+    }
+    Quota q;
+    q.kind = k;
+    q.key = key;
+    q.dayBytes = dayBytes;
+    q.monthBytes = monthBytes;
+    q.action = action;
+    q.enabled = enabled;
+    cfg_.quotas.push_back(q);
+    cfgDirty_ = true;
+    RebuildQuotaIndex();
+    quotaTick_ = 0;
+    if (msg) *msg = "配额已保存";
+    SSN_LOGI("quota set kind=%d day=%llu month=%llu action=%d enabled=%d", k,
+             static_cast<unsigned long long>(dayBytes), static_cast<unsigned long long>(monthBytes),
+             action, enabled ? 1 : 0);
+    return true;
+}
+
+std::string Runtime::QuotasJson() const {
+    nlohmann::json j;
+    j["ok"] = true;
+    j["kind"] = "quotas";
+    nlohmann::json items = nlohmann::json::array();
+    for (std::size_t i = 0; i < cfg_.quotas.size(); ++i) {
+        const Quota& q = cfg_.quotas[i];
+        nlohmann::json x;
+        x["kind"] = q.kind;
+        x["key"] = q.key;
+        x["day"] = q.dayBytes;
+        x["month"] = q.monthBytes;
+        x["action"] = q.action;
+        x["enabled"] = q.enabled;
+        const QuotaRuntimeState st = i < quotaSlots_.size() ? quotaSlots_[i].st : QuotaRuntimeState();
+        x["usedDay"] = st.usedDay;
+        x["usedMonth"] = st.usedMonth;
+        x["state"] = st.state;
+        x["hits"] = st.hits;
+        items.push_back(std::move(x));
+    }
+    j["items"] = items;
+    return j.dump();
+}
+
+std::string Runtime::SchedulesJson() const {
+    nlohmann::json j;
+    j["ok"] = true;
+    j["kind"] = "schedules";
+    nlohmann::json items = nlohmann::json::array();
+    for (std::size_t i = 0; i < cfg_.schedules.size(); ++i) {
+        const Schedule& s = cfg_.schedules[i];
+        nlohmann::json x;
+        x["name"] = s.name;
+        x["enabled"] = s.enabled;
+        x["mode"] = s.mode;
+        x["days"] = s.daysMask;
+        x["start"] = s.startMin;
+        x["end"] = s.endMin;
+        x["net"] = s.netEnv;
+        x["active"] = (i < schedHits_.size() && schedHits_[i] != 0);
+        items.push_back(std::move(x));
+    }
+    j["items"] = items;
+    return j.dump();
+}
+
+bool Runtime::ReplaceSchedulesJson(const std::string& json, std::string* err) {
+    nlohmann::json root;
+    try {
+        root = nlohmann::json::parse(json);
+    } catch (const std::exception& e) {
+        if (err) *err = std::string("json parse: ") + e.what();
+        return false;
+    }
+    const nlohmann::json* arr = nullptr;
+    if (root.is_array()) {
+        arr = &root;
+    } else if (root.is_object() && root.contains("items") && root["items"].is_array()) {
+        arr = &root["items"];
+    } else {
+        if (err) *err = "缺少 items 数组";
+        return false;
+    }
+    auto getInt = [](const nlohmann::json& o, const char* a, const char* b, int dflt) {
+        if (o.contains(a) && o[a].is_number()) return o[a].get<int>();
+        if (b && o.contains(b) && o[b].is_number()) return o[b].get<int>();
+        return dflt;
+    };
+    std::vector<Schedule> out;
+    std::size_t skipped = 0;
+    for (const auto& x : *arr) {
+        if (!x.is_object()) {
+            ++skipped;
+            continue;
+        }
+        if (out.size() >= kMaxSchedules) {
+            ++skipped;
+            continue;
+        }
+        Schedule s;
+        s.name = x.contains("name") && x["name"].is_string() ? x["name"].get<std::string>() : std::string();
+        s.enabled = x.contains("enabled") && x["enabled"].is_boolean() ? x["enabled"].get<bool>() : true;
+        s.mode = getInt(x, "mode", nullptr, 1);
+        const int days = getInt(x, "days", "daysMask", 0x7F);
+        s.daysMask = days < 0 ? 0u : static_cast<std::uint32_t>(days);
+        const int st = getInt(x, "start", "startMin", 0);
+        const int en = getInt(x, "end", "endMin", 0);
+        s.startMin = static_cast<std::uint16_t>(st < 0 ? 0 : (st > 1439 ? 1439 : st));
+        s.endMin = static_cast<std::uint16_t>(en < 0 ? 0 : (en > 1439 ? 1439 : en));
+        s.netEnv = getInt(x, "net", "netEnv", 0);
+        out.push_back(std::move(s));
+    }
+    cfg_.schedules = out;
+    cfg_.Clamp();
+    cfgDirty_ = true;
+    schedHits_.assign(cfg_.schedules.size(), 0);
+    ApplySchedule(NowMs());
+    AppendAudit(paths_, "schedules",
+                "replace count=" + std::to_string(cfg_.schedules.size()) +
+                    " skipped=" + std::to_string(skipped));
+    SSN_LOGI("schedules replaced: %zu (skipped %zu)", cfg_.schedules.size(), skipped);
+    if (err) {
+        *err = "已保存 " + std::to_string(cfg_.schedules.size()) + " 条" +
+               (skipped ? "，跳过 " + std::to_string(skipped) + " 条" : std::string());
+    }
+    return true;
 }
 
 void Runtime::SetObserveOnly(bool on) {
@@ -885,7 +1274,9 @@ bool Runtime::SetLimit(int kind, const std::string& key, std::uint32_t rxKBps,
 }
 
 bool Runtime::ExportHistoryCsv(const std::string& dir, std::string* msg, int period,
-                               const std::string& range) {
+                               const std::string& range, const std::string& scope,
+                               const std::string& search, const std::string& inc,
+                               const std::string& exc) {
     if (!history_.Ready()) {
         if (msg) *msg = "历史数据库未就绪";
         return false;
@@ -944,7 +1335,7 @@ bool Runtime::ExportHistoryCsv(const std::string& dir, std::string* msg, int per
         if (msg) *msg = "日期范围格式应为 YYYY-MM-DD~YYYY-MM-DD";
         return false;
     }
-    return history_.ExportCsv(dir, msg, fromDay, toDay);
+    return history_.ExportCsv(dir, msg, fromDay, toDay, scope, search, inc, exc);
 }
 
 bool Runtime::SetDbAutoCompress(bool on) {
@@ -1121,6 +1512,22 @@ std::string Runtime::DiagnosticsJson() const {
         lj["port"] = portLimitCount;
         lj["hits"] = limitHits;
         j["limits"] = lj;
+
+        nlohmann::json qj;
+        qj["count"] = cfg_.quotas.size();
+        std::uint32_t quotaOver = 0;
+        for (const QuotaSlot& q : quotaSlots_)
+            if (q.st.state == kQuotaOver) ++quotaOver;
+        qj["over"] = quotaOver;
+        j["quotas"] = qj;
+
+        nlohmann::json sj;
+        sj["count"] = cfg_.schedules.size();
+        sj["active"] = schedActive_ ? 1 : 0;
+        sj["mode"] = schedMode_;
+        sj["baseMode"] = static_cast<int>(baseMode_);
+        sj["netEnv"] = netEnv_;
+        j["schedules"] = sj;
 
         nlohmann::json hj;
         hj["ready"] = histReady;
@@ -1685,6 +2092,27 @@ void Runtime::FillSnapshot(UiSnapshot* s, std::uint64_t now) {
             }
             o.limitHits = hits;
         }
+        // 流量配额（只读 5 秒评估缓存，不做 SQL）：先按路径、再按名称查，与限速口径一致。
+        if (!quotaAppIdx_.empty()) {
+            const QuotaSlot* qs = nullptr;
+            if (!a.path.empty()) {
+                const auto qit = quotaAppIdx_.find(LowerKey(a.path));
+                if (qit != quotaAppIdx_.end()) qs = &quotaSlots_[qit->second];
+            }
+            if (!qs && !a.name.empty()) {
+                const auto qit = quotaAppIdx_.find(LowerKey(a.name));
+                if (qit != quotaAppIdx_.end()) qs = &quotaSlots_[qit->second];
+            }
+            if (qs && qs->st.state != kQuotaNone) {
+                const Quota& q = cfg_.quotas[static_cast<std::size_t>(qs - quotaSlots_.data())];
+                o.quotaDayBytes = qs->st.usedDay;
+                o.quotaMonthBytes = qs->st.usedMonth;
+                o.quotaDayLimit = q.dayBytes;
+                o.quotaMonthLimit = q.monthBytes;
+                o.quotaState = qs->st.state;
+                o.quotaHits = qs->st.hits;
+            }
+        }
         o.tx = a.tx;
         o.rx = a.rx;
         o.txRate = a.txRate;
@@ -1787,6 +2215,20 @@ void Runtime::FillSnapshot(UiSnapshot* s, std::uint64_t now) {
         {
             const auto hit = paceHits_.find(IpPaceKey(r.ip));
             o.limitHits = hit == paceHits_.end() ? 0u : hit->second;
+        }
+        if (!quotaIpIdx_.empty()) {
+            const auto qit = quotaIpIdx_.find(r.ip);
+            if (qit != quotaIpIdx_.end() && qit->second < quotaSlots_.size() &&
+                quotaSlots_[qit->second].st.state != kQuotaNone) {
+                const QuotaSlot& qs = quotaSlots_[qit->second];
+                const Quota& q = cfg_.quotas[qit->second];
+                o.quotaDayBytes = qs.st.usedDay;
+                o.quotaMonthBytes = qs.st.usedMonth;
+                o.quotaDayLimit = q.dayBytes;
+                o.quotaMonthLimit = q.monthBytes;
+                o.quotaState = qs.st.state;
+                o.quotaHits = qs.st.hits;
+            }
         }
     }
 
@@ -1954,8 +2396,21 @@ void Runtime::FillSnapshot(UiSnapshot* s, std::uint64_t now) {
         }
     }
 
-    const std::size_t np = engine_.PendingCount() < SNAP_PROMPTS ? engine_.PendingCount() : SNAP_PROMPTS;
-    s->promptCount = static_cast<std::uint32_t>(np);
+    // 流量配额 / 定时模式摘要（只读 5 秒评估缓存，不做 SQL）。
+    {
+        std::uint32_t over = 0;
+        for (const QuotaSlot& q : quotaSlots_)
+            if (q.st.state == kQuotaOver) ++over;
+        s->quotaCount = static_cast<std::uint32_t>(cfg_.quotas.size());
+        s->quotaOver = over;
+        s->schedCount = static_cast<std::uint32_t>(cfg_.schedules.size());
+        s->schedActive = schedActive_ ? 1u : 0u;
+        s->schedMode = schedActive_ ? schedMode_ : -1;
+        s->netEnv = netEnv_;
+        CopyStr(s->schedName, sizeof(s->schedName), schedActive_ ? schedName_ : std::string());
+    }
+
+    const std::size_t np = engine_.PendingCount() < SNAP_PROMPTS ? engine_.PendingCount() : SNAP_PROMPTS;    s->promptCount = static_cast<std::uint32_t>(np);
     for (std::size_t i = 0; i < np; ++i) {
         PromptReq req;
         if (!engine_.PendingAt(i, &req)) break;
@@ -2048,6 +2503,7 @@ bool Runtime::RestoreFrom(const std::string& file, std::string* msg) {
     rulesDirty_ = false;
     PublishRules();
     ApplyConfig();
+    ReloadPolicyState();  // 配置已整份替换：基础模式、配额与调度状态需重新对齐
     dnsTick_ = 0;
     std::string herr;
     history_.Open(dbFile, &herr);

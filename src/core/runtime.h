@@ -4,6 +4,7 @@
 // 既跑在后台服务进程（SYSTEM，方案 A 推荐路径），也可在 UI 进程内本机运行（未安装服务时的降级）。
 #include <atomic>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <string>
 #include <unordered_map>
@@ -16,6 +17,7 @@
 #include "dns_index.h"
 #include "engine.h"
 #include "history.h"
+#include "quota.h"
 #include "ring.h"
 #include "rules.h"
 #include "snapshot.h"
@@ -39,9 +41,11 @@ public:
 
     void SetMode(AppMode m);
     AppMode Mode() const { return engine_.Mode(); }
+    // 用户设定的基础模式（调度未接管时的模式）。
+    AppMode BaseMode() const { return baseMode_; }
     // 只观察开关（配置项）：拒绝/询问规则降级为放行，同时撤回拒绝与限速 filter。
     void SetObserveOnly(bool on);
-    void SetPaused(bool p) { paused_ = p; }
+    void SetPaused(bool p);
     // 是否把 IP 解析为域名（轮询系统 DNS 缓存）；关闭后只显示 IP 并停止轮询。
     void SetResolveHostnames(bool on);
     void ToggleEmergency(std::uint64_t now);
@@ -69,8 +73,13 @@ public:
     std::uint32_t PortLimitTxKBps(std::uint16_t port) const;
     std::uint32_t LimitHits(int kind, const std::string& key) const;
     // 导出长期历史为 CSV 到指定目录；period 为当前统计周期，range 为 "YYYY-MM-DD~YYYY-MM-DD"（可空，优先于周期）。
+    // scope："all"（默认）| "apps" | "targets" | "ports"；search/inc/exc 为行筛选（见 HistoryDb::ExportCsv）。
     bool ExportHistoryCsv(const std::string& dir, std::string* msg, int period = 4,
-                          const std::string& range = std::string());
+                          const std::string& range = std::string(),
+                          const std::string& scope = "all",
+                          const std::string& search = std::string(),
+                          const std::string& inc = std::string(),
+                          const std::string& exc = std::string());
     // 数据库自动压缩开关 / 立即压缩 / 全部限速规则列表 JSON。
     bool SetDbAutoCompress(bool on);
     bool DbAutoCompress() const { return cfg_.dbAutoCompress; }
@@ -78,6 +87,24 @@ public:
     std::string LimitsJson() const;
     // 诊断与自检（只读）：汇总版本/后端/采集/规则/限速/历史/路径与自检项，不抛异常。
     std::string DiagnosticsJson() const;
+
+    // ---- 流量配额（今日/本月 rx+tx 合计，字节）----
+    // kind: 0=应用（按路径） 1=目标 IP；dayBytes/monthBytes 为 0 表示不限；
+    // action: 0=静默拒绝（下发 WFP 拒绝 filter） 1=仅告警；enabled=false 且两者皆 0 = 删除。
+    bool SetQuota(int kind, const std::string& key, std::uint64_t dayBytes, std::uint64_t monthBytes,
+                  int action, bool enabled, std::string* msg);
+    // {"ok":true,"kind":"quotas","items":[{kind,key,day,month,action,enabled,usedDay,usedMonth,state,hits}]}
+    std::string QuotasJson() const;
+
+    // ---- 定时 / 条件模式 ----
+    // {"ok":true,"kind":"schedules","items":[{name,enabled,mode,days,start,end,net,active}]}
+    std::string SchedulesJson() const;
+    // 整表替换（接受 {"items":[...]} 或裸数组）；非法项跳过并计数。
+    bool ReplaceSchedulesJson(const std::string& json, std::string* err);
+    // 注入网络环境探测（core 层不调用 Win32 API）；未注入时恒为 kNetEnvUnknown。
+    void SetNetEnvProbe(std::function<std::uint32_t()> fn);
+    // 进程级默认探针：供 Runtime 构造前（main.cpp 装配处）注入，实例未单独设置时生效。
+    static void SetDefaultNetEnvProbe(std::function<std::uint32_t()> fn);
 
     // 整表替换规则（UI 编辑后整包下发）；JSON 为 Store::RulesJson 格式。
     bool ReplaceRulesJson(const std::string& json, std::string* err);
@@ -116,6 +143,14 @@ private:
     void MaybeSave(std::uint64_t now);
     void InjectDemo(std::uint64_t now);
     void ApplyPacing(std::uint64_t now);
+    // 每 5 秒一次：配额用量评估与阻断下发。
+    void EvaluateQuotas(std::uint64_t now);
+    // 每 5 秒一次：调度判定并按需切换模式（走 SetMode 同一条路径）。
+    void ApplySchedule(std::uint64_t now);
+    // 配额表变化后重建索引（保留同 key 的历史运行态）。
+    void RebuildQuotaIndex();
+    // 配置重载（启动/恢复/切换数据目录）后重置基础模式与配额运行态。
+    void ReloadPolicyState();
     std::string ResolveHostText(const std::string& ip) const;
 
     // 周期性性能打点：10 秒汇总一次平均/最大耗时，写 INFO 日志（诊断热路径用）。
@@ -169,6 +204,29 @@ private:
     std::uint64_t paceTick_ = 0;
     std::string paceApplied_;
     std::unordered_map<std::uint64_t, std::uint64_t> connFirstSeen_;  // 连接键 → 首次观测单调时间(ms)
+
+    // ---- 流量配额运行态（与 cfg_.quotas 逐条对应；快照只读这里，不做 SQL）----
+    struct QuotaSlot {
+        int kind = 0;
+        std::string key;         // 应用=小写路径；目标=IP 文本
+        QuotaRuntimeState st;
+    };
+    std::vector<QuotaSlot> quotaSlots_;
+    std::unordered_map<std::string, std::size_t> quotaAppIdx_;
+    std::unordered_map<std::string, std::size_t> quotaIpIdx_;
+    std::vector<QuotaKey> quotaKeyScratch_;
+    std::vector<QuotaUsage> quotaUsageScratch_;
+    std::uint64_t quotaTick_ = 0;
+
+    // ---- 定时 / 条件模式 ----
+    AppMode baseMode_ = AppMode::SilentAllow;  // 用户设定的基础模式
+    bool schedActive_ = false;
+    int schedMode_ = -1;
+    std::string schedName_;
+    std::vector<char> schedHits_;              // 每条规则当前是否命中（与 cfg_.schedules 对应）
+    std::uint32_t netEnv_ = kNetEnvUnknown;
+    std::uint64_t schedTick_ = 0;
+    std::function<std::uint32_t()> netEnvProbe_;
 
     bool demo_ = false;
     bool paused_ = false;

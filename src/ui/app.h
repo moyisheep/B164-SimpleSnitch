@@ -71,6 +71,9 @@ private:
         std::uint16_t topPort = 0, topPort2 = 0;
         std::uint64_t tx = 0, rx = 0, txRate = 0, rxRate = 0, denied = 0, lastTick = 0;
         std::uint32_t limitRx = 0, limitTx = 0, limitHits = 0;  // KB/s（0 不限）与触发次数
+        // 流量配额（字节，rx+tx 合计；0=不限）
+        std::uint64_t quotaDayBytes = 0, quotaMonthBytes = 0, quotaDayLimit = 0, quotaMonthLimit = 0;
+        std::uint32_t quotaState = 0, quotaHits = 0;
         std::uint32_t sparkRx[SNAP_SPARK] = {};
         std::uint32_t sparkTx[SNAP_SPARK] = {};
     };
@@ -85,6 +88,9 @@ private:
         std::vector<std::string> members;  // 按域名聚合时组内全部 IP（搜索/筛选次级 IP 用）
         std::uint16_t topPort = 0, topPort2 = 0;
         std::uint64_t tx = 0, rx = 0, txRate = 0, rxRate = 0, denied = 0, lastTick = 0;
+        // 流量配额（字节，rx+tx 合计；0=不限）
+        std::uint64_t quotaDayBytes = 0, quotaMonthBytes = 0, quotaDayLimit = 0, quotaMonthLimit = 0;
+        std::uint32_t quotaState = 0, quotaHits = 0;
     };
     struct PortRow {
         std::uint16_t port = 0;
@@ -139,6 +145,12 @@ private:
         std::uint64_t lastWeekRx = 0, lastWeekTx = 0, lastWeekDenied = 0;
         std::vector<std::uint64_t> hourRx, hourTx;  // 24 小时活跃分布
         std::string dataDir, dnsError;
+        // 流量配额与定时/条件模式摘要
+        std::uint32_t quotaCount = 0, quotaOver = 0;
+        std::uint32_t schedCount = 0, schedActive = 0;
+        std::int32_t schedMode = -1;
+        std::uint32_t netEnv = 0;
+        std::string schedName;
         std::vector<std::uint64_t> histDailyRx, histDailyTx;
         std::vector<float> histRx, histTx;
         std::vector<AppRow> apps;
@@ -229,6 +241,64 @@ private:
         std::string key;
         std::uint32_t rx = 0, tx = 0, hits = 0;
     };
+    // 流量配额行（来源：Runtime::QuotasJson / 服务 get_quotas 回包）
+    struct QuotaRow {
+        int kind = 0;  // 0 应用（按路径） 1 目标 IP
+        std::string key;
+        std::uint64_t day = 0, month = 0;        // 上限（字节，0=不限）
+        std::uint64_t usedDay = 0, usedMonth = 0;
+        int action = 0;                          // 0=静默拒绝 1=仅告警
+        bool enabled = true;
+        int state = 0;                           // kQuotaNone / kQuotaOk / kQuotaOver
+        std::uint32_t hits = 0;
+    };
+    // 定时/条件模式规则行（来源：Runtime::SchedulesJson / 服务 get_schedules 回包）
+    struct SchedRow {
+        std::string name;
+        bool enabled = true;
+        int mode = 1;
+        std::uint32_t days = 0x7F;  // bit0=周一 … bit6=周日
+        int startMin = 0, endMin = 0;
+        int net = 0;                // 0=不限 1=有线 2=无线 3=VPN
+        bool active = false;        // 当前是否命中
+    };
+    // 列宽记忆：按「列排序键」记录用户拖拽后的宽度（0=未覆盖，用默认布局）。
+    struct ColWidthTable {
+        int key[12] = {};
+        float w[12] = {};
+        int n = 0;
+        float Get(int k) const {
+            for (int i = 0; i < n; ++i)
+                if (key[i] == k) return w[i];
+            return 0.0f;
+        }
+        void Set(int k, float v) {
+            if (v <= 0.0f) {
+                for (int i = 0; i < n; ++i) {
+                    if (key[i] != k) continue;
+                    for (int j = i; j + 1 < n; ++j) {
+                        key[j] = key[j + 1];
+                        w[j] = w[j + 1];
+                    }
+                    --n;
+                    return;
+                }
+                return;
+            }
+            for (int i = 0; i < n; ++i) {
+                if (key[i] == k) {
+                    w[i] = v;
+                    return;
+                }
+            }
+            if (n < 12) {
+                key[n] = k;
+                w[n] = v;
+                ++n;
+            }
+        }
+        void Clear() { n = 0; }
+    };
     // 诊断页数据（来源：本地 Runtime::DiagnosticsJson 或服务端 diagnose 回包）
     struct DiagCheck {
         std::string id, level, title, detail;
@@ -293,6 +363,24 @@ private:
     void DoCompactDb();
     void DoGetLimits();
     void DoDenyRule(const CtxTarget& t);
+    // 右键菜单「新建允许规则」：与 DoDenyRule 同一套规则构造，动作改为放行。
+    void DoAllowRule(const CtxTarget& t);
+    // 流量配额（远程 get_quotas / set_quota；本地 runtime_）
+    void DoGetQuotas();
+    void ApplyQuotasJson(const std::string& raw);
+    void DoSetQuota(int kind, const std::string& key, std::uint64_t dayBytes, std::uint64_t monthBytes,
+                    int action, bool enabled);
+    void OpenQuotaDialog(int kind, const std::string& key, const std::string& name, std::uint64_t dayBytes,
+                         std::uint64_t monthBytes, int action, bool enabled);
+    // 定时/条件模式（远程 get_schedules / set_schedules 整表；本地 runtime_）
+    void DoGetSchedules();
+    void ApplySchedulesJson(const std::string& raw);
+    void PushSchedules();
+    void OpenSchedDialog(int index);
+    // 列宽拖拽与记忆（四张表共用）
+    void FitCols(ColWidthTable& t, int n, const int* keys, float* cw, float inner, int flex);
+    bool DragCols(ColWidthTable& t, int tableId, int n, const int* keys, const float* colX, const float* cw,
+                  float hdrY, float hdrH);
     void OpenCtxMenu();
     void RenderContextMenu(Painter& p, float w, float h);
     void SwitchPage(int p);
@@ -300,6 +388,9 @@ private:
                          std::uint32_t rxKBps, std::uint32_t txKBps, std::uint32_t hits = 0);
     void DoSetLimit(int kind, const std::string& key, std::uint32_t rxKBps, std::uint32_t txKBps);
     void DoExportHistory();
+    // 按当前筛选导出：把当前列表页的 search / inc / exc 与 scope 透传给 export_history。
+    void DoExportHistoryFiltered();
+    void DoExportHistoryEx(bool filtered);
     void DoSetTheme(int theme);
     void DoSetLang(int lang);
     void DoBackup();
@@ -355,6 +446,14 @@ private:
     void RenderDiagnostics(Painter& p, float x, float y, float w, float h);
     void RenderPromptModal(Painter& p, float w, float h);
     void RenderLimitModal(Painter& p, float w, float h);
+    void RenderQuotaModal(Painter& p, float w, float h);
+    void RenderSchedModal(Painter& p, float w, float h);
+    // 行内配额进度（今日 / 本月用量条 + 百分比；超限标红并显示触发次数）。
+    void DrawQuotaCell(Painter& p, float x, float y, float w, float h, std::uint64_t usedDay,
+                       std::uint64_t limDay, std::uint64_t usedMonth, std::uint64_t limMonth,
+                       std::uint32_t state, std::uint32_t hits);
+    // 控件 hover 过渡进度（0..1，120ms 线性）；固定容量表，仅当前可见控件参与更新。
+    float AnimHover(int id, bool hovered);
     void RenderOnboarding(Painter& p, float w, float h);
     void RenderToast(Painter& p, float w, float h);
     // 命令面板（Ctrl+K）：搜索应用/目标/端口/规则并直达详情或执行动作
@@ -394,6 +493,7 @@ private:
     static std::string ModeName(int m);
     static std::string BackendHint(int state);
     static const char* PortService(std::uint16_t port);
+    static const char* NetEnvLabel(int env);
 
     // ---- 视图缓存 ----
     // 过滤/排序后的行指针列表按「model 版本 + 搜索词 + 筛选词 + 排序列/方向」缓存，
@@ -518,6 +618,46 @@ private:
     // 限速规则集中管理
     std::vector<LimitRow> limitsList_;
     std::uint64_t limitsTick_ = 0;
+    // 流量配额集中管理
+    std::vector<QuotaRow> quotasList_;
+    std::uint64_t quotasTick_ = 0;
+    int quotasReq_ = 0;
+    // 定时/条件模式集中管理
+    std::vector<SchedRow> schedList_;
+    std::uint64_t schedsTick_ = 0;
+    int schedsReq_ = 0;
+    std::string schedMsg_;
+    // 配额弹窗
+    bool quotaOpen_ = false;
+    int quotaKind_ = 0;
+    int quotaAction_ = 0;
+    bool quotaEnabled_ = true;
+    bool quotaNew_ = false;
+    std::string quotaKey_, quotaName_, quotaDayBuf_, quotaMonthBuf_;
+    // 定时规则弹窗（index < 0 = 新建）
+    bool schedOpen_ = false;
+    int schedIndex_ = -1;
+    int schedModeSel_ = 1;
+    std::uint32_t schedDays_ = 0x7F;
+    int schedNet_ = 0;
+    bool schedEnabled_ = true;
+    std::string schedNameBuf_, schedStartBuf_, schedEndBuf_;
+    // 列宽记忆 + 拖拽状态
+    ColWidthTable colApps_, colIps_, colPorts_, colConns_;
+    int dragTable_ = 0;
+    int dragKey_ = -1;
+    float dragStartX_ = 0.0f, dragStartW_ = 0.0f;
+    // 导出筛选：0=全部 1=应用 2=目标 3=端口
+    int expScope_ = 0;
+    // hover 过渡动画（固定容量，无堆分配）
+    struct AnimSlot {
+        int id = 0;
+        float hover = 0.0f;
+    };
+    static constexpr int kAnimSlots = 128;
+    AnimSlot anim_[kAnimSlots];
+    float animStep_ = 0.0f;
+    std::uint64_t animFrameMs_ = 0;
     int limitsReq_ = 0;
     int compactReq_ = 0;
     std::string dbCompressMsg_;

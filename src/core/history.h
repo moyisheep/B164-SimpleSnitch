@@ -126,6 +126,26 @@ struct HistoryPerf {
     std::uint64_t cacheHits = 0, cacheMisses = 0;
 };
 
+// 配额用量查询的输入 / 输出（批量，避免逐 key 重复遍历 pending）。
+struct QuotaKey {
+    int kind = 0;  // 0=应用（路径或 exe 名） 1=目标 IP
+    std::string key;
+};
+
+struct QuotaUsage {
+    std::uint64_t dayBytes = 0;    // 今日（本地自然日）rx+tx 合计
+    std::uint64_t monthBytes = 0;  // 本月（本地自然月）rx+tx 合计
+    bool found = false;            // 历史库/未落库增量里是否存在该实体
+};
+
+// 导出筛选（procmon 风格，与界面搜索框 / appFilterInc_/appFilterExc_ 语义一致）：
+//   - search：多关键词（空格/逗号/分号/中文逗号分隔），大小写不敏感子串，任一关键词命中任一字段即保留；
+//   - exc：命中任一关键词即剔除；
+//   - inc：非空时必须命中任一关键词才保留。
+// 过滤只在 SQL 结果上做，不拼进 SQL（避免注入与聚合缓存失效）。
+bool ExportRowKeep(const std::vector<std::string>& fields, const std::string& search,
+                   const std::string& inc, const std::string& exc);
+
 class HistoryDb {
 public:
     HistoryDb();
@@ -215,8 +235,17 @@ public:
 
     // 导出历史库为 CSV 文件（daily / apps / targets / ports / recent_conns）。
     // fromDay / toDay 为本地日键闭区间；0 表示不设边界。
+    // scope："all"（默认，导出全部 5 个文件）| "apps" | "targets" | "ports"；
+    // 非 all 时只导出对应的那个文件（daily / recent_conns 不导出）。
+    // search / inc / exc 只作用于 apps.csv / targets.csv / ports.csv 的行。
     bool ExportCsv(const std::string& dir, std::string* msg, std::int64_t fromDay = 0,
-                   std::int64_t toDay = 0);
+                   std::int64_t toDay = 0, const std::string& scope = "all",
+                   const std::string& search = std::string(),
+                   const std::string& inc = std::string(),
+                   const std::string& exc = std::string());
+    // 配额用量：一次遍历 pending + 每个 key 一条走 (id, day) 索引的聚合 SQL。
+    // 今日 = 本地自然日，本月 = 本地自然月，均含尚未落盘的增量；重启后不丢（历史库已有数据）。
+    bool QuotaUsageBatch(const std::vector<QuotaKey>& keys, std::vector<QuotaUsage>* out);
     // 把 7 天前的 minute 行折叠进 hour（仅在 hour 缺失对应小时时插入，避免重复计数）并删除旧分钟行。
     void DownsampleMinutes();
     // 取出并清零内部耗时计数（周期性性能日志用）。

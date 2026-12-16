@@ -269,6 +269,25 @@ void App::Tick() {
                                     limitsList_.push_back(std::move(lr));
                                 }
                             }
+                        } else if (kind == "quotas") {
+                            quotasReq_ = 0;
+                            ApplyQuotasJson(reply);
+                        } else if (kind == "quota") {
+                            quotasReq_ = 0;
+                            if (!msg.empty()) Toast(msg);
+                            quotasTick_ = 0;  // 下一轮立即刷新配额列表
+                        } else if (kind == "schedules") {
+                            schedsReq_ = 0;
+                            // get_schedules 回包带 items；set_schedules 的应答（reply）只有 ok/msg。
+                            if (j.contains("items")) {
+                                ApplySchedulesJson(reply);
+                            } else {
+                                if (!msg.empty()) {
+                                    schedMsg_ = msg;
+                                    Toast(msg);
+                                }
+                                schedsTick_ = 0;  // 下一轮立即刷新调度列表
+                            }
                         }
                     } catch (...) {
                     }
@@ -334,6 +353,17 @@ void App::Tick() {
         limitsTick_ = now_;
         DoGetLimits();
     }
+    // 配额 / 调度列表同样只在可见处（设置页或对应弹窗）刷新。
+    const bool needQuotas = (page_ == 7) || quotaOpen_;
+    if (needQuotas && now_ - quotasTick_ >= 2000ull) {
+        quotasTick_ = now_;
+        DoGetQuotas();
+    }
+    const bool needScheds = (page_ == 7) || schedOpen_;
+    if (needScheds && now_ - schedsTick_ >= 2000ull) {
+        schedsTick_ = now_;
+        DoGetSchedules();
+    }
     // 后台服务安装/运行状态（仅设置页或引导弹窗可见时，2 秒轮询一次）。
     if ((page_ == 7 || onboardOpen_) && now_ - svcTick_ >= 2000ull) {
         svcTick_ = now_;
@@ -357,7 +387,7 @@ void App::Tick() {
             tip += "  ↓" + FmtRate(model_.rxRate) + " ↑" + FmtRate(model_.txRate);
         }
         if (model_.todayRx != 0 || model_.todayTx != 0) {
-            tip += "  今日 ↓" + FmtBytes(model_.todayRx) + " ↑" + FmtBytes(model_.todayTx);
+            tip += "  " + TR("今日 ↓") + FmtBytes(model_.todayRx) + " ↑" + FmtBytes(model_.todayTx);
         }
         if (model_.paused) tip += TR("（已暂停）");
         if (silent_) tip += TR("（静默）");
@@ -519,6 +549,13 @@ void App::FromSnapshot(const UiSnapshot& s) {
     m.hourTx.assign(s.hourTx, s.hourTx + 24);
     m.dataDir = s.dataDir;
     m.dnsError = s.dnsError;
+    m.quotaCount = s.quotaCount;
+    m.quotaOver = s.quotaOver;
+    m.schedCount = s.schedCount;
+    m.schedActive = s.schedActive;
+    m.schedMode = s.schedMode;
+    m.netEnv = s.netEnv;
+    m.schedName = s.schedName;
     {
         const int dn = static_cast<int>(s.histDailyCount < 30 ? s.histDailyCount : 30);
         m.histDailyRx.assign(s.histDailyRx, s.histDailyRx + dn);
@@ -552,6 +589,12 @@ void App::FromSnapshot(const UiSnapshot& s) {
         r.limitRx = a.limitRx;
         r.limitTx = a.limitTx;
         r.limitHits = a.limitHits;
+        r.quotaDayBytes = a.quotaDayBytes;
+        r.quotaMonthBytes = a.quotaMonthBytes;
+        r.quotaDayLimit = a.quotaDayLimit;
+        r.quotaMonthLimit = a.quotaMonthLimit;
+        r.quotaState = a.quotaState;
+        r.quotaHits = a.quotaHits;
         for (int k = 0; k < SNAP_SPARK; ++k) {
             r.sparkRx[k] = a.sparkRx[k];
             r.sparkTx[k] = a.sparkTx[k];
@@ -578,6 +621,12 @@ void App::FromSnapshot(const UiSnapshot& s) {
         r.denied = a.denied;
         r.limitHits = a.limitHits;
         r.lastTick = a.lastTick;
+        r.quotaDayBytes = a.quotaDayBytes;
+        r.quotaMonthBytes = a.quotaMonthBytes;
+        r.quotaDayLimit = a.quotaDayLimit;
+        r.quotaMonthLimit = a.quotaMonthLimit;
+        r.quotaState = a.quotaState;
+        r.quotaHits = a.quotaHits;
         if (!r.host.empty() && !r.ip.empty()) m.ipHost.emplace(r.ip, r.host);
         m.ips.push_back(std::move(r));
     }
@@ -720,6 +769,13 @@ void App::RebuildIpGroups() {
         g.denied += r.denied;
         g.live += r.live;
         g.limitHits += r.limitHits;
+        // 配额按组聚合：用量累加，上限取组内最大（0=不限时不覆盖），状态取最严重。
+        g.quotaDayBytes += r.quotaDayBytes;
+        g.quotaMonthBytes += r.quotaMonthBytes;
+        if (r.quotaDayLimit > g.quotaDayLimit) g.quotaDayLimit = r.quotaDayLimit;
+        if (r.quotaMonthLimit > g.quotaMonthLimit) g.quotaMonthLimit = r.quotaMonthLimit;
+        if (r.quotaState > g.quotaState) g.quotaState = r.quotaState;
+        g.quotaHits += r.quotaHits;
         if (r.apps > g.apps) g.apps = r.apps;
         if (r.portCount > g.portCount) g.portCount = r.portCount;
         if (r.lastTick > g.lastTick) g.lastTick = r.lastTick;
@@ -982,7 +1038,24 @@ void App::LoadUiPrefs() {
             connsSortDesc_ = j.value("connsSortDesc", connsSortDesc_);
             portsSortCol_ = std::clamp(j.value("portsSortCol", portsSortCol_), 0, 8);
             portsSortDesc_ = j.value("portsSortDesc", portsSortDesc_);
+            expScope_ = std::clamp(j.value("expScope", 0), 0, 3);
             onboarded_ = j.value("onboarded", false);
+            // 列宽记忆：[排序键, 宽度] 数组；非法项忽略。
+            auto loadCols = [](const nlohmann::json& jj, const char* name, ColWidthTable& t) {
+                t.Clear();
+                if (!jj.contains(name) || !jj.at(name).is_array()) return;
+                for (const auto& e : jj.at(name)) {
+                    if (!e.is_array() || e.size() != 2) continue;
+                    const int k = e[0].get<int>();
+                    const float w = e[1].get<float>();
+                    if (k < 0 || w < 30.0f || w > 2000.0f) continue;
+                    t.Set(k, w);
+                }
+            };
+            loadCols(j, "colApps", colApps_);
+            loadCols(j, "colIps", colIps_);
+            loadCols(j, "colPorts", colPorts_);
+            loadCols(j, "colConns", colConns_);
         } catch (...) {
         }
     }
@@ -1018,7 +1091,19 @@ void App::SaveUiPrefs() {
     j["ipGroup"] = ipGroup_;
     j["portsSortCol"] = portsSortCol_;
     j["portsSortDesc"] = portsSortDesc_;
+    j["expScope"] = expScope_;
     j["onboarded"] = onboarded_;
+    {
+        auto dumpCols = [](ColWidthTable& t) {
+            nlohmann::json a = nlohmann::json::array();
+            for (int i = 0; i < t.n; ++i) a.push_back({ t.key[i], t.w[i] });
+            return a;
+        };
+        j["colApps"] = dumpCols(colApps_);
+        j["colIps"] = dumpCols(colIps_);
+        j["colPorts"] = dumpCols(colPorts_);
+        j["colConns"] = dumpCols(colConns_);
+    }
     std::string err;
     Store::AtomicWrite((std::filesystem::path(defaultRoot_) / "ui.json").string(), j.dump(2), &err);
 }
@@ -1139,11 +1224,17 @@ void App::SwitchPage(int p) {
     focusId_ = 0;
     modeOpen_ = false;
     limitOpen_ = false;
+    quotaOpen_ = false;
+    schedOpen_ = false;
     ctxOpen_ = false;
     pageEnterTick_ = now_;
+    dragTable_ = 0;
+    dragKey_ = -1;
     if (p == 7) {
         svcTick_ = 0;    // 进入设置页立即查询服务状态与限速列表
         limitsTick_ = 0;
+        quotasTick_ = 0;
+        schedsTick_ = 0;
     }
     if (p == 8) {
         diagTick_ = 0;  // 进入诊断页立即刷新自检信息
@@ -1223,6 +1314,263 @@ void App::DoGetLimits() {
     parse(runtime_->LimitsJson());
 }
 
+// ---------------- 流量配额 ----------------
+
+void App::DoGetQuotas() {
+    if (remote_) {
+        if (client_.Connected()) {
+            nlohmann::json j;
+            j["cmd"] = "get_quotas";
+            j["req"] = ++reqSeq_;
+            quotasReq_ = reqSeq_;
+            SendCmd(j.dump());
+        }
+        return;
+    }
+    if (!runtime_) return;
+    ApplyQuotasJson(runtime_->QuotasJson());
+}
+
+void App::ApplyQuotasJson(const std::string& raw) {
+    quotasList_.clear();
+    if (raw.empty()) return;
+    try {
+        const nlohmann::json j = nlohmann::json::parse(raw);
+        if (!j.contains("items") || !j.at("items").is_array()) return;
+        quotasList_.reserve(j.at("items").size());
+        for (const auto& x : j.at("items")) {
+            QuotaRow q;
+            q.kind = x.value("kind", 0);
+            q.key = x.value("key", std::string());
+            q.day = x.value("day", std::uint64_t(0));
+            q.month = x.value("month", std::uint64_t(0));
+            q.action = x.value("action", 0);
+            q.enabled = x.value("enabled", true);
+            q.usedDay = x.value("usedDay", std::uint64_t(0));
+            q.usedMonth = x.value("usedMonth", std::uint64_t(0));
+            q.state = x.value("state", 0);
+            q.hits = x.value("hits", 0u);
+            quotasList_.push_back(std::move(q));
+        }
+    } catch (...) {
+    }
+}
+
+void App::DoSetQuota(int kind, const std::string& key, std::uint64_t dayBytes, std::uint64_t monthBytes,
+                     int action, bool enabled) {
+    if (key.empty()) {
+        Toast(TR("请先填写配额对象"));
+        return;
+    }
+    if (remote_) {
+        nlohmann::json j;
+        j["cmd"] = "set_quota";
+        j["req"] = ++reqSeq_;
+        j["kind"] = kind;
+        j["key"] = key;
+        j["day"] = dayBytes;
+        j["month"] = monthBytes;
+        j["action"] = action;
+        j["enabled"] = enabled;
+        SendCmd(j.dump());
+        Toast(TR("配额已保存"));
+    } else if (runtime_) {
+        std::string msg;
+        const bool ok = runtime_->SetQuota(kind, key, dayBytes, monthBytes, action, enabled, &msg);
+        Toast(ok ? (std::string(TR("配额已保存")) + (msg.empty() ? std::string() : " · " + msg))
+                 : std::string(TR("配额设置失败：")) + msg);
+    }
+    quotasTick_ = 0;
+    lastModelTick_ = 0;
+}
+
+void App::OpenQuotaDialog(int kind, const std::string& key, const std::string& name, std::uint64_t dayBytes,
+                          std::uint64_t monthBytes, int action, bool enabled) {
+    quotaOpen_ = true;
+    quotaNew_ = key.empty();
+    quotaKind_ = kind;
+    quotaKey_ = key;
+    quotaName_ = name.empty() ? key : name;
+    quotaAction_ = action;
+    quotaEnabled_ = enabled;
+    // 输入以 MB 为单位（字节口径，1 MB = 1048576），0 / 留空 = 不限。
+    auto toMb = [](std::uint64_t b) -> std::string {
+        if (b == 0) return std::string();
+        return std::to_string(b / (1024ull * 1024ull));
+    };
+    quotaDayBuf_ = toMb(dayBytes);
+    quotaMonthBuf_ = toMb(monthBytes);
+    focusId_ = quotaNew_ ? ui::kIdQuotaKey : ui::kIdQuotaDay;
+}
+
+// ---------------- 定时 / 条件模式 ----------------
+
+void App::DoGetSchedules() {
+    if (remote_) {
+        if (client_.Connected()) {
+            nlohmann::json j;
+            j["cmd"] = "get_schedules";
+            j["req"] = ++reqSeq_;
+            schedsReq_ = reqSeq_;
+            SendCmd(j.dump());
+        }
+        return;
+    }
+    if (!runtime_) return;
+    ApplySchedulesJson(runtime_->SchedulesJson());
+}
+
+void App::ApplySchedulesJson(const std::string& raw) {
+    schedList_.clear();
+    if (raw.empty()) return;
+    try {
+        const nlohmann::json j = nlohmann::json::parse(raw);
+        if (!j.contains("items") || !j.at("items").is_array()) return;
+        schedList_.reserve(j.at("items").size());
+        for (const auto& x : j.at("items")) {
+            SchedRow s;
+            s.name = x.value("name", std::string());
+            s.enabled = x.value("enabled", true);
+            s.mode = x.value("mode", 1);
+            s.days = x.value("days", 0x7Fu);
+            s.startMin = x.value("start", 0);
+            s.endMin = x.value("end", 0);
+            s.net = x.value("net", 0);
+            s.active = x.value("active", false);
+            schedList_.push_back(std::move(s));
+        }
+    } catch (...) {
+    }
+}
+
+void App::PushSchedules() {
+    // 整表替换：与 SchedulesJson() 同构（{"ok":true,"kind":"schedules","items":[...]}）。
+    nlohmann::json root;
+    root["ok"] = true;
+    root["kind"] = "schedules";
+    nlohmann::json items = nlohmann::json::array();
+    for (const SchedRow& s : schedList_) {
+        nlohmann::json x;
+        x["name"] = s.name;
+        x["enabled"] = s.enabled;
+        x["mode"] = s.mode;
+        x["days"] = s.days;
+        x["start"] = s.startMin;
+        x["end"] = s.endMin;
+        x["net"] = s.net;
+        items.push_back(std::move(x));
+    }
+    root["items"] = std::move(items);
+    const std::string json = root.dump();
+    if (remote_) {
+        nlohmann::json j;
+        j["cmd"] = "set_schedules";
+        j["req"] = ++reqSeq_;
+        j["json"] = json;
+        SendCmd(j.dump());
+        Toast(TR("定时规则已保存"));
+    } else if (runtime_) {
+        std::string err;
+        if (runtime_->ReplaceSchedulesJson(json, &err)) {
+            Toast(TR("定时规则已保存"));
+        } else {
+            Toast(std::string(TR("定时规则保存失败：")) + err);
+        }
+    }
+    schedsTick_ = 0;
+    lastModelTick_ = 0;
+}
+
+void App::OpenSchedDialog(int index) {
+    schedOpen_ = true;
+    schedIndex_ = index;
+    if (index >= 0 && index < static_cast<int>(schedList_.size())) {
+        const SchedRow& s = schedList_[static_cast<std::size_t>(index)];
+        schedNameBuf_ = s.name;
+        schedModeSel_ = s.mode;
+        schedDays_ = s.days;
+        schedNet_ = s.net;
+        schedEnabled_ = s.enabled;
+        auto hm = [](int m) {
+            char b[16];
+            std::snprintf(b, sizeof(b), "%02d:%02d", m / 60, m % 60);
+            return std::string(b);
+        };
+        schedStartBuf_ = hm(s.startMin);
+        schedEndBuf_ = hm(s.endMin);
+    } else {
+        schedIndex_ = -1;
+        schedNameBuf_.clear();
+        schedModeSel_ = 1;
+        schedDays_ = 0x7F;
+        schedNet_ = 0;
+        schedEnabled_ = true;
+        schedStartBuf_ = "09:00";
+        schedEndBuf_ = "18:00";
+    }
+    focusId_ = ui::kIdSchedName;
+}
+
+// ---------------- 列宽拖拽与记忆 ----------------
+
+// 把用户覆盖的列宽套进基础布局，并保证总宽等于 inner（超宽按比例压缩，欠宽补给弹性列）。
+void App::FitCols(ColWidthTable& t, int n, const int* keys, float* cw, float inner, int flex) {
+    if (n <= 0 || inner <= 0.0f) return;
+    float sum = 0.0f;
+    for (int i = 0; i < n; ++i) {
+        const float ow = t.Get(keys[i]);
+        if (ow > 0.0f) cw[i] = ow;
+        if (cw[i] < 32.0f) cw[i] = 32.0f;
+        sum += cw[i];
+    }
+    if (sum > inner) {
+        // 等比压缩到 inner，同时不低于最小列宽（压缩后若仍超宽则接受溢出，由裁剪区截断）。
+        const float k = inner / sum;
+        for (int i = 0; i < n; ++i) cw[i] = std::max(32.0f, cw[i] * k);
+        return;
+    }
+    if (flex >= 0 && flex < n) cw[flex] += inner - sum;
+}
+
+// 表头分隔线拖拽：命中返回 true（调用方须跳过同帧的表头排序点击）。
+bool App::DragCols(ColWidthTable& t, int tableId, int n, const int* keys, const float* colX, const float* cw,
+                   float hdrY, float hdrH) {
+    const bool dragging = (dragTable_ == tableId && dragKey_ >= 0);
+    if (in_.pressed && !dragging && in_.my >= hdrY && in_.my <= hdrY + hdrH) {
+        for (int i = 0; i + 1 <= n; ++i) {
+            const float bx = colX[i + 1];
+            if (in_.mx < bx - 4.0f || in_.mx > bx + 4.0f) continue;
+            dragTable_ = tableId;
+            dragKey_ = keys[i];
+            dragStartX_ = in_.mx;
+            dragStartW_ = cw[i];
+            pressId_ = ui::kIdColDrag;  // 吞掉本次按下，避免触发表头排序或行点击
+            return true;
+        }
+    }
+    if (!dragging && in_.my >= hdrY && in_.my <= hdrY + hdrH) {
+        for (int i = 0; i + 1 <= n; ++i) {
+            if (in_.mx >= colX[i + 1] - 4.0f && in_.mx <= colX[i + 1] + 4.0f) {
+                hand_ = true;  // 分隔线可拖拽
+                break;
+            }
+        }
+    }
+    if (dragging) {
+        if (in_.mouseDown && !in_.released) {
+            float nw = dragStartW_ + (in_.mx - dragStartX_);
+            if (nw < 36.0f) nw = 36.0f;
+            if (nw > 2000.0f) nw = 2000.0f;
+            t.Set(dragKey_, nw);
+            return true;
+        }
+        dragTable_ = 0;
+        dragKey_ = -1;
+        SaveUiPrefs();  // 松手即持久化
+    }
+    return false;
+}
+
 void App::DoDenyRule(const CtxTarget& t) {
     Rule r;
     r.name = std::string(TR("禁止联网")) + " · " + t.label;
@@ -1265,6 +1613,50 @@ void App::DoDenyRule(const CtxTarget& t) {
     ++rulesVersion_;  // 规则集变化：规则页冲突扫描缓存失效
     PushRules();
     Toast(std::string(TR("已添加禁止规则：")) + r.name);
+}
+
+void App::DoAllowRule(const CtxTarget& t) {
+    Rule r;
+    r.name = std::string(TR("允许联网")) + " · " + t.label;
+    r.filter = FilterAction::Allow;
+    r.enabled = true;
+    r.source = RuleSource::User;
+    r.spec.direction = Direction::Out;
+    if (t.kind == 1) {
+        const std::string pat = t.path.empty() ? t.label : t.path;
+        r.spec.procPattern = pat;
+        r.name = std::string(TR("允许联网")) + " · " + (t.label.empty() ? pat : t.label);
+    } else if (t.kind == 2) {
+        IpAddr ip;
+        if (!ParseIp(t.key, &ip)) {
+            Toast(TR("目标地址无效"));
+            return;
+        }
+        if (ip.v6) {
+            r.spec.netKind = NetKind::Ipv6Exact;
+            std::memcpy(r.spec.net6, ip.b, 16);
+            r.spec.net6Prefix = 128;
+            r.spec.netValue = t.key;
+        } else {
+            r.spec.netKind = NetKind::Ipv4Exact;
+            r.spec.net.addr = ip.V4();
+            r.spec.net.mask = 0xFFFFFFFFu;
+            r.spec.netValue = t.key;
+        }
+        r.name = std::string(TR("允许访问")) + " · " + t.label;
+    } else if (t.kind == 3) {
+        PortRange pr;
+        pr.lo = t.port;
+        pr.hi = t.port;
+        r.spec.ports.push_back(pr);
+        r.name = std::string(TR("允许端口")) + " · " + std::to_string(t.port);
+    } else {
+        return;
+    }
+    uiRules_.AddRule(r);
+    ++rulesVersion_;  // 规则集变化：规则页冲突扫描缓存失效
+    PushRules();
+    Toast(std::string(TR("已添加允许规则：")) + r.name);
 }
 
 void App::OpenCtxMenu() {
@@ -1325,7 +1717,11 @@ void App::DoSetLimit(int kind, const std::string& key, std::uint32_t rxKBps, std
     limitsTick_ = 0;  // 触发设置页刷新限速列表
 }
 
-void App::DoExportHistory() {
+void App::DoExportHistory() { DoExportHistoryEx(false); }
+
+void App::DoExportHistoryFiltered() { DoExportHistoryEx(true); }
+
+void App::DoExportHistoryEx(bool filtered) {
     std::string dir = TrimStr(csvDir_);
     if (dir.empty()) {
         dir = CurrentDataDir();
@@ -1336,8 +1732,29 @@ void App::DoExportHistory() {
         if (dir.back() != '\\' && dir.back() != '/') dir += "\\";
         dir += "history_csv";
     }
-    histExportMsg_ = TR("正在导出历史 CSV…");
-    SaveUiPrefs();  // 记住导出目录
+    // 按筛选导出：scope 与 search / inc / exc 取自当前选定的列表页。
+    std::string scope = "all", search, inc, exc;
+    if (filtered) {
+        const int sc = (expScope_ >= 1 && expScope_ <= 3) ? expScope_ : 0;
+        if (sc == 1) {
+            scope = "apps";
+            search = searchApps_;
+            inc = appFilterInc_;
+            exc = appFilterExc_;
+        } else if (sc == 2) {
+            scope = "targets";
+            search = searchIps_;
+            inc = ipFilterInc_;
+            exc = ipFilterExc_;
+        } else if (sc == 3) {
+            scope = "ports";
+            search = searchPorts_;
+            inc = portFilterInc_;
+            exc = portFilterExc_;
+        }
+    }
+    histExportMsg_ = filtered ? TR("正在按当前筛选导出 CSV…") : TR("正在导出历史 CSV…");
+    SaveUiPrefs();  // 记住导出目录与导出范围
     if (remote_) {
         if (!client_.Connected()) {
             histExportMsg_ = TR("后台服务未连接");
@@ -1349,6 +1766,10 @@ void App::DoExportHistory() {
         j["dir"] = dir;
         j["period"] = period_;
         j["range"] = histCsvRange_;
+        j["scope"] = scope;
+        j["search"] = search;
+        j["inc"] = inc;
+        j["exc"] = exc;
         j["req"] = ++reqSeq_;
         histExportReq_ = reqSeq_;
         SendCmd(j.dump());
@@ -1361,7 +1782,7 @@ void App::DoExportHistory() {
         return;
     }
     std::string msg;
-    const bool ok = runtime_->ExportHistoryCsv(dir, &msg, period_, histCsvRange_);
+    const bool ok = runtime_->ExportHistoryCsv(dir, &msg, period_, histCsvRange_, scope, search, inc, exc);
     histExportMsg_ = msg;
     Toast(histExportMsg_);
 }
@@ -2160,6 +2581,12 @@ std::string* App::FocusedText() {
     case ui::kIdRecentFilter: return &recentFilter_;
     case ui::kIdCsvDir: return &csvDir_;
     case ui::kIdHistRange: return &histCsvRange_;
+    case ui::kIdQuotaKey: return &quotaKey_;
+    case ui::kIdQuotaDay: return &quotaDayBuf_;
+    case ui::kIdQuotaMonth: return &quotaMonthBuf_;
+    case ui::kIdSchedName: return &schedNameBuf_;
+    case ui::kIdSchedStart: return &schedStartBuf_;
+    case ui::kIdSchedEnd: return &schedEndBuf_;
     default: return nullptr;
     }
 }
@@ -2196,6 +2623,22 @@ void App::OnText(const char* utf8) {
         // 限速输入框只接受数字，最多 7 位。
         for (const char* c = utf8; *c; ++c) {
             if (*c >= '0' && *c <= '9' && s->size() < 7) s->push_back(*c);
+        }
+        return;
+    }
+    if (focusId_ == ui::kIdQuotaDay || focusId_ == ui::kIdQuotaMonth) {
+        // 配额上限以 MB 输入：只接受数字，最多 9 位（约 1 PiB）。
+        for (const char* c = utf8; *c; ++c) {
+            if (*c >= '0' && *c <= '9' && s->size() < 9) s->push_back(*c);
+        }
+        return;
+    }
+    if (focusId_ == ui::kIdSchedStart || focusId_ == ui::kIdSchedEnd) {
+        // 起止时间：HH:MM，只接受数字与冒号，最多 5 字符。
+        for (const char* c = utf8; *c; ++c) {
+            if ((*c >= '0' && *c <= '9') || *c == ':') {
+                if (s->size() < 5) s->push_back(*c);
+            }
         }
         return;
     }
@@ -2268,6 +2711,14 @@ void App::OnKey(int sdlKey, bool ctrl, bool shift) {
                 limitOpen_ = false;
                 return;
             }
+            if (quotaOpen_) {
+                quotaOpen_ = false;
+                return;
+            }
+            if (schedOpen_) {
+                schedOpen_ = false;
+                return;
+            }
             if (modeOpen_) {
                 modeOpen_ = false;
                 return;
@@ -2278,7 +2729,7 @@ void App::OnKey(int sdlKey, bool ctrl, bool shift) {
             }
             return;
         }
-        if (limitOpen_ || modeOpen_ || ctxOpen_) return;
+        if (limitOpen_ || quotaOpen_ || schedOpen_ || modeOpen_ || ctxOpen_) return;
         // 键盘导航：Tab / ←→ 切页，数字键 1-9 直达，Home/End/PageUp/PageDown 滚动当前列表。
         if (sdlKey == SDLK_TAB) {
             SwitchPage(shift ? (page_ + 8) % 9 : (page_ + 1) % 9);
@@ -2330,7 +2781,11 @@ void App::OnKey(int sdlKey, bool ctrl, bool shift) {
         }
     } else if (sdlKey == SDLK_RETURN || sdlKey == SDLK_ESCAPE) {
         focusId_ = 0;
-        if (sdlKey == SDLK_ESCAPE && limitOpen_) limitOpen_ = false;
+        if (sdlKey == SDLK_ESCAPE) {
+            if (limitOpen_) limitOpen_ = false;
+            if (quotaOpen_) quotaOpen_ = false;
+            if (schedOpen_) schedOpen_ = false;
+        }
     }
 }
 
@@ -2387,6 +2842,15 @@ bool App::Contains(const std::string& hay, const std::string& needle) {
 std::string App::ModeName(int m) {
     static const char* const k[5] = { "弹窗询问", "静默放行", "静默拒绝", "只观察", "关闭" };
     return (m >= 0 && m < 5) ? TR(k[m]) : std::string("?");
+}
+
+const char* App::NetEnvLabel(int env) {
+    switch (env) {
+    case 1: return "有线";
+    case 2: return "无线";
+    case 3: return "VPN";
+    default: return "不限";
+    }
 }
 
 std::string App::BackendHint(int state) {
@@ -2506,18 +2970,40 @@ bool App::Clickable(int id, float x, float y, float w, float h) {
     return in_.released && pressId_ == id && hit;
 }
 
+// hover 过渡进度（0..1，120ms 线性）。固定容量开放寻址表：只在控件被绘制的帧里更新，
+// 不分配内存、不做全表扫描；只用于背景色插值（文本色保持常量，避免每帧新增文本纹理）。
+float App::AnimHover(int id, bool hovered) {
+    if (id == 0) return hovered ? 1.0f : 0.0f;
+    const std::uint32_t h = (static_cast<std::uint32_t>(id) * 2654435761u) % static_cast<std::uint32_t>(kAnimSlots);
+    for (int i = 0; i < kAnimSlots; ++i) {
+        AnimSlot& s = anim_[(h + static_cast<std::uint32_t>(i)) % static_cast<std::uint32_t>(kAnimSlots)];
+        if (s.id != id && s.id != 0) continue;
+        s.id = id;
+        if (hovered) {
+            s.hover += animStep_;
+            if (s.hover > 1.0f) s.hover = 1.0f;
+        } else {
+            s.hover -= animStep_;
+            if (s.hover < 0.0f) s.hover = 0.0f;
+        }
+        return s.hover;
+    }
+    return hovered ? 1.0f : 0.0f;
+}
+
 bool App::Button(Painter& p, int id, float x, float y, float w, float h, const std::string& label,
                  Color bg, Color fg, bool ghost) {
     const bool hit = Hover(x, y, w, h);
     const bool down = hit && in_.mouseDown && pressId_ == id;
     const bool clicked = Clickable(id, x, y, w, h);
+    const float hv = AnimHover(id, hit);
     if (ghost) {
-        if (hit) p.FillRoundRect(x, y, w, h, 8.0f, WithA(bg, 22));
-        p.StrokeRoundRect(x, y, w, h, 8.0f, 1.0f, WithA(bg, hit ? 190 : 95));
+        if (hv > 0.0f) p.FillRoundRect(x, y, w, h, 8.0f, WithA(bg, static_cast<int>(22.0f * hv)));
+        p.StrokeRoundRect(x, y, w, h, 8.0f, 1.0f, WithA(bg, static_cast<int>(95.0f + 95.0f * hv)));
     } else {
         Color fill = bg;
         if (down) fill = Mix(bg, Rgba(0, 0, 0, 255), 0.18f);
-        else if (hit) fill = Mix(bg, Rgba(255, 255, 255, 255), 0.09f);
+        else if (hv > 0.0f) fill = Mix(bg, Rgba(255, 255, 255, 255), 0.09f * hv);
         p.FillRoundRect(x, y, w, h, 8.0f, fill);
     }
     const float ty = y + (h - p.TextHeight(Font::Medium)) * 0.5f;
@@ -2712,16 +3198,7 @@ void App::RenderSidebar(Painter& p, float w, float h) {
         const float x = 12.0f, ww = ui::kSidebarW - 24.0f, hh = 38.0f;
         // 先处理点击再取 active：点击当帧就切页并立即高亮，不等下一次重绘。
         if (Clickable(ui::kIdNav + i, x, y, ww, hh)) {
-            if (page_ != i) {
-                page_ = i;
-                detailKind_ = 0;
-                detailBackKind_ = 0;
-                focusId_ = 0;
-                modeOpen_ = false;
-                ctxOpen_ = false;
-                pageEnterTick_ = now_;
-                if (i == 8) diagTick_ = 0;  // 进入诊断页立即刷新
-            }
+            SwitchPage(i);
         }
         const bool hit = Hover(x, y, ww, hh);
         // 鼠标按下当帧即高亮目标项，松开时完成切页，避免"点了没反应"的迟滞感。
@@ -2772,6 +3249,18 @@ void App::RenderHeader(Painter& p, float x, float w, float h) {
     const int tipPage = (page_ >= 0 && page_ <= 8) ? page_ : 7;
     p.DrawText(Font::Title, TR(kTitle[tipPage]), x, 20.0f, kText);
     p.DrawText(Font::Small, TR(kSub[tipPage]), x, 50.0f, kFaint);
+    // 定时/条件模式接管提示：当前模式由某条规则覆盖时在标题下明确标出。
+    if (model_.schedActive) {
+        const std::string t = std::string(TR("当前由「")) + model_.schedName + TR("」接管 → ") +
+                              ModeName(model_.schedMode >= 0 ? model_.schedMode : model_.mode) +
+                              TR(" · 网络环境：") + TR(NetEnvLabel(static_cast<int>(model_.netEnv)));
+        const float avail = std::max(120.0f, w - x - 24.0f);
+        const std::string shown = p.Fit(Font::Small, t, avail);
+        const float tw = p.TextWidth(Font::Small, shown);
+        p.FillRoundRect(x, 62.0f, tw + 26.0f, 18.0f, 9.0f, WithA(kAccent, 34));
+        p.FillCircle(x + 10.0f, 71.0f, 3.0f, kAccent);
+        p.DrawText(Font::Small, shown, x + 18.0f, 64.0f, kText);
+    }
 
     const float right = w - 24.0f;
     const float bw = 52.0f, bh = 32.0f, by = 24.0f;
@@ -2870,6 +3359,12 @@ void App::Render(Painter* p, float w, float h) {
     hand_ = false;
     hoverId_ = 0;
     hoverTarget_ = CtxTarget();
+    // hover 过渡步长（120ms 走完）：按真实帧间隔折算，只影响本帧绘制的控件。
+    {
+        const std::uint64_t dt = (animFrameMs_ != 0 && now_ > animFrameMs_) ? (now_ - animFrameMs_) : 16ull;
+        animFrameMs_ = now_;
+        animStep_ = dt >= 120ull ? 1.0f : static_cast<float>(dt) / 120.0f;
+    }
 
     // 引导弹窗打开时：底层页面与其它弹窗只绘制、不接收输入（点击/悬停/滚轮），
     // 绘制引导弹窗前再恢复真实输入，确保遮罩与空白处点击不会误触下层控件。
@@ -2949,10 +3444,22 @@ void App::Render(Painter* p, float w, float h) {
     default: RenderSettings(*p, x0, contentY_, cw, ch); break;
     }
 
+    // 页面切换淡入：只在淡入窗口（约 150ms）内对「当前可见内容区」叠一层随时间衰减的底色，
+    // 不逐项改 alpha（文本纹理按颜色缓存，逐项 alpha 会每帧新增纹理）。
+    {
+        const std::uint64_t el = (pageEnterTick_ != 0 && now_ > pageEnterTick_) ? (now_ - pageEnterTick_) : 1000ull;
+        if (el < 150ull) {
+            const int a = static_cast<int>(255.0f * (1.0f - static_cast<float>(el) / 150.0f));
+            if (a > 0) p->FillRect(x0, contentY_, cw, ch, WithA(kBg, a));
+        }
+    }
+
     if (obActive) tipKind_ = 0;  // 引导打开时不显示被遮住的悬浮明细
     RenderHoverTip(*p);
     if (modeOpen_) RenderModePopup(*p, modeBtnX_, modeBtnY_ + modeBtnH_ + 6.0f, modeBtnW_);
     RenderLimitModal(*p, w, h);
+    RenderQuotaModal(*p, w, h);
+    RenderSchedModal(*p, w, h);
     RenderContextMenu(*p, w, h);
     RenderPromptModal(*p, w, h);
     RenderPalette(*p, w, h);
@@ -2984,6 +3491,8 @@ void App::RenderContextMenu(Painter& p, float w, float h) {
     else if (ctxTarget_.kind == 2) items.push_back({ 0, "查看详情", false });
     items.push_back({ 1, "限速设置…", false });
     items.push_back({ 2, "禁止联网", true });
+    items.push_back({ 8, "新建允许规则", false });
+    if (ctxTarget_.kind == 1) items.push_back({ 9, "查看该应用全部连接", false });
     items.push_back({ -1, "", false });
     items.push_back({ 3, "仅显示此项", false });
     items.push_back({ 4, "排除此项", false });
@@ -3049,6 +3558,15 @@ void App::RenderContextMenu(Painter& p, float w, float h) {
                 break;
             }
             case 2: DoDenyRule(t); break;
+            case 8: DoAllowRule(t); break;
+            case 9: {
+                // 跳到连接页并按该应用名筛选（连接页搜索框大小写不敏感子串匹配）。
+                const std::string name = t.label.empty() ? t.key : t.label;
+                SwitchPage(5);
+                searchConns_ = name;
+                connsScroll_ = 0.0f;
+                break;
+            }
             case 3:
                 if (t.kind == 1) {
                     appFilterInc_ = t.label;
@@ -3175,6 +3693,262 @@ void App::RenderLimitModal(Painter& p, float w, float h) {
     }
 }
 
+// ---------------- 流量配额弹窗 ----------------
+
+void App::RenderQuotaModal(Painter& p, float w, float h) {
+    if (!quotaOpen_) return;
+    // 窄窗口 / 200% 缩放下弹窗不出界：宽度随窗口收缩。
+    const float pw = std::min(460.0f, std::max(300.0f, w - 40.0f));
+    const float ph = 336.0f;
+    const float x = (w - pw) * 0.5f;
+    const float y = std::max(8.0f, (h - ph) * 0.5f - 10.0f);
+    if (in_.pressed && !Hover(x, y, pw, ph)) {
+        quotaOpen_ = false;
+        focusId_ = 0;
+        return;
+    }
+    p.FillRect(0, 0, w, h, kOverlay);
+    p.FillRoundRect(x, y + 6.0f, pw, ph, 16.0f, kShadow);
+    p.FillRoundRect(x, y, pw, ph, 16.0f, kCard);
+    p.StrokeRoundRect(x, y, pw, ph, 16.0f, 1.0f, kBorderHi);
+
+    const float px = x + 24.0f;
+    const float fw = pw - 48.0f;
+    float cy = y + 18.0f;
+    p.DrawText(Font::Medium, TR("流量配额"), px, cy, kText);
+    cy += 26.0f;
+    p.DrawText(Font::Small, p.Fit(Font::Small, quotaNew_ ? TR("新建配额：填写应用路径或目标 IP")
+                                                         : quotaName_, fw),
+               px, cy, kFaint);
+    cy += 24.0f;
+
+    auto chip = [&](int id, float bx, float by, float bw, const char* label, bool sel) {
+        const bool hit = Hover(bx, by, bw, 28.0f);
+        if (hit) hand_ = true;
+        const bool clicked = Clickable(id, bx, by, bw, 28.0f);
+        p.FillRoundRect(bx, by, bw, 28.0f, 8.0f, sel ? kAccent : (hit ? kSurface2 : kCard));
+        if (!sel) p.StrokeRoundRect(bx, by, bw, 28.0f, 8.0f, 1.0f, kBorder);
+        p.DrawTextCenter(Font::Small, TR(label), bx + bw * 0.5f, by + (28.0f - p.TextHeight(Font::Small)) * 0.5f,
+                         sel ? kOnAccent : kDim);
+        return clicked;
+    };
+
+    p.DrawText(Font::Small, TR("类型"), px, cy + 6.0f, kDim);
+    if (chip(ui::kIdQuotaKind + 0, px + 44.0f, cy, 72.0f, "应用", quotaKind_ == 0)) quotaKind_ = 0;
+    if (chip(ui::kIdQuotaKind + 1, px + 124.0f, cy, 84.0f, "目标 IP", quotaKind_ == 1)) quotaKind_ = 1;
+    cy += 36.0f;
+
+    p.DrawText(Font::Small, TR("对象（应用路径 / 目标 IP）"), px, cy, kDim);
+    cy += 19.0f;
+    TextField(p, ui::kIdQuotaKey, px, cy, fw, 32.0f, &quotaKey_,
+              quotaKind_ == 0 ? TR("例如 C:\\Program Files\\App\\app.exe") : TR("例如 1.2.3.4"), false);
+    cy += 40.0f;
+
+    p.DrawText(Font::Small, TR("每日上限（MB，0 或留空 = 不限）"), px, cy, kDim);
+    cy += 19.0f;
+    TextField(p, ui::kIdQuotaDay, px, cy, fw, 32.0f, &quotaDayBuf_, TR("例如 1024"), false);
+    cy += 40.0f;
+
+    p.DrawText(Font::Small, TR("每月上限（MB，0 或留空 = 不限）"), px, cy, kDim);
+    cy += 19.0f;
+    TextField(p, ui::kIdQuotaMonth, px, cy, fw, 32.0f, &quotaMonthBuf_, TR("例如 10240"), false);
+    cy += 40.0f;
+
+    p.DrawText(Font::Small, TR("超限动作"), px, cy + 6.0f, kDim);
+    if (chip(ui::kIdQuotaAct + 0, px + 64.0f, cy, 84.0f, "静默拒绝", quotaAction_ == 0)) quotaAction_ = 0;
+    if (chip(ui::kIdQuotaAct + 1, px + 156.0f, cy, 72.0f, "仅告警", quotaAction_ == 1)) quotaAction_ = 1;
+    cy += 38.0f;
+
+    auto parseMb = [](const std::string& s) -> std::uint64_t {
+        std::uint64_t v = 0;
+        for (char c : s) {
+            if (c < '0' || c > '9') continue;
+            v = v * 10 + static_cast<std::uint64_t>(c - '0');
+            if (v > 1048576ull) {  // 1 TiB / 1 MiB = 1048576 MB
+                v = 1048576ull;
+                break;
+            }
+        }
+        return v * 1024ull * 1024ull;
+    };
+
+    const float bwid = (fw - 16.0f) / 3.0f;
+    if (Button(p, ui::kIdQuotaSave, px, cy, bwid, 34.0f, TR("保存配额"), kAccent, kOnAccent)) {
+        const std::string key = TrimStr(quotaKey_);
+        DoSetQuota(quotaKind_, key, parseMb(quotaDayBuf_), parseMb(quotaMonthBuf_), quotaAction_, quotaEnabled_);
+        quotaOpen_ = false;
+        focusId_ = 0;
+        return;
+    }
+    if (Button(p, ui::kIdQuotaDel, px + bwid + 8.0f, cy, bwid, 34.0f, TR("删除配额"), kDeny, kDeny, true)) {
+        const std::string key = TrimStr(quotaKey_);
+        // 协议：两者皆 0 且 enabled=false = 删除。
+        DoSetQuota(quotaKind_, key, 0, 0, quotaAction_, false);
+        quotaOpen_ = false;
+        focusId_ = 0;
+        return;
+    }
+    if (Button(p, ui::kIdQuotaCancel, px + (bwid + 8.0f) * 2.0f, cy, bwid, 34.0f, TR("取消"), kSurface2, kText)) {
+        quotaOpen_ = false;
+        focusId_ = 0;
+        return;
+    }
+}
+
+// ---------------- 定时 / 条件模式弹窗 ----------------
+
+void App::RenderSchedModal(Painter& p, float w, float h) {
+    if (!schedOpen_) return;
+    const float pw = std::min(480.0f, std::max(300.0f, w - 40.0f));
+    const float ph = 380.0f;
+    const float x = (w - pw) * 0.5f;
+    const float y = std::max(8.0f, (h - ph) * 0.5f - 10.0f);
+    if (in_.pressed && !Hover(x, y, pw, ph)) {
+        schedOpen_ = false;
+        focusId_ = 0;
+        return;
+    }
+    p.FillRect(0, 0, w, h, kOverlay);
+    p.FillRoundRect(x, y + 6.0f, pw, ph, 16.0f, kShadow);
+    p.FillRoundRect(x, y, pw, ph, 16.0f, kCard);
+    p.StrokeRoundRect(x, y, pw, ph, 16.0f, 1.0f, kBorderHi);
+
+    const float px = x + 24.0f;
+    const float fw = pw - 48.0f;
+    float cy = y + 18.0f;
+    p.DrawText(Font::Medium, schedIndex_ < 0 ? TR("新建定时规则") : TR("编辑定时规则"), px, cy, kText);
+    cy += 26.0f;
+    p.DrawText(Font::Small, p.Fit(Font::Small, TR("命中条件时临时覆盖全局模式，条件不满足后自动恢复原模式。"), fw),
+               px, cy, kFaint);
+    cy += 24.0f;
+
+    auto chip = [&](int id, float bx, float by, float bw, const char* label, bool sel) {
+        const bool hit = Hover(bx, by, bw, 28.0f);
+        if (hit) hand_ = true;
+        const bool clicked = Clickable(id, bx, by, bw, 28.0f);
+        p.FillRoundRect(bx, by, bw, 28.0f, 8.0f, sel ? kAccent : (hit ? kSurface2 : kCard));
+        if (!sel) p.StrokeRoundRect(bx, by, bw, 28.0f, 8.0f, 1.0f, kBorder);
+        p.DrawTextCenter(Font::Small, TR(label), bx + bw * 0.5f, by + (28.0f - p.TextHeight(Font::Small)) * 0.5f,
+                         sel ? kOnAccent : kDim);
+        return clicked;
+    };
+
+    p.DrawText(Font::Small, TR("规则名称"), px, cy, kDim);
+    cy += 19.0f;
+    TextField(p, ui::kIdSchedName, px, cy, fw, 32.0f, &schedNameBuf_, TR("例如 工作时间只观察"), false);
+    cy += 40.0f;
+
+    p.DrawText(Font::Small, TR("目标模式"), px, cy, kDim);
+    cy += 19.0f;
+    {
+        static const char* const kMode[5] = { "弹窗询问", "静默放行", "静默拒绝", "只观察", "关闭" };
+        const float bw = (fw - 4.0f * 6.0f) / 5.0f;
+        for (int i = 0; i < 5; ++i) {
+            if (chip(ui::kIdSchedMode + i, px + i * (bw + 6.0f), cy, bw, kMode[i], schedModeSel_ == i)) {
+                schedModeSel_ = i;
+            }
+        }
+    }
+    cy += 36.0f;
+
+    p.DrawText(Font::Small, TR("星期（可多选）"), px, cy, kDim);
+    cy += 19.0f;
+    {
+        static const char* const kDay[7] = { "一", "二", "三", "四", "五", "六", "日" };
+        const float bw = (fw - 6.0f * 6.0f) / 7.0f;
+        for (int i = 0; i < 7; ++i) {
+            if (chip(ui::kIdSchedDay + i, px + i * (bw + 6.0f), cy, bw, kDay[i], (schedDays_ >> i) & 1u)) {
+                schedDays_ ^= (1u << i);
+                if (schedDays_ == 0) schedDays_ = 0x7F;  // 全不选等价于每天
+            }
+        }
+    }
+    cy += 36.0f;
+
+    p.DrawText(Font::Small, TR("起止时间（HH:MM，结束早于开始表示跨午夜）"), px, cy, kDim);
+    cy += 19.0f;
+    {
+        const float hw = (fw - 10.0f) * 0.5f;
+        TextField(p, ui::kIdSchedStart, px, cy, hw, 32.0f, &schedStartBuf_, TR("09:00"), false);
+        TextField(p, ui::kIdSchedEnd, px + hw + 10.0f, cy, hw, 32.0f, &schedEndBuf_, TR("18:00"), false);
+    }
+    cy += 40.0f;
+
+    p.DrawText(Font::Small, TR("网络环境"), px, cy, kDim);
+    cy += 19.0f;
+    {
+        static const char* const kNet[4] = { "不限", "有线", "无线", "VPN" };
+        const float bw = (fw - 3.0f * 6.0f) / 4.0f;
+        for (int i = 0; i < 4; ++i) {
+            if (chip(ui::kIdSchedNet + i, px + i * (bw + 6.0f), cy, bw, kNet[i], schedNet_ == i)) schedNet_ = i;
+        }
+    }
+    cy += 38.0f;
+
+    p.DrawText(Font::Small, TR("启用该规则"), px, cy + 6.0f, kDim);
+    {
+        bool on = schedEnabled_;
+        bool chg = false;
+        Toggle(p, ui::kIdSchedEnable, px + 100.0f, cy + 5.0f, on, &chg);
+        if (chg) schedEnabled_ = !on;
+    }
+    cy += 40.0f;
+
+    auto parseHm = [](const std::string& s, int def) -> int {
+        const std::size_t c = s.find(':');
+        if (c == std::string::npos || c == 0 || c + 1 >= s.size()) return def;
+        int hh = 0, mm = 0;
+        for (std::size_t i = 0; i < c; ++i) {
+            if (s[i] < '0' || s[i] > '9') return def;
+            hh = hh * 10 + (s[i] - '0');
+        }
+        for (std::size_t i = c + 1; i < s.size(); ++i) {
+            if (s[i] < '0' || s[i] > '9') return def;
+            mm = mm * 10 + (s[i] - '0');
+        }
+        if (hh > 23 || mm > 59) return def;
+        return hh * 60 + mm;
+    };
+
+    const float bwid = (fw - 16.0f) / 3.0f;
+    if (Button(p, ui::kIdSchedSave, px, cy, bwid, 34.0f, TR("保存规则"), kAccent, kOnAccent)) {
+        SchedRow r;
+        r.name = TrimStr(schedNameBuf_);
+        if (r.name.empty()) r.name = TR("未命名规则");
+        r.enabled = schedEnabled_;
+        r.mode = schedModeSel_;
+        r.days = schedDays_ == 0 ? 0x7Fu : schedDays_;
+        r.startMin = parseHm(schedStartBuf_, 0);
+        r.endMin = parseHm(schedEndBuf_, 0);
+        r.net = schedNet_;
+        if (schedIndex_ >= 0 && schedIndex_ < static_cast<int>(schedList_.size())) {
+            schedList_[static_cast<std::size_t>(schedIndex_)] = r;
+        } else if (schedList_.size() < 16) {  // 与 core 侧上限一致
+            schedList_.push_back(r);
+        } else {
+            Toast(TR("定时规则最多 16 条"));
+        }
+        PushSchedules();
+        schedOpen_ = false;
+        focusId_ = 0;
+        return;
+    }
+    if (Button(p, ui::kIdSchedDel, px + bwid + 8.0f, cy, bwid, 34.0f, TR("删除规则"), kDeny, kDeny, true)) {
+        if (schedIndex_ >= 0 && schedIndex_ < static_cast<int>(schedList_.size())) {
+            schedList_.erase(schedList_.begin() + schedIndex_);
+            PushSchedules();
+        }
+        schedOpen_ = false;
+        focusId_ = 0;
+        return;
+    }
+    if (Button(p, ui::kIdSchedCancel, px + (bwid + 8.0f) * 2.0f, cy, bwid, 34.0f, TR("取消"), kSurface2, kText)) {
+        schedOpen_ = false;
+        focusId_ = 0;
+        return;
+    }
+}
+
 void App::OpenPalette() {
     paletteOpen_ = true;
     paletteQuery_.clear();
@@ -3201,7 +3975,7 @@ std::vector<App::PaletteItem> App::PaletteItems() const {
     cmd(TR("静默模式（不弹窗）"), silent_ ? TR("当前：已开启") : TR("当前：已关闭"), "silent");
     cmd(TR("应急放行 30 秒"), TR("临时放行全部流量"), "emergency");
     cmd(TR("切换主题"), theme_ == 0 ? TR("当前：深色") : TR("当前：浅色"), "theme");
-    cmd(TR("切换语言"), lang_ == 0 ? std::string("当前：简体中文") : std::string("Current: English"), "lang");
+    cmd(TR("切换语言"), lang_ == 0 ? TR("当前：简体中文") : std::string("Current: English"), "lang");
     cmd(TR("切换统计周期"), TR("今日 → 本周 → 本月 → 本年 → 全部"), "period");
     cmd(TR("开关域名解析"), model_.resolveHostnames ? TR("当前：已开启") : TR("当前：已关闭"), "resolve");
     cmd(TR("打开统计页"), "Stats", "page:1");

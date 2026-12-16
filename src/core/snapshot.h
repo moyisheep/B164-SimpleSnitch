@@ -7,7 +7,18 @@
 namespace ssn {
 
 constexpr std::uint32_t kSnapMagic = 0x53534E50u;  // 'SSNP'
-constexpr std::uint32_t kSnapVersion = 12u;
+constexpr std::uint32_t kSnapVersion = 13u;
+
+// 流量配额状态（按应用 / 按目标 IP 的日、月用量上限）。
+constexpr std::uint32_t kQuotaNone = 0;  // 未配置配额
+constexpr std::uint32_t kQuotaOk = 1;    // 已配置且未超限
+constexpr std::uint32_t kQuotaOver = 2;  // 已超限（按配置动作拦截或告警）
+
+// 当前网络环境（供「定时/条件模式」判定用）。
+constexpr std::uint32_t kNetEnvUnknown = 0;
+constexpr std::uint32_t kNetEnvWired = 1;
+constexpr std::uint32_t kNetEnvWireless = 2;
+constexpr std::uint32_t kNetEnvVpn = 3;
 
 constexpr int SNAP_APPS = 512;
 constexpr int SNAP_IPS = 512;
@@ -44,6 +55,13 @@ struct SnapApp {
     std::uint64_t lastTick;
     std::uint32_t sparkRx[SNAP_SPARK];  // 最近 60 秒下行速率趋势（字节/秒）
     std::uint32_t sparkTx[SNAP_SPARK];
+    // 流量配额（字节，rx+tx 合计；0=不限）
+    std::uint64_t quotaDayBytes;    // 今日已用
+    std::uint64_t quotaMonthBytes;  // 本月已用
+    std::uint64_t quotaDayLimit;    // 今日上限
+    std::uint64_t quotaMonthLimit;  // 本月上限
+    std::uint32_t quotaState;       // kQuotaNone / kQuotaOk / kQuotaOver
+    std::uint32_t quotaHits;        // 配额超限触发次数（本次会话）
 };
 
 struct SnapIp {
@@ -63,6 +81,13 @@ struct SnapIp {
     std::uint64_t rxRate;
     std::uint64_t denied;
     std::uint64_t lastTick;
+    // 流量配额（字节，rx+tx 合计；0=不限）
+    std::uint64_t quotaDayBytes;
+    std::uint64_t quotaMonthBytes;
+    std::uint64_t quotaDayLimit;
+    std::uint64_t quotaMonthLimit;
+    std::uint32_t quotaState;
+    std::uint32_t quotaHits;
 };
 
 struct SnapPort {
@@ -192,6 +217,14 @@ struct UiSnapshot {
     std::uint64_t lastWeekDenied;
     char dataDir[SNAP_PATH];   // 当前实际数据目录（服务/本机）
     char dnsError[SNAP_HOST];  // 最近一次 DNS 缓存轮询错误（空=正常）
+    // 流量配额与定时/条件模式摘要
+    std::uint32_t quotaCount;   // 已配置配额条数
+    std::uint32_t quotaOver;    // 当前已超限条数
+    std::uint32_t schedCount;   // 已配置调度规则条数
+    std::uint32_t schedActive;  // 1=当前有调度规则生效（模式被调度覆盖）
+    std::int32_t schedMode;     // 调度生效的模式（AppMode 值），-1=无
+    std::uint32_t netEnv;       // kNetEnv*（当前网络环境）
+    char schedName[SNAP_NAME];  // 当前生效的调度规则名（空=无）
     std::uint32_t histRx[SNAP_HIST];
     std::uint32_t histTx[SNAP_HIST];
     SnapPort ports[SNAP_PORTS];

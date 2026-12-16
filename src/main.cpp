@@ -32,9 +32,11 @@
 #include "config.h"
 #include "gfx.h"
 #include "log.h"
+#include "runtime.h"
 #include "service.h"
 #include "style.h"
 #include "win_autostart.h"
+#include "win_netenv.h"
 
 namespace {
 
@@ -230,6 +232,8 @@ int main(int argc, char** argv) {
         }
     }
     if (!logPath.empty()) ssn::Log::Get().SetFile(logPath.c_str());
+    // 网络环境探测（定时/条件模式用）：进程级默认探针，界面内装配的 Runtime 构造时自动拾取。
+    ssn::Runtime::SetDefaultNetEnvProbe([]() -> std::uint32_t { return ssn::DetectNetEnv(); });
     if (svcConsole) {
         return ssn::RunServiceHost(true, home);
     }

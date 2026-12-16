@@ -186,7 +186,64 @@ std::string CsvField(const std::string& s) {
     return out;
 }
 
+// 大小写不敏感子串匹配（与界面 TermContains 同语义；空 needle 视为命中）。
+bool TermContainsCI(const std::string& hay, const std::string& needle) {
+    if (needle.empty()) return true;
+    auto low = [](char c) -> char { return (c >= 'A' && c <= 'Z') ? static_cast<char>(c - 'A' + 'a') : c; };
+    const std::size_t n = needle.size();
+    if (n > hay.size()) return false;
+    for (std::size_t i = 0; i + n <= hay.size(); ++i) {
+        std::size_t k = 0;
+        while (k < n && low(hay[i + k]) == low(needle[k])) ++k;
+        if (k == n) return true;
+    }
+    return false;
+}
+
+// 多关键词切分：空格 / 逗号 / 分号 / 制表符 / 中文逗号（与界面 SplitTerms 同语义）。
+std::vector<std::string> SplitTermsCI(const std::string& s) {
+    std::vector<std::string> out;
+    std::string cur;
+    for (std::size_t i = 0; i < s.size();) {
+        const unsigned char ch = static_cast<unsigned char>(s[i]);
+        const bool fullComma = (i + 2 < s.size() && ch == 0xEF &&
+                                static_cast<unsigned char>(s[i + 1]) == 0xBC &&
+                                static_cast<unsigned char>(s[i + 2]) == 0x8C);
+        if (ch == ',' || ch == ' ' || ch == ';' || ch == '\t' || fullComma) {
+            if (!cur.empty()) {
+                out.push_back(cur);
+                cur.clear();
+            }
+            i += fullComma ? 3 : 1;
+            continue;
+        }
+        cur.push_back(s[i]);
+        ++i;
+    }
+    if (!cur.empty()) out.push_back(cur);
+    return out;
+}
+
 }  // namespace
+
+bool ExportRowKeep(const std::vector<std::string>& fields, const std::string& search,
+                   const std::string& inc, const std::string& exc) {
+    auto anyHit = [&fields](const std::vector<std::string>& terms) {
+        for (const std::string& t : terms) {
+            for (const std::string& f : fields) {
+                if (TermContainsCI(f, t)) return true;
+            }
+        }
+        return false;
+    };
+    // 排除优先：命中任一排除词即剔除。
+    if (!exc.empty() && anyHit(SplitTermsCI(exc))) return false;
+    const std::vector<std::string> incs = SplitTermsCI(inc);
+    if (!incs.empty() && !anyHit(incs)) return false;
+    const std::vector<std::string> searches = SplitTermsCI(search);
+    if (!searches.empty() && !anyHit(searches)) return false;
+    return true;
+}
 
 const char* PeriodName(Period p) {
     switch (p) {
@@ -2272,8 +2329,87 @@ bool HistoryDb::QueryTargetRecentConns(const std::string& ip, int limit,
     return true;
 }
 
+bool HistoryDb::QuotaUsageBatch(const std::vector<QuotaKey>& keys, std::vector<QuotaUsage>* out) {
+    if (!out) return false;
+    out->clear();
+    out->resize(keys.size());
+    if (!db_ || !schemaOk_) return false;
+    const std::int64_t sec = static_cast<std::int64_t>(std::time(nullptr));
+    const std::int64_t today = LocalDayKey(sec);
+    const std::int64_t monthStart = PeriodStartDay(Period::Month, sec);
+    // pending 的小写身份索引只建一次，避免每个 key 都重新遍历一遍并分配字符串。
+    std::unordered_map<std::string, const EntDelta*> pendingAppLow;
+    if (!pendingApps_.empty()) {
+        pendingAppLow.reserve(pendingApps_.size() * 2 + 8);
+        for (const auto& kv : pendingApps_) {
+            pendingAppLow.emplace(LowerCopy(AppIdentityKey(kv.second.name, kv.second.path)), &kv.second);
+        }
+    }
+    for (std::size_t i = 0; i < keys.size(); ++i) {
+        const QuotaKey& k = keys[i];
+        QuotaUsage& u = (*out)[i];
+        if (k.key.empty()) continue;
+        if (k.kind == 1) {
+            const std::int64_t id = FindTargetId(k.key);
+            if (id != 0) {
+                // 走 idx_target_day_target(target_id, day) 索引，范围最多一个自然月。
+                Stmt q(db_,
+                       "SELECT COALESCE(SUM(CASE WHEN day>=?3 THEN rx+tx END),0),"
+                       " COALESCE(SUM(rx+tx),0) FROM target_day WHERE target_id=?1 AND day>=?2");
+                q.BindI64(1, id);
+                q.BindI64(2, monthStart);
+                q.BindI64(3, today);
+                if (q.Step()) {
+                    u.dayBytes = static_cast<std::uint64_t>(q.ColI64(0));
+                    u.monthBytes = static_cast<std::uint64_t>(q.ColI64(1));
+                    u.found = true;
+                }
+            }
+            const auto it = pendingTargets_.find(k.key);
+            if (it != pendingTargets_.end()) {
+                const std::uint64_t b = it->second.rx + it->second.tx;
+                u.dayBytes += b;
+                u.monthBytes += b;
+                u.found = true;
+            }
+            continue;
+        }
+        // 应用：先按唯一索引 ident 精确命中（配额键本身就是小写路径），再退回宽松匹配。
+        std::int64_t id = 0;
+        {
+            Stmt q(db_, "SELECT id FROM app WHERE ident=?1 LIMIT 1");
+            q.BindText(1, LowerCopy(k.key));
+            if (q.Step()) id = q.ColI64(0);
+        }
+        if (id == 0) id = FindAppId(k.key);
+        if (id != 0) {
+            // 走 idx_app_day_app(app_id, day) 索引，范围最多一个自然月。
+            Stmt q(db_,
+                   "SELECT COALESCE(SUM(CASE WHEN day>=?3 THEN rx+tx END),0),"
+                   " COALESCE(SUM(rx+tx),0) FROM app_day WHERE app_id=?1 AND day>=?2");
+            q.BindI64(1, id);
+            q.BindI64(2, monthStart);
+            q.BindI64(3, today);
+            if (q.Step()) {
+                u.dayBytes = static_cast<std::uint64_t>(q.ColI64(0));
+                u.monthBytes = static_cast<std::uint64_t>(q.ColI64(1));
+                u.found = true;
+            }
+        }
+        const auto pit = pendingAppLow.find(LowerCopy(k.key));
+        if (pit != pendingAppLow.end() && pit->second) {
+            const std::uint64_t b = pit->second->rx + pit->second->tx;
+            u.dayBytes += b;
+            u.monthBytes += b;
+            u.found = true;
+        }
+    }
+    return true;
+}
+
 bool HistoryDb::ExportCsv(const std::string& dir, std::string* msg, std::int64_t fromDay,
-                          std::int64_t toDay) {
+                          std::int64_t toDay, const std::string& scope, const std::string& search,
+                          const std::string& inc, const std::string& exc) {
     if (!db_ || !schemaOk_) {
         if (msg) *msg = "历史数据库未就绪";
         return false;
@@ -2298,6 +2434,20 @@ bool HistoryDb::ExportCsv(const std::string& dir, std::string* msg, std::int64_t
     const std::int64_t dayHi = toDay > 0 ? toDay + 1 : 9223372036854775807LL;
     const std::int64_t secLo = fromDay > 0 ? DayKeyToMidnight(fromDay) : 0;
     const std::int64_t secHi = toDay > 0 ? DayKeyToMidnight(toDay + 1) : 9223372036854775807LL;
+    // scope：all（默认）导出全部 5 个文件；apps/targets/ports 只导出对应文件。
+    std::string sc = scope;
+    for (char& c : sc)
+        if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
+    const bool scopeAll = sc.empty() || sc == "all";
+    const bool wantApps = scopeAll || sc == "apps";
+    const bool wantTargets = scopeAll || sc == "targets";
+    const bool wantPorts = scopeAll || sc == "ports";
+    if (!scopeAll && !wantApps && !wantTargets && !wantPorts) {
+        if (msg) *msg = "导出范围无效（all/apps/targets/ports）";
+        return false;
+    }
+    const bool filterOn = !search.empty() || !inc.empty() || !exc.empty();
+    std::size_t nDaily = 0, nApps = 0, nTargets = 0, nPorts = 0, nConns = 0;
     auto writeFile = [&](const char* name, const std::string& body, std::string* err) -> bool {
         const std::string path = (fs::path(dir) / name).string();
         std::ofstream f(path, std::ios::binary | std::ios::trunc);
@@ -2316,8 +2466,8 @@ bool HistoryDb::ExportCsv(const std::string& dir, std::string* msg, std::int64_t
         return true;
     };
     std::string err;
-    // daily.csv
-    {
+    // daily.csv（仅 scope==all 时导出）
+    if (scopeAll) {
         std::string out = "day,rx,tx,tcp_rx,tcp_tx,udp_rx,udp_tx,denied\r\n";
         Stmt q(db_, "SELECT ts,rx,tx,tcp_rx,tcp_tx,udp_rx,udp_tx,denied FROM day"
                     " WHERE ts>=?1 AND ts<?2 ORDER BY ts");
@@ -2327,6 +2477,7 @@ bool HistoryDb::ExportCsv(const std::string& dir, std::string* msg, std::int64_t
             out += DayKeyString(q.ColI64(0));
             for (int i = 1; i < 8; ++i) out += "," + std::to_string(q.ColI64(i));
             out += "\r\n";
+            ++nDaily;
         }
         if (!writeFile("daily.csv", out, &err)) {
             if (msg) *msg = err;
@@ -2334,7 +2485,7 @@ bool HistoryDb::ExportCsv(const std::string& dir, std::string* msg, std::int64_t
         }
     }
     // apps.csv
-    {
+    if (wantApps) {
         std::string out = "day,app,path,rx,tx,denied,top_port\r\n";
         Stmt q(db_, "SELECT d.day, a.name, a.path, d.rx, d.tx, d.denied, d.top_port"
                     " FROM app_day d JOIN app a ON a.id=d.app_id"
@@ -2342,10 +2493,17 @@ bool HistoryDb::ExportCsv(const std::string& dir, std::string* msg, std::int64_t
         q.BindI64(1, dayLo);
         q.BindI64(2, dayHi);
         while (q.Step()) {
+            const std::string name = q.ColText(1);
+            const std::string path = q.ColText(2);
+            if (filterOn &&
+                !ExportRowKeep({ DayKeyString(q.ColI64(0)), name, path, std::to_string(q.ColI64(6)) },
+                               search, inc, exc))
+                continue;
             out += DayKeyString(q.ColI64(0));
-            out += "," + CsvField(q.ColText(1)) + "," + CsvField(q.ColText(2));
+            out += "," + CsvField(name) + "," + CsvField(path);
             for (int i = 3; i < 7; ++i) out += "," + std::to_string(q.ColI64(i));
             out += "\r\n";
+            ++nApps;
         }
         if (!writeFile("apps.csv", out, &err)) {
             if (msg) *msg = err;
@@ -2353,7 +2511,7 @@ bool HistoryDb::ExportCsv(const std::string& dir, std::string* msg, std::int64_t
         }
     }
     // targets.csv
-    {
+    if (wantTargets) {
         std::string out = "day,ip,host,rx,tx,denied,top_port\r\n";
         Stmt q(db_, "SELECT d.day, t.ip, t.host, d.rx, d.tx, d.denied, d.top_port"
                     " FROM target_day d JOIN target t ON t.id=d.target_id"
@@ -2361,10 +2519,17 @@ bool HistoryDb::ExportCsv(const std::string& dir, std::string* msg, std::int64_t
         q.BindI64(1, dayLo);
         q.BindI64(2, dayHi);
         while (q.Step()) {
+            const std::string ip = q.ColText(1);
+            const std::string host = q.ColText(2);
+            if (filterOn &&
+                !ExportRowKeep({ DayKeyString(q.ColI64(0)), ip, host, std::to_string(q.ColI64(6)) },
+                               search, inc, exc))
+                continue;
             out += DayKeyString(q.ColI64(0));
-            out += "," + CsvField(q.ColText(1)) + "," + CsvField(q.ColText(2));
+            out += "," + CsvField(ip) + "," + CsvField(host);
             for (int i = 3; i < 7; ++i) out += "," + std::to_string(q.ColI64(i));
             out += "\r\n";
+            ++nTargets;
         }
         if (!writeFile("targets.csv", out, &err)) {
             if (msg) *msg = err;
@@ -2372,24 +2537,28 @@ bool HistoryDb::ExportCsv(const std::string& dir, std::string* msg, std::int64_t
         }
     }
     // ports.csv
-    {
+    if (wantPorts) {
         std::string out = "day,port,rx,tx,denied,apps\r\n";
         Stmt q(db_, "SELECT day,port,rx,tx,denied,apps FROM port_day"
                     " WHERE day>=?1 AND day<?2 ORDER BY day, (rx+tx) DESC");
         q.BindI64(1, dayLo);
         q.BindI64(2, dayHi);
         while (q.Step()) {
+            const std::string port = std::to_string(q.ColI64(1));
+            if (filterOn && !ExportRowKeep({ DayKeyString(q.ColI64(0)), port }, search, inc, exc))
+                continue;
             out += DayKeyString(q.ColI64(0));
             for (int i = 1; i < 6; ++i) out += "," + std::to_string(q.ColI64(i));
             out += "\r\n";
+            ++nPorts;
         }
         if (!writeFile("ports.csv", out, &err)) {
             if (msg) *msg = err;
             return false;
         }
     }
-    // recent_conns.csv
-    {
+    // recent_conns.csv（仅 scope==all 时导出）
+    if (scopeAll) {
         std::string out = "time,app,path,ip,port,proto,count\r\n";
         Stmt q(db_, "SELECT c.last_ts, a.name, a.path, t.ip, c.port, c.proto, c.count"
                     " FROM conn_log c JOIN app a ON a.id=c.app_id"
@@ -2405,6 +2574,7 @@ bool HistoryDb::ExportCsv(const std::string& dir, std::string* msg, std::int64_t
             out += std::string(tbuf) + "," + CsvField(q.ColText(1)) + "," + CsvField(q.ColText(2)) + "," +
                    CsvField(q.ColText(3)) + "," + std::to_string(q.ColI64(4)) + "," +
                    std::to_string(q.ColI64(5)) + "," + std::to_string(q.ColI64(6)) + "\r\n";
+            ++nConns;
         }
         if (!writeFile("recent_conns.csv", out, &err)) {
             if (msg) *msg = err;
@@ -2416,6 +2586,16 @@ bool HistoryDb::ExportCsv(const std::string& dir, std::string* msg, std::int64_t
         if (fromDay > 0 || toDay > 0) {
             *msg += "（范围：" + (fromDay > 0 ? DayKeyString(fromDay) : std::string("最早")) + " ~ " +
                     (toDay > 0 ? DayKeyString(toDay) : std::string("最新")) + "）";
+        }
+        *msg += " 行数：";
+        if (scopeAll) *msg += "daily " + std::to_string(nDaily) + "，";
+        if (wantApps) *msg += "apps " + std::to_string(nApps) + "，";
+        if (wantTargets) *msg += "targets " + std::to_string(nTargets) + "，";
+        if (wantPorts) *msg += "ports " + std::to_string(nPorts) + "，";
+        if (scopeAll) *msg += "recent_conns " + std::to_string(nConns) + "，";
+        if (!msg->empty() && msg->back() == ',') {
+            // 去掉最后一个分隔符（UTF-8 多字节不会等于 ','，按字节判断安全）。
+            msg->pop_back();
         }
     }
     return true;

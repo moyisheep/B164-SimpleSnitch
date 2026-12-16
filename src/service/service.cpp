@@ -26,6 +26,7 @@
 #include "ring.h"
 #include "runtime.h"
 #include "win_acl.h"
+#include "win_netenv.h"
 #include "win_pe.h"
 
 namespace ssn {
@@ -423,11 +424,41 @@ private:
             } else if (cmd == "export_history") {
                 std::string msg;
                 const std::string edir = j.value("dir", std::string());
+                const std::string scope = j.value("scope", std::string("all"));
+                const std::string search = j.value("search", std::string());
+                const std::string inc = j.value("inc", std::string());
+                const std::string exc = j.value("exc", std::string());
                 const bool ok = rt->ExportHistoryCsv(edir, &msg, j.value("period", 4),
-                                                     j.value("range", std::string()));
+                                                     j.value("range", std::string()), scope, search, inc,
+                                                     exc);
                 audit("dir=" + edir + " period=" + std::to_string(j.value("period", 4)) +
-                      " range=" + j.value("range", std::string()) + (ok ? " ok" : " fail"));
+                      " range=" + j.value("range", std::string()) + " scope=" + scope +
+                      (ok ? " ok" : " fail"));
                 reply("history_export", ok, msg);
+            } else if (cmd == "set_quota") {
+                std::string msg;
+                const int kind = j.value("kind", 0);
+                const std::string key = j.value("key", std::string());
+                const std::uint64_t day = j.value("day", 0ull);
+                const std::uint64_t month = j.value("month", 0ull);
+                const int action = j.value("action", 0);
+                const bool enabled = j.value("enabled", true);
+                const bool ok = rt->SetQuota(kind, key, day, month, action, enabled, &msg);
+                audit("kind=" + std::to_string(kind) + " key=" + key + " day=" + std::to_string(day) +
+                      " month=" + std::to_string(month) + " action=" + std::to_string(action) +
+                      " enabled=" + (enabled ? "1" : "0") + (ok ? " ok" : " fail"));
+                reply("quota", ok, msg);
+            } else if (cmd == "get_quotas") {
+                replyJson(rt->QuotasJson());
+            } else if (cmd == "get_schedules") {
+                replyJson(rt->SchedulesJson());
+            } else if (cmd == "set_schedules") {
+                std::string err;
+                const std::string sj = j.value("json", std::string());
+                const bool ok = rt->ReplaceSchedulesJson(sj, &err);
+                audit(std::string("bytes=") + std::to_string(sj.size()) + (ok ? " ok" : " fail " + err));
+                if (!ok) SSN_LOGW("set_schedules failed: %s", err.c_str());
+                reply("schedules", ok, ok ? err : err);
             } else if (cmd == "compact_db") {
                 std::string msg;
                 const bool ok = rt->CompactHistoryDb(&msg);
@@ -567,6 +598,8 @@ bool RunHost(const std::string& home, HANDLE stopEvent, bool* initOk) {
     if (initOk) *initOk = false;
     Runtime rt;
     if (!rt.Init(home, false)) return false;
+    // 注入网络环境探测（core 层不调用 Win32 API，由装配处提供）。
+    rt.SetNetEnvProbe([]() -> std::uint32_t { return DetectNetEnv(); });
     if (initOk) *initOk = true;
     SSN_LOGI("service host running home=%s", home.c_str());
     bool ok = true;
