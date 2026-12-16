@@ -2314,6 +2314,7 @@ void Runtime::FillSnapshot(UiSnapshot* s, std::uint64_t now, Period period) {
             r.tx = h.tx;
             r.denied = h.denied;
             r.topPort = h.topPort;
+            r.lastDay = h.lastDay;  // 历史最后活跃日，供「最近」列对纯历史行显示
             apps.push_back(std::move(r));
         }
         // 索引键直接用历史库算好的小写身份键（string_view 指向其内部缓冲，不再每行重新拼串）。
@@ -2450,6 +2451,7 @@ void Runtime::FillSnapshot(UiSnapshot* s, std::uint64_t now, Period period) {
         o.rxRate = a.rxRate;
         o.denied = a.denied;
         o.lastTick = a.lastTick;
+        o.lastDay = a.lastDay;
         for (int k = 0; k < SNAP_SPARK && k < kAppSparkPoints; ++k) {
             o.sparkRx[k] = a.sparkRx[k];
             o.sparkTx[k] = a.sparkTx[k];

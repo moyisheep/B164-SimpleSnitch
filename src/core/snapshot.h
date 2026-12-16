@@ -53,6 +53,7 @@ struct SnapApp {
     std::uint64_t rxRate;
     std::uint64_t denied;
     std::uint64_t lastTick;
+    std::int64_t lastDay;  // 历史库最后活跃日（日键；0=无历史记录）
     std::uint32_t sparkRx[SNAP_SPARK];  // 最近 60 秒下行速率趋势（字节/秒）
     std::uint32_t sparkTx[SNAP_SPARK];
     // 流量配额（字节，rx+tx 合计；0=不限）

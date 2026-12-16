@@ -55,6 +55,7 @@ struct TrafficAppRow {
     std::uint64_t rxRate = 0;
     std::uint64_t denied = 0;
     std::uint64_t lastTick = 0;
+    std::int64_t lastDay = 0;  // 历史库最后活跃日（日键；纯历史行无会话 tick）
     std::uint32_t ips = 0;    // 去重远端 IP 数
     std::uint32_t flows = 0;  // 判定流数
     std::uint32_t ports = 0;  // 去重远端端口数

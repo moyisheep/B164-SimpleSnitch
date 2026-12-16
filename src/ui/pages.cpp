@@ -1458,7 +1458,19 @@ void App::RenderApps(Painter& p, float x, float y, float w, float h) {
                               SNAP_SPARK);
                     break;
                 default:
-                    p.DrawTextRight(Font::Small, FmtAgo(a.lastTick, now_), rx, ry + 15.0f, dim);
+                    // 最近：会话内用单调毫秒 tick；纯历史行（无 tick）改用历史库最后活跃日。
+                    if (a.lastTick != 0) {
+                        p.DrawTextRight(Font::Small, FmtAgo(a.lastTick, now_), rx, ry + 15.0f, dim);
+                    } else if (a.lastDay > 0) {
+                        const std::int64_t d = TodayDayKey() - a.lastDay;
+                        const std::string t = (d <= 0) ? TR("今天")
+                                           : (d == 1) ? TR("昨天")
+                                           : (d < 30) ? std::to_string(d) + TR(" 天前")
+                                                      : DayKeyText(a.lastDay);
+                        p.DrawTextRight(Font::Small, t, rx, ry + 15.0f, dim);
+                    } else {
+                        p.DrawTextRight(Font::Small, "-", rx, ry + 15.0f, dim);
+                    }
                     break;
                 }
             }

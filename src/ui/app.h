@@ -95,6 +95,7 @@ private:
         bool running = false;  // 进程是否仍在运行（无 PID 的历史行按镜像路径判定）
         std::uint16_t topPort = 0, topPort2 = 0;
         std::uint64_t tx = 0, rx = 0, txRate = 0, rxRate = 0, denied = 0, lastTick = 0;
+        std::int64_t lastDay = 0;  // 历史库最后活跃日（日键；纯历史行无会话 tick）
         std::uint32_t limitRx = 0, limitTx = 0, limitHits = 0;  // KB/s（0 不限）与触发次数
         // 流量配额（字节，rx+tx 合计；0=不限）
         std::uint64_t quotaDayBytes = 0, quotaMonthBytes = 0, quotaDayLimit = 0, quotaMonthLimit = 0;

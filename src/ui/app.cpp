@@ -699,6 +699,7 @@ void App::FromSnapshot(const UiSnapshot& s) {
         r.rxRate = a.rxRate;
         r.denied = a.denied;
         r.lastTick = a.lastTick;
+        r.lastDay = a.lastDay;
         r.limitRx = a.limitRx;
         r.limitTx = a.limitTx;
         r.limitHits = a.limitHits;
@@ -5752,7 +5753,15 @@ std::string SvchostTag(const std::string& name) {
 
 std::string AppTitle(const std::string& name, const std::string& friendly) {
     const std::string tag = SvchostTag(name);
-    if (tag.empty()) return friendly.empty() ? name : friendly;
+    if (tag.empty()) {
+        if (!friendly.empty()) return friendly;
+        // 无 PE 友好名时回退到 exe 名；去掉 .exe 后缀让显示统一（完整路径仍由悬浮提示呈现）。
+        const std::size_t n = name.size();
+        if (n > 4 && name[n - 4] == '.' && (name[n - 3] == 'e' || name[n - 3] == 'E') &&
+            (name[n - 2] == 'x' || name[n - 2] == 'X') && (name[n - 1] == 'e' || name[n - 1] == 'E'))
+            return name.substr(0, n - 4);
+        return name;
+    }
     // svchost：突出托管服务名，exe 名作次要后缀 —— "LicenseManager(svchost.exe)"
     const std::size_t b = name.find('(');
     std::string exe = (b == std::string::npos) ? std::string("svchost.exe") : name.substr(0, b);
